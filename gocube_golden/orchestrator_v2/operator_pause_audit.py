@@ -14,11 +14,11 @@ import subprocess
 import sys
 import time
 
-from ..process_supervision import atomic_write_json, start_owned_child
+from ..process_supervision import atomic_write_json
 from ..provenance import file_sha256, sha256_fingerprint
 from .artifact_resolver import ArtifactResolver
 from .contracts import EffectiveConfig
-from .execution_permit import _child_execution_permit, require_child_execution_permit
+from .execution_permit import require_child_execution_permit
 from .immutable_runtime import validate_runtime_head
 from .operator_pause import workflow_busy
 from .pause import GenerationPaused, PausePaths, Snapshot, watch_pause
@@ -48,20 +48,15 @@ def _require_free_gpu(*, settle_seconds=0):
         time.sleep(1)
 
 
-def _run_stage(*, output, stage, repo_root, commit, generation):
+def _run_stage(*, output, stage, repo_root, generation, launch_worker):
     stage_root = output / stage
     stage_root.mkdir()
     heartbeat = stage_root / "heartbeat.json"
     command = [sys.executable, "-m", __name__, str(output), stage]
 
-    def launch(request):
-        with _child_execution_permit(action_type="generation", topology="torus9", run_id=AUDIT_ID,
-                                     attempt=request.attempt, code_identity=commit):
-            return start_owned_child(command, cwd=repo_root)
-
     supervisor = SupervisorV2(
         stage_root, execution_id=f"{AUDIT_ID}:{stage}", command=command, cwd=repo_root,
-        launcher=launch, liveness_path=heartbeat, progress_path=heartbeat,
+        launcher=partial(launch_worker, command), liveness_path=heartbeat, progress_path=heartbeat,
         policy=SupervisorPolicy(max_retries=0, liveness_timeout_seconds=180),
         wait_for_descendants=True,
     )
@@ -78,7 +73,7 @@ def _run_stage(*, output, stage, repo_root, commit, generation):
     return report
 
 
-def audit_registered_job(validated, *, runs_root, output, repo_root, commit):
+def audit_registered_job(validated, *, runs_root, output, repo_root, commit, launch_worker):
     spec = WorkflowSpec.from_dict(validated["resolved"]["workflow"])
     if (spec.topology != "torus9" or len(spec.steps) != 1
             or spec.steps[0].action != "continuous_training"
@@ -111,8 +106,8 @@ def audit_registered_job(validated, *, runs_root, output, repo_root, commit):
             "generation": generation, "checkpoint": str(checkpoint.path), "sha256": checkpoint.ref.sha256,
             "config": config.to_dict(), "commit": commit,
         }, strict=True)
-        stages = [_run_stage(output=output, stage=stage, repo_root=repo_root, commit=commit,
-                             generation=generation) for stage in STAGES]
+        stages = [_run_stage(output=output, stage=stage, repo_root=repo_root, generation=generation,
+                             launch_worker=launch_worker) for stage in STAGES]
         baseline, ordinary, paused, resumed = stages
         report = {
             "checkpoint": checkpoint.ref.to_dict(), "config_fingerprint": config.fingerprint,

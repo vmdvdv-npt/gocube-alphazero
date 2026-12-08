@@ -1590,12 +1590,22 @@ def main(argv: list[str] | None = None) -> int:
         result = rollover_legacy_job(validated, runs_root=args.runs_root, repo_root=_repo_root(),
                                      from_commit=args.from_commit, check_only=args.check)
     elif args.kind == "pause-audit":
+        from ..process_supervision import start_owned_child
         from .operator_pause_audit import AUDIT_ID, audit_registered_job
+
         validated = launch_operator_job(payload, runs_root=args.runs_root, check_only=True)
         _require_committed_job_code()
+        commit = _entrypoint_code_identity()
+        repo_root = _repo_root()
+
+        def launch_worker(command, request):
+            with _child_execution_permit(action_type="generation", topology="torus9", run_id=AUDIT_ID,
+                                         code_identity=commit, attempt=request.attempt):
+                return start_owned_child(command, cwd=repo_root)
+
         with _authority(mode="performance-tuning", topology="torus9", run_id=AUDIT_ID):
             result = audit_registered_job(validated, runs_root=args.runs_root, output=args.output,
-                                          repo_root=_repo_root(), commit=_entrypoint_code_identity())
+                                          repo_root=repo_root, commit=commit, launch_worker=launch_worker)
     elif args.kind == "job":
         result = launch_operator_job(payload, runs_root=args.runs_root, check_only=args.check)
     elif args.kind == "run":

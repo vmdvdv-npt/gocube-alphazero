@@ -114,13 +114,16 @@ def test_rollover_recovers_without_losing_the_training_boundary(legacy, monkeypa
 def test_cuda_audit_requires_inactive_job_and_free_gpu(legacy, tmp_path, monkeypatch):
     runs = legacy.root
     output = tmp_path.parent / f"{tmp_path.name}-cuda"
+    def launch_worker(*_):
+        pytest.fail("started CUDA")
+
     monkeypatch.setattr(operator_pause_audit, "_run_stage", lambda **_: pytest.fail("started CUDA"))
     monkeypatch.setattr(operator_pause_audit, "_require_free_gpu", lambda: pytest.fail("queried GPU"))
     with legacy.workflow.lock_path.open("r") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         with pytest.raises(ValueError, match="inactive registered job"):
             operator_pause_audit.audit_registered_job(legacy.validated, runs_root=runs, output=output,
-                                                     repo_root=runs, commit=legacy.new)
+                                                     repo_root=runs, commit=legacy.new, launch_worker=launch_worker)
 
     def busy():
         raise RuntimeError("GPU busy")
@@ -128,5 +131,5 @@ def test_cuda_audit_requires_inactive_job_and_free_gpu(legacy, tmp_path, monkeyp
     monkeypatch.setattr(operator_pause_audit, "_require_free_gpu", busy)
     with pytest.raises(RuntimeError, match="GPU busy"):
         operator_pause_audit.audit_registered_job(legacy.validated, runs_root=runs, output=output,
-                                                 repo_root=runs, commit=legacy.new)
+                                                 repo_root=runs, commit=legacy.new, launch_worker=launch_worker)
     assert not output.exists()

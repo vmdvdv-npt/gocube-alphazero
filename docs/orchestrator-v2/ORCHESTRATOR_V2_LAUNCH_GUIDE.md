@@ -649,7 +649,7 @@ Telegram config сохраняется как стандартный `BLOCKED_CO
 маркера ломают contract test и блокируют новый запуск. Старые job продолжают
 исполняться на своём прежнем commit; новую инструкцию читайте вместе с этим pin.
 
-<!-- reviewed-interface-sha256: 5a788d012be59ccd0263128b3aa49915d42dd1585ee13257b309b37c934babe2 -->
+<!-- reviewed-interface-sha256: 52a5ecc48cc153d827605b724692850b437eaac37436ecc8e4fb8d21e59bee7f -->
 
 ## B64 bounded performance audit
 
