@@ -29,20 +29,21 @@ class ProcessOwnershipError(RuntimeError):
     """A child did not create or no longer owns its recorded process group."""
 
 
-def _fsync_dir(path: Path) -> None:
+def _fsync_dir(path: Path, *, strict: bool = False) -> None:
     descriptor: int | None = None
     try:
         descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
         with span('io.directory_fsync'):
             os.fsync(descriptor)
     except OSError:
-        pass
+        if strict:
+            raise
     finally:
         if descriptor is not None:
             os.close(descriptor)
 
 
-def atomic_write_text(path: Path, text: str) -> None:
+def atomic_write_text(path: Path, text: str, *, strict: bool = False) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     # Heartbeat and progress can publish concurrently within one process.
     temporary = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
@@ -57,13 +58,13 @@ def atomic_write_text(path: Path, text: str) -> None:
                 os.fsync(handle.fileno())
         with span("io.replace"):
             os.replace(temporary, path)
-        _fsync_dir(path.parent)
+        _fsync_dir(path.parent, strict=strict)
     finally:
         temporary.unlink(missing_ok=True)
 
 
-def atomic_write_json(path: Path, payload: Mapping[str, object] | Sequence[object]) -> None:
-    atomic_write_text(path, measured("io.json", lambda: json.dumps(payload, indent=2, sort_keys=True) + "\n"))
+def atomic_write_json(path: Path, payload: Mapping[str, object] | Sequence[object], *, strict: bool = False) -> None:
+    atomic_write_text(path, measured("io.json", lambda: json.dumps(payload, indent=2, sort_keys=True) + "\n"), strict=strict)
 
 
 def read_json(path: Path) -> dict[str, object]:

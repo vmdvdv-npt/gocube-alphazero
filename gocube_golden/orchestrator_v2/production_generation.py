@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 import json
+import logging
 import os
 from pathlib import Path
 import subprocess
@@ -24,6 +25,7 @@ from .contracts import CheckpointRef, EffectiveConfigRef
 from .execution_permit import _child_execution_permit
 from .generation_runner import GenerationRunner, OutputLineage, ResolvedGenerationInput
 from .immutable_runtime import ImmutableRuntimeManager, execution_commit_from_lineage, validate_runtime_head
+from .pause import GenerationPaused, PausePaths, sync_directory
 from .supervisor import SupervisorPolicy, SupervisorV2
 from .topology_binding import get_topology_binding, production_path_for
 from ..performance_tuning.contracts import (
@@ -33,6 +35,7 @@ from ..performance_tuning.contracts import (
 
 TRAIN_ONE_REQUEST_SCHEMA = "gocube-orchestrator-v2-train-one-request-v1"
 TRAIN_ONE_RESULT_SCHEMA = "gocube-orchestrator-v2-train-one-result-v1"
+_LOG = logging.getLogger(__name__)
 
 
 def _read_json(path: Path) -> Mapping[str, object]:
@@ -112,6 +115,25 @@ def _reuse_committed_child(resolver: ArtifactResolver, *, parent: ResolvedCheckp
     return _validate_child(child, parent=parent, config=config, output_lineage=output_lineage, generation=generation)
 
 
+def _discard_committed_snapshots(root: Path, child: ResolvedCheckpointNode) -> None:
+    paths = PausePaths(root)
+    if not paths.generation_root(child.generation).is_dir():
+        return
+    try:
+        # The graph, marker and their payloads have been verified. Sync their
+        # directory entries before discarding the fallback, including after
+        # reattachment to a generation that already crossed the commit fence.
+        for directory in (
+            (root / child.ref.path).parent, (root / child.node.fresh_replay.path).parent,
+            (root / child.node.provenance.path).parent, root / "metadata" / "checkpoints",
+            root / "metadata", root / "training", root / "runtime", root,
+        ):
+            sync_directory(directory)
+        paths.discard_committed_generation(child.generation)
+    except OSError:
+        _LOG.warning("Could not retire pause data for committed M%s", child.generation, exc_info=True)
+
+
 class ProductionTrainOne:
     """Run or reuse exactly one committed production generation."""
 
@@ -165,6 +187,7 @@ class ProductionTrainOne:
             ).reconcile_completed_execution()
             if not reconciliation.success:
                 raise RuntimeError(f"committed generation M{generation} supervisor reconciliation failed: {reconciliation.reason or 'unknown reason'}")
+            _discard_committed_snapshots(output_lineage.root, reused)
             return reused
         if runtime is None or execution_commit is None:
             raise RuntimeError("production generation requires a committed lineage manifest/code identity")
@@ -221,12 +244,25 @@ class ProductionTrainOne:
                     popen=subprocess.Popen,
                 )
 
+        def paused_child_completed():
+            paths = PausePaths(output_lineage.root)
+            if not result_path.is_file():
+                return False
+            saved = _read_json(result_path)
+            return (saved.get("schema") == "gocube-generation-paused-v1"
+                    and saved.get("generation") == generation
+                    and saved.get("execution_code_commit") == execution_commit
+                    and paths.request.is_file()
+                    and saved.get("request_id") == _read_json(paths.request)["id"])
+
         supervisor = SupervisorV2(
             output_lineage.root,
             execution_id=f"{output_lineage.lineage_id}:generation:{generation}",
             liveness_path=heartbeat_path,
             progress_path=heartbeat_path,
             launcher=launch,
+            completion_check=paused_child_completed,
+            wait_for_descendants=True,
             command=command,
             cwd=runtime.path,
             policy=self.supervisor_policy,
@@ -238,6 +274,9 @@ class ProductionTrainOne:
         result = supervisor.run_once()
         if not result.success:
             raise RuntimeError(f"production generation M{generation} stopped: {result.reason or output_lineage.root / 'runtime' / 'supervisor-stop.json'}")
+
+        if paused_child_completed():
+            raise GenerationPaused(_read_json(result_path)["progress"])
 
         post_commit_started = time.perf_counter()
         validate_generation_commit(
@@ -254,7 +293,9 @@ class ProductionTrainOne:
         if not isinstance(raw_child, Mapping):
             raise RuntimeError("generation worker returned no child checkpoint ref")
         child = self.resolver.checkpoint(CheckpointRef.from_dict(raw_child))
-        return _validate_child(child, parent=parent, config=config, output_lineage=output_lineage, generation=generation)
+        child = _validate_child(child, parent=parent, config=config, output_lineage=output_lineage, generation=generation)
+        _discard_committed_snapshots(output_lineage.root, child)
+        return child
 
 
 def run_generation_worker(request_path: str | Path, result_path: str | Path) -> None:
@@ -303,7 +344,14 @@ def run_generation_worker(request_path: str | Path, result_path: str | Path) -> 
         if payload.get("scientific_contract_fingerprint") is None
         else str(payload["scientific_contract_fingerprint"]),
     )
-    result = GenerationRunner(production_path_for(output.topology)).run(resolved)
+    try:
+        result = GenerationRunner(production_path_for(output.topology)).run(resolved)
+    except GenerationPaused as paused:
+        request = _read_json(PausePaths(output.root).request)
+        _write_json(Path(result_path), {"schema": "gocube-generation-paused-v1",
+                    "request_id": request["id"], "generation": resolved.generation,
+                    "execution_code_commit": execution_commit, "progress": paused.progress})
+        return
     _write_json(
         Path(result_path).resolve(),
         {

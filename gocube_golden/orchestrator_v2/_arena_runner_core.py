@@ -291,6 +291,7 @@ class ArenaRunner:
             command=command,
             cwd=runtime.path,
             completion_check=completion_check,
+            wait_for_descendants=True,
             policy=self.supervisor_policy,
         )
         result = supervisor.run_once()

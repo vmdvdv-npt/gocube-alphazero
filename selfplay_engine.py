@@ -14,6 +14,7 @@ from dataclasses import dataclass, replace
 import math
 import multiprocessing as mp
 import os
+import pickle
 from queue import Empty
 import statistics
 import threading
@@ -27,6 +28,21 @@ _TASK_STOP = ("__SELFPLAY_ENGINE_TASK_STOP__",)
 
 class SelfPlayEngineError(RuntimeError):
     """Fail-closed execution error; partial results must not be consumed."""
+
+
+@dataclass(frozen=True)
+class GameSuspended:
+    """A cooperative game at a serializable move boundary."""
+    game: object
+
+
+class BatchSuspended(Exception):
+    """All dispatched games have returned and their workers have exited."""
+
+    def __init__(self, completed, suspended):
+        super().__init__("self-play batch suspended")
+        self.completed = completed
+        self.suspended = suspended
 
 
 class InferenceTransportError(BaseException):
@@ -371,6 +387,7 @@ def _shared_worker_main(
     policy_slots: Any,
     wdl_slots: Any,
     shared_spec: SharedMemorySpec,
+    pause_flag=None,
 ) -> None:
     """Run several independent games by round-robin cooperative stepping."""
     pid = os.getpid()
@@ -392,8 +409,11 @@ def _shared_worker_main(
     stop_seen = False
 
     def add_task(task: object, slot: int) -> None:
-        game_id = str(task)
-        game = game_factory(worker_context, game_id, client)
+        if isinstance(task, tuple):
+            game_id, game = task
+        else:
+            game_id = str(task)
+            game = game_factory(worker_context, game_id, client)
         active[slot] = (game_id, game, 0.0)
         events.put(("game_started", worker_id, pid, slot, game_id))
 
@@ -426,11 +446,15 @@ def _shared_worker_main(
                 add_task(task, 0)
 
             pending: list[tuple[int, object]] = []
+            suspend = pause_flag is not None and pause_flag.value
             for slot in tuple(sorted(active)):
                 game_id, game, cpu_seconds = active[slot]
                 cpu_started = time.thread_time()
                 try:
-                    outcome = game.advance()
+                    if suspend:
+                        outcome = game.advance(pause_at_move=True)
+                    else:
+                        outcome = game.advance()
                 except BaseException as exc:
                     events.put(("game_failed", worker_id, pid, slot, game_id, f"{type(exc).__name__}: {exc}", cpu_seconds + max(0.0, time.thread_time() - cpu_started)))
                     return
@@ -438,6 +462,12 @@ def _shared_worker_main(
                 active[slot] = (game_id, game, cpu_seconds)
                 if isinstance(outcome, InferenceNeed):
                     pending.append((slot, outcome.payload))
+                elif isinstance(outcome, GameSuspended):
+                    del active[slot]
+                    # Serialize here so a codec failure reaches the supervisor.
+                    # A multiprocessing Queue feeder otherwise drops the event.
+                    payload = pickle.dumps(outcome.game, protocol=5)
+                    events.put(("game_suspended", worker_id, pid, slot, game_id, payload))
                 elif isinstance(outcome, GameFinished):
                     del active[slot]
                     events.put(("game_completed", worker_id, pid, slot, game_id, outcome.record, cpu_seconds))
@@ -834,8 +864,11 @@ class SelfPlayEngine:
         worker_game_factory: Callable[[object, str, InferenceClient], object] | None = None,
         active_games_per_worker: int | None = None,
         total_active_contexts: int | None = None,
+        pause_signal: Sequence[int] | None = None,
+        restored_games: Mapping[str, object] | None = None,
     ) -> tuple[object, ...]:
         from gocube_golden.orchestrator_v2.execution_permit import require_engine_execution
+        from gocube_golden.orchestrator_v2.pause import SUSPEND
         require_engine_execution('selfplay_engine.py:run', action='selfplay', topology=None)
         ids = tuple(sorted(str(game_id) for game_id in game_ids))
         if len(set(ids)) != len(ids):
@@ -873,6 +906,13 @@ class SelfPlayEngine:
         per_worker = [target // count + (1 if index < target % count else 0) for index in range(count)]
         slots_per_worker = max(per_worker)
 
+        if pause_signal is not None and not shared_path:
+            raise ValueError("pause requires cooperative self-play")
+        pause_flag = ctx.RawValue("b", False) if pause_signal is not None else None
+        restored_games = restored_games or {}
+        if restored_games and not restored_games.keys() <= set(ids):
+            raise ValueError("saved games outside current batch")
+
         task_queues = [ctx.Queue() for _ in range(count)]
         requests, events = ctx.Queue(), ctx.Queue()
         shared_inputs: list[Any] = []
@@ -908,7 +948,7 @@ class SelfPlayEngine:
                 process = ctx.Process(
                     target=_shared_worker_main,
                     name=f"selfplay-search-{worker_id:02d}",
-                    args=(worker_id, per_worker[worker_id], task_queues[worker_id], requests, responses[worker_id][0], events, worker_context, self.config.inference_request_timeout_s, worker_game_factory, shared_inputs[worker_id], shared_policy[worker_id], shared_wdl[worker_id], shared_memory),
+                    args=(worker_id, per_worker[worker_id], task_queues[worker_id], requests, responses[worker_id][0], events, worker_context, self.config.inference_request_timeout_s, worker_game_factory, shared_inputs[worker_id], shared_policy[worker_id], shared_wdl[worker_id], shared_memory, pause_flag),
                 )
             else:
                 process = ctx.Process(
@@ -919,9 +959,15 @@ class SelfPlayEngine:
             processes.append(process)
 
         pending = deque(ids)
+
+        def dispatch(worker_id):
+            game_id = pending.popleft()
+            task = (game_id, restored_games[game_id]) if game_id in restored_games else game_id
+            task_queues[worker_id].put(task)
+
         for worker_id, capacity in enumerate(per_worker):
             for _ in range(capacity):
-                task_queues[worker_id].put(pending.popleft())
+                dispatch(worker_id)
         pending_started_nonempty = bool(pending)
 
         wall_started = time.perf_counter()
@@ -971,10 +1017,12 @@ class SelfPlayEngine:
         worker_process_cpu: dict[int, float] = {}
         moves = technical = 0
 
+        draining = False
+
         def assign_next(worker_id: int) -> None:
             nonlocal pending_empty_at
-            if pending:
-                task_queues[worker_id].put(pending.popleft())
+            if pending and not stop_sent:
+                dispatch(worker_id)
                 pending_samples.append(len(pending))
                 if pending_started_nonempty and not pending and pending_empty_at is None:
                     pending_empty_at = time.perf_counter()
@@ -987,7 +1035,18 @@ class SelfPlayEngine:
                 active_samples.append(value)
 
         try:
-            while len(completed) < len(ids):
+            suspended = {}
+            expected_completions = len(ids)
+            while len(completed) < expected_completions:
+                if pause_signal is not None and (phase := pause_signal[0]):
+                    if not draining:
+                        draining = True
+                        expected_completions -= len(pending)
+                        send_stops()
+                        if len(completed) == expected_completions:
+                            break
+                    if phase == SUSPEND and not pause_flag.value:
+                        pause_flag.value = True
                 if service.fatal is not None:
                     raise SelfPlayEngineError(service.fatal)
                 try:
@@ -1034,6 +1093,12 @@ class SelfPlayEngine:
                         active_processes.discard(pid)
                     failures.append({"worker_id": int(worker_id), "pid": pid, "game_id": str(game_id), "error": str(message)})
                     raise SelfPlayEngineError(f"self-play worker failed for {game_id}: {message}")
+                elif kind == "game_suspended":
+                    game_id, game = event[4:6]
+                    if not stop_sent or game_id in suspended or game_id in completed:
+                        raise SelfPlayEngineError("unexpected suspended game")
+                    suspended[game_id] = pickle.loads(game)
+                    expected_completions -= 1
                 elif kind == "game_completed":
                     _, worker_id, pid, _slot, game_id, record, cpu = event
                     pid = int(pid)
@@ -1091,6 +1156,9 @@ class SelfPlayEngine:
                 worker_process_cpu[int(event[2])] = float(event[3])
         service.stop()
         teardown_wall_time = max(0.0, time.perf_counter() - teardown_started)
+
+        if draining:
+            raise BatchSuspended(completed, suspended)
 
         wall_s = max(0.0, time.perf_counter() - wall_started)
         parent_cpu_seconds = max(0.0, time.process_time() - parent_cpu_started)

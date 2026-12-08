@@ -8,6 +8,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, fields
 import copy
 import os
+import pickle
 from pathlib import Path
 import random
 from typing import Any
@@ -20,7 +21,8 @@ from .inference import BatchedPolicyWDLInferenceOwner
 from .neural import model_hash
 from .provenance import capture_code_identity, file_sha256, sha256_fingerprint
 from .process_supervision import atomic_write_json
-from .selfplay_engine import SharedMemorySpec, SelfPlayEngineConfig, run_cooperative_selfplay
+from .selfplay_engine import (BatchSuspended, CooperativeSelfPlayResult, SharedMemorySpec,
+    SelfPlayEngineConfig, run_cooperative_selfplay)
 from .torus9_m137_5ch import Torus9M137FiveChannelGraphNet, build_m137_five_channel_observation
 from .torus9_new_komi_guard import assert_new_komi_training_model
 from .torus9_pcr import PlayoutCapRandomization, resolve_search_mode
@@ -115,19 +117,81 @@ class AdaptationSelfPlayAdapter(Torus9SelfPlayAdapter):
             write_input=write_observation, decode_output=_decode_torus9_shared_output)
 
 
+class _GameUnpickler(pickle.Unpickler):
+    """Only the pinned CPU game graph is valid in a private lineage snapshot."""
+
+    types = {
+        "random": {"Random"},
+        "gocube_golden.provenance": {"CodeIdentity"},
+        "gocube_golden.torus9_selfplay": {"Torus9SelfPlayWorkerContext", "_Torus9CooperativeGame"},
+        "gocube_golden.torus9_monolith": {"Torus9SelfPlayGameRecord", "Torus9SelfPlayPosition"},
+        "gocube_golden.torus9_adaptation": {"PCRSearchContract", "AdaptationSearchContract"},
+        "gocube_golden.torus9_pcr": {"PlayoutCapRandomization"},
+        "gocube_golden.search": {"SearchTree", "_Node", "_Edge", "Evaluation"},
+        "gocube_golden.rules": {"LegalActionContext"},
+        "gocube_golden.state": {"GoldenState", "Stone"},
+        "gocube_golden.topology": {"GoldenTopology"},
+    }
+
+    def find_class(self, module, name):
+        if name not in self.types.get(module, ()):
+            raise pickle.UnpicklingError(f"unexpected paused game type {module}.{name}")
+        return super().find_class(module, name)
+
+    @classmethod
+    def load_snapshot(cls, stream):
+        return cls(stream).load()
+
+
 def selfplay(model, *, checkpoint, run_id, ids, seed, device='cuda', workers=16,
-             simulations=200, progress=None, search_mode='fixed', pcr=None, tree_reuse=False):
+             simulations=200, progress=None, search_mode='fixed', pcr=None, tree_reuse=False,
+             pause_signal=None, snapshot_factory=None, recovering=False, offset=0):
     from gocube_golden.orchestrator_v2.execution_permit import require_engine_execution
     require_engine_execution('gocube_golden/torus9_adaptation.py:selfplay', action='selfplay', topology='torus9')
     adapter = AdaptationSelfPlayAdapter(model, run_id=run_id, checkpoint=checkpoint,
                                         seed=seed, device=device, simulations=simulations,
                                         search_mode=search_mode, pcr=pcr, tree_reuse=tree_reuse)
-    result = run_cooperative_selfplay(
-        ids, adapter=adapter,
-        engine_config=SelfPlayEngineConfig(workers=workers, inference_batch_cap=64,
-            inference_batch_wait_ms=1.0, device=device, process_start_method='spawn',
-            lanes_per_worker=1, active_games_per_worker=4),
-        active_games_per_worker=4, progress_callback=progress)
+    from .orchestrator_v2.pause import GenerationPaused
+    completed, suspended = {}, {}
+    options = {}
+    if pause_signal is not None:
+        saved = snapshot_factory().load(_GameUnpickler.load_snapshot) if recovering else None
+        if saved is not None:
+            context, completed, suspended = saved
+            if (context != adapter.worker_context or completed.keys() & suspended.keys()
+                    or not (completed.keys() | suspended.keys()) <= set(ids)
+                    or any(game.context != context or game.game_id != key for key, game in suspended.items())
+                    or any(record.game_id != key for key, record in completed.items())):
+                raise ValueError("saved self-play batch differs from generation request")
+        if pause_signal[0]:
+            raise GenerationPaused({"stage": "selfplay", "completed_games": offset + len(completed),
+                                    "saved_games": len(suspended),
+                                    **({"snapshot": snapshot_factory().reference()} if saved is not None else {})})
+        options.update(pause_signal=pause_signal, restored_games=suspended)
+    previous = len(completed)
+    try:
+        result = run_cooperative_selfplay(
+            [key for key in ids if key not in completed] if completed else ids, adapter=adapter,
+            engine_config=SelfPlayEngineConfig(workers=workers, inference_batch_cap=64,
+                inference_batch_wait_ms=1.0, device=device, process_start_method='spawn',
+                lanes_per_worker=1, active_games_per_worker=4),
+            active_games_per_worker=4,
+            progress_callback=(lambda done, total: progress(previous + done, previous + total)) if previous and progress else progress,
+            **options)
+    except BatchSuspended as batch:
+        completed.update(batch.completed)
+        suspended.update(batch.suspended)
+        for key in completed:
+            suspended.pop(key, None)
+        snapshot = snapshot_factory()
+        snapshot.save(lambda stream: pickle.dump((adapter.worker_context, completed, suspended),
+                                                  stream, protocol=5))
+        raise GenerationPaused({"stage": "selfplay", "completed_games": offset + len(completed),
+                                "saved_games": len(suspended), "snapshot": snapshot.reference()}) from None
+    if previous:
+        completed.update({record.game_id: record for record in result.records})
+        result = CooperativeSelfPlayResult(tuple(completed[key] for key in sorted(ids)), result.telemetry)
+        result.telemetry["previously_completed_games"] = previous
     result.telemetry.update(
         tree_reuse=tree_reuse,
         search_semantics=search_semantics(tree_reuse),

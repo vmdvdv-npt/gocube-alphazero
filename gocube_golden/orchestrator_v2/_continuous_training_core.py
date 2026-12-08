@@ -9,6 +9,7 @@ checkpoint, or Arena decision logic belongs here.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from contextlib import ExitStack
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 import json
@@ -27,6 +28,7 @@ from .artifact_resolver import ArtifactResolver, ResolvedCheckpointNode, Resolve
 from .contracts import EvaluationIdentity, StartsetRef
 from .experiment_runner import LineageFactory, TrainOne
 from .generation_runner import OutputLineage
+from .pause import GenerationPaused, PausePaths, sync_directory, watch_pause
 from .production_generation import ProductionTrainOne
 from .immutable_runtime import execution_report_from_lineage
 from .torus9_production import Torus9ProductionLineage
@@ -511,7 +513,8 @@ class ContinuousTrainingRunnerV2:
                 continue
 
         try:
-            return self._run()
+            with ExitStack() as stack:
+                return self._run(stack)
         finally:
             for signum, previous in previous_handlers.items():
                 try:
@@ -532,7 +535,7 @@ class ContinuousTrainingRunnerV2:
         state["soft_stop_requested"] = True
         self._pending_signal_soft_stop = None
 
-    def _run(self) -> ContinuousTrainingResult:
+    def _run(self, stack) -> ContinuousTrainingResult:
         self._launch_id = uuid.uuid4().hex
         original_parent = self.resolver.checkpoint(self.config.parent_checkpoint)
         prepare_args: dict[str, object] = {
@@ -573,6 +576,28 @@ class ContinuousTrainingRunnerV2:
         self._persist_operator_metadata(original_parent)
         state, current = self._load_or_create_state(original_parent)
 
+        pause = PausePaths(self.lineage_root)
+        if state.get("state") == "PAUSED":
+            receipt = pause.resume
+            resume = _read_object(receipt, "resume request") if receipt.exists() else {}
+            if resume.get("id") != state["pause"]["id"]:
+                return self._result(state, original_parent, current, [], self._stored_arenas(state))
+            progress = state.pop("pause")
+            pause.retire_paused_result(progress)
+            if pause.request.exists():
+                if _read_object(pause.request, "pause request")["id"] != resume["id"]:
+                    raise ValueError("resume request differs from paused boundary")
+                pause.consume_request()
+            state.update(state="RUNNING", last_resume_id=resume["id"])
+            self._persist_state(state)
+            sync_directory(pause.state.parent)
+            self._notify_operator("START", f"Resuming M{progress['generation']} from {progress['stage']}",
+                                  key_suffix=f"resume:{resume['id']}", payload={
+                                      key: value for key, value in progress.items() if key != "snapshot"
+                                  })
+
+        observed_pause = stack.enter_context(watch_pause(pause))
+
         # A stopped lineage is resumable by a new launch.  A RUNNING lineage
         # with a stop request remains stopped at its next safe boundary.
         if state.get("state") == "SOFT_STOPPED":
@@ -604,7 +629,22 @@ class ContinuousTrainingRunnerV2:
         while True:
             self._materialize_pending_signal_soft_stop(state)
             target = self.config.target_generation
-            if self.soft_stop_path.is_file():
+            # On controller recovery the supervised child may still own a GPU.
+            # Re-enter its saved stage to reattach or reconcile the result before
+            # accepting a pause at the coordinator boundary.
+            in_flight = state.get("active_phase") in {"generation", "arena"}
+            request = observed_pause()
+            if request is not None and (not in_flight or "pause_progress" in state):
+                progress = state.pop("pause_progress", None)
+                if progress is None:
+                    progress = {"generation": current.generation, "stage": "generation committed",
+                                "completed_games": 0 if current == original_parent else
+                                int(resolved_config.config.self_play.get("games_per_iteration", 0)),
+                                "saved_games": 0}
+                state.update(state="PAUSED", pause={**request, **progress})
+                self._persist_state(state)
+                return self._result(state, original_parent, current, committed, arenas)
+            if self.soft_stop_path.is_file() and not (in_flight and request is not None):
                 state.update(
                     {
                         "state": "SOFT_STOPPED",
@@ -641,6 +681,8 @@ class ContinuousTrainingRunnerV2:
             if self._arena_due(original_parent, current.generation) and not self._arena_recorded(
                 state, current.generation
             ):
+                state.update(active_phase="arena", active_generation=current.generation)
+                self._persist_state(state)
                 arena = self._run_arena(original_parent, current)
                 arenas.append(arena)
                 self._record_arena(state, arena, current.generation)
@@ -648,6 +690,10 @@ class ContinuousTrainingRunnerV2:
                 # A stop requested during Arena takes precedence over completion
                 # or another generation. Reuse the safe-stop path above after
                 # durably recording the finished Arena result.
+                if observed_pause() is not None:
+                    state["pause_progress"] = {"generation": current.generation, "stage": "arena completed",
+                                               "completed_games": self.config.arena_config.games, "saved_games": 0}
+                    continue
                 if self.soft_stop_path.is_file():
                     continue
 
@@ -697,6 +743,11 @@ class ContinuousTrainingRunnerV2:
                     ),
                 )
                 self._materialize_pending_signal_soft_stop(state)
+            except GenerationPaused as paused:
+                if observed_pause() is None:
+                    raise RuntimeError("generation paused without an operator request")
+                state["pause_progress"] = {**paused.progress, "generation": next_generation}
+                continue
             except (KeyboardInterrupt, SystemExit):
                 raise
             except Exception as exc:
@@ -821,7 +872,8 @@ class ContinuousTrainingRunnerV2:
             if state.get("schema") != CONTINUOUS_TRAINING_SCHEMA:
                 raise RuntimeError("unsupported continuous training state schema")
             self._validate_state(state, parent)
-            if state.get("orchestrator_version") is None:
+            if state.get("orchestrator_version") is None or state.get("pause_protocol") != 1:
+                state["pause_protocol"] = 1
                 state["orchestrator_version"] = ORCHESTRATOR_VERSION
                 self._persist_state(state)
             raw_current = state.get("current_checkpoint")
@@ -838,6 +890,7 @@ class ContinuousTrainingRunnerV2:
 
         state: dict[str, object] = {
             "schema": CONTINUOUS_TRAINING_SCHEMA,
+            "pause_protocol": 1,
             "orchestrator_version": ORCHESTRATOR_VERSION,
             "lineage_id": self.config.lineage_id,
             "topology": self.config.topology,
@@ -1357,7 +1410,7 @@ class ContinuousTrainingRunnerV2:
             for item in records
             if isinstance(item, Mapping) and item.get("generation") is not None
         ]
-        state["last_arena_generation"] = generation
+        state.update(last_arena_generation=generation, active_phase=None, active_generation=None)
         self._persist_state(state)
 
     @staticmethod

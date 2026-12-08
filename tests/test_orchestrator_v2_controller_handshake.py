@@ -77,7 +77,9 @@ def test_real_controller_subprocess_sends_ready_before_stop_workflow(tmp_path):
         / "state.json"
     )
     deadline = time.monotonic() + 5
-    while time.monotonic() < deadline and not state.exists():
+    while time.monotonic() < deadline:
+        if state.exists() and json.loads(state.read_text())["state"] == "STOPPED":
+            break
         time.sleep(0.01)
     assert json.loads(state.read_text())["state"] == "STOPPED"
 

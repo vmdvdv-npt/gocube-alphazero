@@ -4,8 +4,10 @@ from __future__ import annotations
 import argparse
 from dataclasses import replace
 from datetime import datetime, timezone
+import fcntl
 import json
 import __main__
+import logging
 import math
 import os
 from pathlib import Path
@@ -17,7 +19,7 @@ import time
 from types import SimpleNamespace
 from typing import Any, Mapping
 
-from ..process_supervision import atomic_write_text
+from ..process_supervision import atomic_write_json, atomic_write_text
 from ..provenance import canonical_json
 from ..run_storage import ACTIVE, RUNS_ROOT
 from ..telegram_notifier import TelegramError, telegram_test
@@ -27,6 +29,7 @@ from .artifact_resolver import ArtifactResolver
 from .continuous_training import ContinuousTrainingConfig, ContinuousTrainingRunnerV2
 from .contracts import StartsetRef
 from .generation_runner import OutputLineage
+from .pause import PausePaths
 from .execution_permit import (
     _child_execution_permit,
     _production_authority,
@@ -53,6 +56,9 @@ from ..performance_tuning import (
     scientific_contract_fingerprint,
 )
 from tools.arena_engine import ArenaExecutionConfig, DEFAULT_MASTER_SEED
+
+
+_LOG = logging.getLogger(__name__)
 
 
 def TelegramNotifier(paths: object) -> object:
@@ -1233,7 +1239,7 @@ def _require_committed_job_code() -> None:
     from .operator_guide import GUIDE_PATH
 
     dirty = subprocess.run(
-        ["git", "status", "--porcelain", "--untracked-files=all", "--", "gocube_golden", "tools", GUIDE_PATH],
+        ["git", "status", "--porcelain", "--untracked-files=all", "--", "gocube_golden", "tools", "selfplay_engine.py", GUIDE_PATH],
         cwd=_repo_root(), check=True, capture_output=True, text=True,
     ).stdout.strip()
     if dirty:
@@ -1241,7 +1247,7 @@ def _require_committed_job_code() -> None:
 
 
 def launch_operator_job(payload: Mapping[str, object], *, runs_root: str | Path | None = None,
-                        check_only: bool = False) -> dict[str, object]:
+                        check_only: bool = False, resume_only: bool = False) -> dict[str, object]:
     """Accept parameters only; compile and delegate to the standard V2 controller."""
     from .operator_job import compile_job, parse_job
     from .immutable_runtime import ImmutableRuntimeManager
@@ -1257,14 +1263,17 @@ def launch_operator_job(payload: Mapping[str, object], *, runs_root: str | Path 
     if check_only:
         return {"state": "VALIDATED", "operator_guide": guide, "telegram_configured": configured,
                 "parameters": normalized, "resolved": resolved}
-    if not configured:
+    plan_root = root / normalized["topology"] / "orchestration" / "jobs" / normalized["run_id"]
+    pin_path = plan_root / "execution-commit.json"
+    pause_paths = PausePaths(root / normalized["topology"] / ACTIVE / normalized["run_id"])
+    if not configured and not (pin_path.is_file() and (resume_only or pause_paths.request.is_file())):
         raise ValueError("Telegram is not configured. Configure the standard telegram.env before launching; "
                          "operator jobs cannot disable lifecycle notifications.")
     _require_file_backed_entrypoint()
     _require_committed_job_code()
-    plan_root = root / normalized["topology"] / "orchestration" / "jobs" / normalized["run_id"]
     # Serialize registration so simultaneous invocations cannot mix two plans.
-    import fcntl
+    if resume_only and not pin_path.is_file():
+        raise ValueError("resume requires an existing registered job")
     plan_root.mkdir(parents=True, exist_ok=True)
     with (plan_root / ".registration.lock").open("a") as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
@@ -1275,10 +1284,21 @@ def launch_operator_job(payload: Mapping[str, object], *, runs_root: str | Path 
             if path.exists() and path.read_text(encoding="utf-8") != text:
                 raise ValueError(f"Operator job {normalized['run_id']!r} already has different parameters; use a new run_id")
         commit = _entrypoint_code_identity()
-        pin_path = plan_root / "execution-commit.json"
         new_registration = not pin_path.exists()
         if pin_path.exists():
             commit = str(load_v2_config(pin_path)["commit"])
+        if resume_only:
+            from .operator_pause import RegisteredTraining
+            existing = RegisteredTraining(payload, root).authorize_resume()
+            if existing is not None:
+                return existing
+        elif pause_paths.request.exists():
+            from .operator_pause import RegisteredTraining
+            state = RegisteredTraining(payload, root).status()
+            if state["state"] != "PAUSING" or state["controller_active"]:
+                raise ValueError("operator pause is pending or confirmed; use resume")
+            # Recover the existing request after controller loss. The request
+            # remains in place while the supervisor reconciles its owned child.
         runtime = ImmutableRuntimeManager(_repo_root()).ensure(commit)
         for name, value in (("parameters.json", normalized), ("resolved.json", resolved),
                             ("execution-commit.json", {"commit": commit})):
@@ -1304,11 +1324,43 @@ def launch_operator_job(payload: Mapping[str, object], *, runs_root: str | Path 
                 )
 
 
+def _publish_pause_confirmation(paths, workflow, plan):
+    from .operator_pause import persist_shutdown_ready
+
+    with (plan / ".registration.lock").open("r") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        progress = persist_shutdown_ready(paths, workflow)
+        if progress is None:
+            return
+        reason = (f"M{progress['generation']}, {progress['stage']}. "
+                  f"Completed games: {progress['completed_games']}. "
+                  f"Saved unfinished games: {progress['saved_games']}. "
+                  f"Pause took {progress['elapsed_seconds']:.1f} s. Safe to shut down.")
+        if progress["target_exceeded"]:
+            reason += " The 15-minute pause target was exceeded."
+        if progress["deadline_exceeded"]:
+            reason += " The 30-minute pause window was exceeded."
+        event = operator_event("RUN_STOPPED", topology=paths.lineage.parent.parent.name,
+                               owner_type="lineage", owner_id=paths.lineage.name,
+                               action_id="pause:" + progress["id"], message=reason,
+                               payload={"reason": reason, "shutdown_ready_at": progress["shutdown_ready_at"],
+                                        "elapsed_seconds": progress["elapsed_seconds"],
+                                        "deadline_exceeded": progress["deadline_exceeded"]})
+        try:
+            coerce_event_sink(TelegramNotifier(_notification_paths(paths.lineage))).publish(event)
+        except (OSError, RuntimeError, ValueError):
+            _LOG.exception("Could not enqueue pause confirmation for %s", paths.lineage.name)
+    # Delivery may acquire the registration lock. Compute and workflow state
+    # were already finalized before publishing to the independent outbox.
+    flush_all()
+
+
 def run_workflow_from_config(
     payload: Mapping[str, object],
     *,
     runs_root: str | Path | None = None,
     workflow_handlers: Mapping[str, Any] | None = None,
+    on_acquired=None,
     **runner_kwargs: Any,
 ) -> object:
     """Run a durable composition of existing V2 actions."""
@@ -1372,9 +1424,16 @@ def run_workflow_from_config(
             {"experiment": action_config(config)}, runs_root=runs_root, **runner_kwargs
         ),
     )
+
     try:
         with _authority(mode="workflow", topology=spec.topology, run_id=spec.workflow_id):
-            return WorkflowRunner(spec, root=root, handlers=handlers).run()
+            state = WorkflowRunner(spec, root=root, handlers=handlers).run(on_acquired=on_acquired)
+        if state["state"] == "PAUSED" and len(spec.steps) == 1:
+            outputs = state["steps"][spec.steps[0].step_id]["outputs"]
+            plan = root.parent.parent / "jobs" / spec.workflow_id
+            if (plan / ".registration.lock").is_file():
+                _publish_pause_confirmation(PausePaths(Path(outputs["lineage_root"])), root, plan)
+        return state
     finally:
         flush_all()
 
@@ -1414,7 +1473,7 @@ def drain_notifications(root: str | Path, *, timeout: float = 7.0) -> dict[str, 
     requeued = dispatcher.requeue_blocked()
     dispatcher.flush(timeout)
     states = [dispatcher.store.read_delivery(event.event_id) for event in dispatcher.store.iter_events()]
-    pending = sum(1 for state in states if state is not None and state.status != "DELIVERED")
+    pending = sum(1 for state in states if state is not None and state.status not in {"DELIVERED", "SUPERSEDED"})
     delivered = sum(1 for state in states if state is not None and state.status == "DELIVERED")
     dispatcher.close(timeout=max(0.0, timeout - 0.01))
     return {"requeued": requeued, "pending": pending, "delivered": delivered, "legacy_migrated": legacy["migrated"], "legacy_unknown": legacy["unknown"]}
@@ -1448,6 +1507,11 @@ def main(argv: list[str] | None = None) -> int:
     job.add_argument("--runs-root", type=Path, default=RUNS_ROOT)
     job.add_argument("--check", action="store_true", help="validate and show the resolved plan without writes or computation")
     job.set_defaults(kind="job")
+    for name in ("pause", "resume", "status"):
+        control = subparsers.add_parser(name, help=f"{name} a registered ordinary training job")
+        control.add_argument("config", type=Path)
+        control.add_argument("--runs-root", type=Path, default=RUNS_ROOT)
+        control.set_defaults(kind=name)
     audit = subparsers.add_parser("b64-perf-audit", help="bounded in-memory B64 diagnostic; no artifact publication")
     audit.add_argument("config", type=Path)
     audit.set_defaults(kind="b64-perf-audit")
@@ -1499,6 +1563,13 @@ def main(argv: list[str] | None = None) -> int:
                                          run_id="b64-perf-audit", code_identity=_entrypoint_code_identity()):
                 subprocess.run([sys.executable, "-m", "gocube_golden.b64_perf_audit", str(args.config.resolve())], check=True)
         result = {"output": payload["output"]}
+    elif args.kind in {"pause", "status"}:
+        from .operator_pause import RegisteredTraining
+        control = RegisteredTraining(payload, args.runs_root)
+        result = control.pause(_publish_pause_confirmation) if args.kind == "pause" else control.status()
+    elif args.kind == "resume":
+        launch_operator_job(payload, runs_root=args.runs_root, check_only=True)
+        result = launch_operator_job(payload, runs_root=args.runs_root, resume_only=True)
     elif args.kind == "job":
         result = launch_operator_job(payload, runs_root=args.runs_root, check_only=args.check)
     elif args.kind == "run":
@@ -1518,12 +1589,10 @@ def main(argv: list[str] | None = None) -> int:
                     raise RuntimeError(
                         "workflow controller requires the internal startup handshake"
                     )
-                _send_controller_ready(
-                    startup_ready_fd,
-                    spec,
-                    _entrypoint_code_identity(),
+                result = run_workflow_from_config(
+                    payload, runs_root=args.runs_root,
+                    on_acquired=lambda: _send_controller_ready(startup_ready_fd, spec, _entrypoint_code_identity()),
                 )
-                result = run_workflow_from_config(payload, runs_root=args.runs_root)
             finally:
                 _close_startup_fd(startup_ready_fd)
         else:

@@ -1,0 +1,240 @@
+"""Request and observe cooperative pauses of registered ordinary training jobs."""
+from __future__ import annotations
+
+from contextlib import contextmanager
+import fcntl
+import json
+from pathlib import Path
+import sys
+import time
+import uuid
+
+from ..process_supervision import atomic_write_json
+from .immutable_runtime import execution_commit_from_lineage
+from .operator_job import parse_job
+from .pause import MAX_PAUSE_SECONDS, TARGET_PAUSE_SECONDS, PausePaths, Snapshot, sync_directory
+from .workflow import WorkflowSpec
+
+
+def _read(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def workflow_busy(workflow):
+    # Unlike PIDs and timestamps, kernel locks do not survive a reboot.
+    with (workflow / "workflow.lock").open("r") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+    return False
+
+
+def _resume_authorized(paths, request_id):
+    try:
+        return _read(paths.resume)["id"] == request_id
+    except FileNotFoundError:
+        return False
+
+
+def _released_pause(paths, workflow):
+    if workflow_busy(workflow):
+        return None
+    try:
+        request = _read(paths.request)
+        lineage = _read(paths.state)
+        workflow_state = _read(workflow / "state.json")
+    except FileNotFoundError:
+        return None
+    if (lineage["state"] == workflow_state["state"] == "PAUSED"
+            and lineage["pause"]["id"] == request["id"]
+            and not _resume_authorized(paths, request["id"])):
+        return lineage
+    return None
+
+
+def persist_shutdown_ready(paths, workflow):
+    """Called under the registration lock, after the workflow lease ends."""
+    lineage = _released_pause(paths, workflow)
+    if lineage is None:
+        return None
+    progress = lineage["pause"]
+    if "shutdown_ready_at" not in progress:
+        if (paths.state.parent / "active-child.json").exists():
+            raise RuntimeError("pause still has a supervised generation child")
+        manifest = paths.snapshot_manifest(progress)
+        if manifest is not None:
+            for directory in (manifest.parent, manifest.parent.parent, manifest.parent.parent.parent):
+                sync_directory(directory)
+        # The supervisors returned after their process groups exited. Make
+        # both state renames and their parent directories durable before
+        # recording the timestamp used by the operator and the outbox.
+        for directory in (paths.request.parent, paths.state.parent, paths.lineage,
+                          paths.lineage.parent, workflow, workflow.parent):
+            sync_directory(directory)
+        now = time.time()
+        elapsed = max(0., now - progress["requested_at"])
+        progress.update(shutdown_ready_at=now, elapsed_seconds=elapsed,
+                        target_exceeded=elapsed > TARGET_PAUSE_SECONDS,
+                        deadline_exceeded=elapsed > MAX_PAUSE_SECONDS)
+        atomic_write_json(paths.state, lineage, strict=True)
+    else:
+        sync_directory(paths.state.parent)
+    return progress
+
+
+@contextmanager
+def shutdown_delivery_guard(owner_root, event):
+    """Serialize a current shutdown notice with resume, including outbox retry."""
+    if event.event_type != "RUN_STOPPED" or "shutdown_ready_at" not in event.payload:
+        yield True
+        return
+    if owner_root.parent.name != "active":
+        yield False
+        return
+    base = owner_root.parent.parent / "orchestration"
+    workflow = base / "workflows" / owner_root.name
+    try:
+        lock = (base / "jobs" / owner_root.name / ".registration.lock").open("r")
+    except FileNotFoundError:
+        yield False
+        return
+    except OSError:
+        yield None
+        return
+    with lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield None  # Publication or an operator command still owns the lock.
+            return
+        try:
+            state = _released_pause(PausePaths(owner_root), workflow)
+        except FileNotFoundError:
+            state = None
+        except (OSError, ValueError, KeyError):
+            yield None
+            return
+        yield (state is not None and event.action_id == "pause:" + state["pause"]["id"]
+               and state["pause"].get("shutdown_ready_at") == event.payload["shutdown_ready_at"])
+
+
+class RegisteredTraining:
+    def __init__(self, payload, runs_root):
+        job = parse_job(payload)
+        self.job_id = job["run_id"]
+        base = Path(runs_root).resolve() / job["topology"]
+        self.plan = base / "orchestration" / "jobs" / self.job_id
+        if _read(self.plan / "parameters.json") != job:
+            raise ValueError("parameters differ from registered job")
+        spec = WorkflowSpec.from_dict(_read(self.plan / "resolved.json")["workflow"])
+        if (spec.workflow_id != self.job_id or len(spec.steps) != 1
+                or spec.steps[0].action != "continuous_training"
+                or spec.steps[0].config["lineage_id"] != self.job_id):
+            raise ValueError("pause requires an ordinary training job with a single continuous step")
+        self.workflow = base / "orchestration" / "workflows" / self.job_id
+        self.paths = PausePaths(base / "active" / self.job_id)
+        manifest = _read(self.paths.lineage / "manifest.json")
+        if (manifest["status"] != "ACTIVE" or manifest["lineage_id"] != self.job_id
+                or manifest["topology"] != job["topology"]
+                or execution_commit_from_lineage(self.paths.lineage) != _read(self.plan / "execution-commit.json")["commit"]):
+            raise ValueError("lineage identity or execution pin differs from registered job")
+
+    def busy(self):
+        return workflow_busy(self.workflow)
+
+    def status(self):
+        busy = self.busy()
+        lineage = _read(self.paths.state)
+        workflow = _read(self.workflow / "state.json")["state"]
+        result = {"run_id": self.job_id, "state": lineage["state"], "controller_active": busy,
+                  "pause_supported": lineage.get("pause_protocol") == 1,
+                  "stage": lineage.get("active_phase"), "generation": lineage.get("active_generation")}
+        if lineage["state"] == "PAUSED":
+            result.update(lineage["pause"])
+        try:
+            request = _read(self.paths.request)
+        except FileNotFoundError:
+            request = None
+        if request is not None:
+            result.update(state="PAUSING", elapsed_seconds=round(time.time() - request["requested_at"], 3))
+            if workflow == "PAUSED" and lineage["state"] == "PAUSED" and lineage["pause"]["id"] == request["id"]:
+                result.update(lineage["pause"])
+                if not busy and ("shutdown_ready_at" in lineage["pause"] or lineage["pause"].get("confirmation_published")):
+                    result["state"] = "PAUSED"
+        if workflow in {"FAILED", "STOPPED", "COMPLETED"}:
+            result["state"] = workflow
+            if request is not None:
+                result["error"] = "workflow ended before confirming the pause"
+            return result
+        if result["state"] == "RUNNING" and not busy:
+            result["state"] = "INACTIVE"
+        if lineage["state"] == "PAUSED":
+            if self.resume_authorized(lineage["pause"]["id"]):
+                result["state"] = "RESUMING"
+            elif request is None:
+                return dict(result, state="INACTIVE", error="paused workflow has no pause request")
+        if result["state"] in {"RUNNING", "PAUSING"} and result["stage"] == "generation":
+            heartbeat = self.paths.lineage / "runtime" / "heartbeats" / f"generation-{result['generation']:04d}.json"
+            if heartbeat.exists():
+                data = _read(heartbeat)
+                result.update(stage=data.get("phase"), done=data.get("done"), total=data.get("total"))
+        if result["state"] == "PAUSING":
+            result["elapsed_seconds"] = max(0., time.time() - request["requested_at"])
+            result["seconds_to_deadline"] = max(0, round(MAX_PAUSE_SECONDS - result["elapsed_seconds"], 1))
+        if result["state"] in {"PAUSED", "PAUSING"}:
+            result["target_exceeded"] = result["elapsed_seconds"] > TARGET_PAUSE_SECONDS
+            result["deadline_exceeded"] = result["elapsed_seconds"] > MAX_PAUSE_SECONDS
+        return result
+
+    def resume_authorized(self, request_id):
+        return _resume_authorized(self.paths, request_id)
+
+    def authorize_resume(self):
+        state = self.status()
+        if not state["pause_supported"]:
+            raise ValueError("the pinned controller does not implement cooperative pause")
+        if state["state"] == "RUNNING" or (state["state"] == "RESUMING" and self.busy()):
+            return state
+        if state["state"] == "INACTIVE":
+            lineage = _read(self.paths.state)
+            previous = lineage.get("last_resume_id") or lineage.get("pause", {}).get("id")
+            if previous and self.resume_authorized(previous):
+                return None  # Reconcile a controller lost after consuming resume.
+        if state["state"] == "PAUSING" and not state["controller_active"]:
+            if persist_shutdown_ready(self.paths, self.workflow) is not None:
+                state = self.status()
+        if state["state"] not in {"PAUSED", "RESUMING"} or self.busy():
+            raise ValueError("resume requires a durably paused workflow with no active controller")
+        path = self.paths.snapshot_manifest(state)
+        if path is not None:
+            Snapshot.verified_payload(path, _read(path))
+        atomic_write_json(self.paths.resume, {"id": state["id"]}, strict=True)
+        return None
+
+    def pause(self, publish_confirmation):
+        with (self.plan / ".registration.lock").open("r") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            state = self.status()
+            if not state["pause_supported"]:
+                raise ValueError("the pinned controller does not implement cooperative pause")
+            if state["state"] == "RUNNING":
+                atomic_write_json(self.paths.request, {"id": uuid.uuid4().hex, "requested_at": time.time()}, strict=True)
+            elif state["state"] not in {"PAUSING", "PAUSED"}:
+                raise ValueError("pause requires a running or already paused workflow")
+        next_report = 0.
+        while True:
+            state = self.status()
+            if state.get("error"):
+                raise RuntimeError(state["error"])
+            if state["state"] in {"PAUSING", "PAUSED"} and not state["controller_active"]:
+                publish_confirmation(self.paths, self.workflow, self.plan)
+                state = self.status()
+                if state["state"] == "PAUSED":
+                    return state
+            if state["state"] != "PAUSING" or not state["controller_active"]:
+                raise RuntimeError("controller exited without confirming pause")
+            if time.monotonic() >= next_report:
+                print(json.dumps(state, sort_keys=True), file=sys.stderr, flush=True)
+                next_report = time.monotonic() + 5
+            time.sleep(0.25)

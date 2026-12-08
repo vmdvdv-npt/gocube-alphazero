@@ -325,6 +325,7 @@ class SupervisorV2:
         env: Mapping[str, str] | None = None,
         policy: SupervisorPolicy | None = None,
         completion_check: Callable[[], bool] | None = None,
+        wait_for_descendants: bool = False,
         clock: Callable[[], float] = time.time,
         sleeper: Callable[[float], None] = time.sleep,
     ) -> None:
@@ -342,6 +343,7 @@ class SupervisorV2:
         self.env = dict(env) if env is not None else None
         self.policy = policy or SupervisorPolicy()
         self.completion_check = completion_check
+        self.wait_for_descendants = wait_for_descendants
         self.clock = clock
         self.sleeper = sleeper
 
@@ -398,6 +400,13 @@ class SupervisorV2:
                     action=SupervisorAction.STOP,
                     attempt=active.attempt,
                     reason="active child process group ownership does not match its durable identity",
+                    active_child=active,
+                )
+            if self._completion_confirmed():
+                return RecoveryPlan(
+                    action=SupervisorAction.REATTACH,
+                    attempt=active.attempt,
+                    reason="completed child exited before the controller reconciled it",
                     active_child=active,
                 )
             attempt = active.attempt + 1
@@ -869,6 +878,13 @@ class SupervisorV2:
             raise SupervisorIntegrityError("could not publish active-child identity") from exc
         return process, active
 
+    def _completion_confirmed(self) -> bool:
+        try:
+            return self.completion_check is not None and self.completion_check()
+        except Exception:
+            # A malformed completion marker cannot establish a clean exit.
+            return False
+
     def _monitor(
         self,
         active: ActiveChild,
@@ -879,35 +895,22 @@ class SupervisorV2:
         liveness_changed_at = self._baseline_time(previous[0], active.started_at, now)
         progress_changed_at = self._baseline_time(previous[1], active.started_at, now)
         while True:
-            if process is not None:
-                returncode = process.poll()
-                if returncode is not None:
-                    if int(returncode) == 0:
-                        return 0
-                    raise TechnicalFailure(
-                        f"child exited with code {int(returncode)}",
-                        returncode=int(returncode),
-                    )
-            else:
-                returncode = self._reattached_returncode(active.pid)
-                if returncode is not None:
-                    if returncode == 0:
-                        if process_group_exists(active.process_group):
-                            self._terminate_group(active, reason="reattached child left descendants")
-                        return 0
-                    raise TechnicalFailure(
-                        "reattached child exited with a non-zero status",
-                        returncode=returncode,
-                    )
+            returncode = process.poll() if process is not None else self._reattached_returncode(active.pid)
+            if returncode == 0:
+                if self.wait_for_descendants:
+                    # Keep the lease until teardown finishes, even if the
+                    # operator's wait for a pause acknowledgement times out.
+                    while process_group_exists(active.process_group):
+                        self.sleeper(self.policy.poll_interval_seconds)
+                elif process is None and process_group_exists(active.process_group):
+                    self._terminate_group(active, reason="reattached child left descendants")
+                return 0
+            if returncode is not None:
+                source = "child" if process is not None else "reattached child"
+                raise TechnicalFailure(f"{source} exited with code {int(returncode)}", returncode=int(returncode))
             if process is None and not process_group_exists(active.process_group):
-                if self.completion_check is not None:
-                    try:
-                        if self.completion_check():
-                            return 0
-                    except Exception:
-                        # A completion marker is advisory only; a malformed
-                        # marker must remain a technical failure.
-                        pass
+                if self._completion_confirmed():
+                    return 0
                 returncode = self._reattached_returncode(active.pid)
                 if returncode == 0:
                     return 0

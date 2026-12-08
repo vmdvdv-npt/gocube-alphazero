@@ -437,7 +437,8 @@ def test_reattach_works_with_only_opaque_execution_identity(tmp_path: Path) -> N
             pass
 
 
-def test_reattached_child_can_report_success_after_controller_loss(tmp_path: Path) -> None:
+@pytest.mark.parametrize("already_exited", [False, True])
+def test_reattached_child_can_report_success_after_controller_loss(tmp_path: Path, already_exited) -> None:
     marker = tmp_path / "completed.json"
     first = _supervisor(
         tmp_path,
@@ -469,6 +470,8 @@ def test_reattached_child_can_report_success_after_controller_loss(tmp_path: Pat
     )
 
     try:
+        if already_exited:
+            assert process.wait(timeout=5) == 0
         assert second.plan().action is SupervisorAction.REATTACH
         result = second.run_once()
         assert result.success
@@ -657,3 +660,23 @@ def test_phase_name_does_not_change_progress_policy(tmp_path: Path) -> None:
     status = supervisor.heartbeat_status(child, now=2.0)
 
     assert status.progress_stale
+
+
+@pytest.mark.parametrize("reattached", [False, True])
+def test_successful_generation_waits_for_descendants_without_termination(tmp_path, monkeypatch, reattached):
+    from types import SimpleNamespace
+    from gocube_golden.orchestrator_v2 import supervisor as module
+
+    runner = _supervisor(tmp_path)
+    runner.wait_for_descendants = True
+    heartbeat = runner.liveness_path
+    child = ActiveChild(runner.execution_id, 1, 1234, 1234, time.time(), heartbeat, heartbeat)
+    exists = iter([True, True, False])
+    waits = []
+    monkeypatch.setattr(module, "process_group_exists", lambda group: next(exists))
+    monkeypatch.setattr(runner, "_reattached_returncode", lambda pid: 0)
+    monkeypatch.setattr(runner, "_terminate_group", lambda *a, **kw: pytest.fail("teardown interrupted"))
+    runner.sleeper = waits.append
+    process = None if reattached else SimpleNamespace(poll=lambda: 0)
+    assert runner._monitor(child, process) == 0
+    assert waits == [runner.policy.poll_interval_seconds] * 2

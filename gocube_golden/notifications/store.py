@@ -17,7 +17,7 @@ from .events import OperatorEvent, utc_now
 
 
 DELIVERY_STATUSES = frozenset(
-    {"PENDING", "RETRY_WAIT", "DELIVERED", "BLOCKED_CONFIGURATION", "DELIVERY_UNCERTAIN"}
+    {"PENDING", "RETRY_WAIT", "DELIVERED", "BLOCKED_CONFIGURATION", "DELIVERY_UNCERTAIN", "SUPERSEDED"}
 )
 
 
@@ -225,7 +225,7 @@ class NotificationStore:
 
     def write_delivery(self, state: DeliveryState) -> DeliveryState:
         try:
-            atomic_write_json(self.delivery_path(state.event_id), state.to_dict())
+            atomic_write_json(self.delivery_path(state.event_id), state.to_dict(), strict=True)
         except OSError as exc:
             self._diagnose({"kind": "delivery_state_persist_failed", "event_id": state.event_id, "at": self._now(), "error_code": exc.__class__.__name__})
             raise
@@ -234,7 +234,7 @@ class NotificationStore:
     def pending_events(self) -> Iterator[tuple[OperatorEvent, DeliveryState]]:
         for event in self.iter_events():
             state = self.read_delivery(event.event_id) or self.ensure_delivery(event.event_id)
-            if state.status != "DELIVERED":
+            if state.status not in {"DELIVERED", "SUPERSEDED"}:
                 yield event, state
 
     @contextmanager

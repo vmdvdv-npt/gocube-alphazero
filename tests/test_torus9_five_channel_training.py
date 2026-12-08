@@ -226,13 +226,61 @@ def test_two_generations_commit_replay_rollover_and_restart(parent,tmp_path,monk
     with _test_authority(),pytest.raises(RuntimeError,match='interruption'):
         ordinary.run_generation(request)
     assert not (root/'generation-199.complete.json').exists()
+    check_pause = tree_reuse and not offline
+    if check_pause:
+        from gocube_golden.orchestrator_v2 import pause as pause_module
+        from gocube_golden.orchestrator_v2.pause import GenerationPaused, PausePaths
+        import time
+        monkeypatch.setattr(pause_module, 'POLL_SECONDS', .01)
+        pause = PausePaths(root)
+        def pause_after_update(trainer, games):
+            row = original_step(trainer, games)
+            atomic_write_json(pause.request, {"id": "test", "requested_at": 1})
+            deadline = time.monotonic() + 5
+            while observed() is None:
+                assert time.monotonic() < deadline
+                time.sleep(.001)
+            return row
+        monkeypatch.setattr(ordinary.OrdinaryTrainer, 'step', pause_after_update)
+        with pause_module.watch_pause(pause) as observed, _test_authority(), pytest.raises(GenerationPaused) as paused:
+            ordinary.run_generation(request)
+        assert paused.value.progress["updates"] == 1
+        assert not (root / "generation-199.complete.json").exists()
+        pause.consume_request()
+        with pause_module.watch_pause(pause):
+            pass  # Resume clears the mapped signal before starting the generation.
     monkeypatch.setattr(ordinary.OrdinaryTrainer,'step',original_step)
     with _test_authority():
         first=ordinary.run_generation(request)
     assert len(calls)==(0 if offline else 1)
     validate_generation_commit(root=root,lineage_id=root.name,generation=199,reuse_committed_rolling_replay_identity=True)
+    if check_pause:
+        restored = torch.load(root / first.checkpoint.path, weights_only=False)
+        replay = ordinary.load_replay(restored["replay_buckets"], split="train")
+        uninterrupted = ordinary.OrdinaryTrainer(parent, learning_rate=cfg.training["learning_rate"],
+            seed=cfg.execution["training_master_seed"], batch_size=cfg.training["batch_size"],
+            gradient_clip=cfg.training.get("gradient_clip", 1.0))
+        with _test_authority():
+            expected_metrics = [uninterrupted.step(replay) for _ in range(2)]
+        assert json.loads((root / "training/iter-199.json").read_text())["updates"] == expected_metrics
+        assert model_hash(uninterrupted.model) == restored["metadata"]["model_hash"]
+        for key, moments in uninterrupted.optimizer.state_dict()["state"].items():
+            for name, value in moments.items():
+                assert torch.equal(restored["optimizer_state_dict"]["state"][key][name], value)
     resolver=ArtifactResolver(runs)
     child=resolver.checkpoint(first.checkpoint)
+    if check_pause:
+        from gocube_golden.orchestrator_v2.production_generation import _discard_committed_snapshots
+        next_snapshot = pause.snapshot(200, "training")
+        next_snapshot.mkdir(parents=True)
+        assert pause.generation_root(199).is_dir()
+        for _ in range(2):
+            _discard_committed_snapshots(root, child)
+            assert not pause.generation_root(199).exists()
+            assert next_snapshot.is_dir()
+        assert validate_generation_commit(root=root,lineage_id=root.name,generation=199).checkpoint == first.checkpoint
+        next_snapshot.rmdir()
+        next_snapshot.parent.rmdir()
     with _test_authority():
         second=ordinary.run_generation(ResolvedGenerationInput(child,200,resolved_cfg,output))
     validate_generation_commit(root=root,lineage_id=root.name,generation=200,reuse_committed_rolling_replay_identity=True)
