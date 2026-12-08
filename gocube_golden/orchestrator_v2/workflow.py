@@ -494,6 +494,34 @@ class WorkflowRunner:
             finally:
                 handle.close()
 
+    def prepare_legacy_soft_resume(self, lineage: Path) -> None:
+        """Reopen only an isolated training step misclassified by older controllers."""
+        if len(self.spec.steps) != 1 or not self.state_path.is_file():
+            return
+        step = self.spec.steps[0]
+        if step.action != "continuous_training" or step.config.get("lineage_id") != lineage.name:
+            return
+        if json.loads(self.state_path.read_text()).get("state") != "COMPLETED":
+            return
+        with self._exclusive_lock():
+            state = self._load_or_create()
+            record = state["steps"][step.step_id]
+            output = record["outputs"]
+            if (state["state"] != "COMPLETED" or record["status"] != "COMPLETED"
+                    or output.get("state") != "SOFT_STOPPED"):
+                return
+            saved = json.loads((lineage / "runtime/state.json").read_text())
+            if (saved["state"] != "SOFT_STOPPED" or saved["lineage_id"] != lineage.name
+                    or saved["current_checkpoint"] != output["checkpoint"]):
+                raise WorkflowError("soft-stopped checkpoint differs from workflow result")
+            state["events"].append({"at": _now(), "step_id": step.step_id, "status": "RESUME_REQUESTED"})
+            state["state"] = "RUNNING"
+            record["status"] = "PENDING"
+            state.pop("completed_at", None)
+            record.pop("completed_at", None)
+            record["timestamps"].pop("completed_at", None)
+            self._persist(state)
+
     def _initial_state(self) -> dict[str, object]:
         now = _now()
         return {

@@ -386,3 +386,30 @@ def test_soft_stopped_training_resumes_before_dependent_steps(tmp_path):
     assert run()["state"] == "COMPLETED"
     assert run()["state"] == "COMPLETED"
     assert attempts == [False, True]
+
+
+def test_reopen_old_single_training_result(tmp_path):
+    spec = WorkflowSpec.from_dict({
+        "workflow_id": "legacy", "topology": "torus9",
+        "steps": [{"step_id": "training", "action": "continuous_training",
+                   "config": {"lineage_id": "legacy"}}],
+    })
+    runner = WorkflowRunner(spec, root=tmp_path / "workflow")
+    state = runner._load_or_create()
+    state["state"] = "COMPLETED"
+    checkpoint = {"checkpoint_id": "M3", "sha256": "fixture"}
+    state["steps"]["training"].update(status="COMPLETED", attempts=1, outputs={
+        "state": "SOFT_STOPPED", "checkpoint": checkpoint,
+    })
+    runner._persist(state)
+    lineage = tmp_path / "legacy"
+    (lineage / "runtime").mkdir(parents=True)
+    saved = {"state": "SOFT_STOPPED", "lineage_id": "legacy", "current_checkpoint": {}}
+    path = lineage / "runtime/state.json"
+    path.write_text(json.dumps(saved))
+    with pytest.raises(WorkflowError, match="checkpoint differs"):
+        runner.prepare_legacy_soft_resume(lineage)
+    saved["current_checkpoint"] = checkpoint
+    path.write_text(json.dumps(saved))
+    runner.prepare_legacy_soft_resume(lineage)
+    assert runner._load_or_create()["steps"]["training"]["status"] == "PENDING"

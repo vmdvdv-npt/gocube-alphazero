@@ -407,7 +407,7 @@ tree_reuse; winner_selection — те же поля без id. Default master_se
 
 ## Возобновление, мониторинг и остановка
 
-Для возобновления используйте ту же команду `job`, тот же run_id и неизменный JSON.
+Для паузы одиночного continuous job выполните `production_entrypoint pause <parameters.json> --runs-root <root>` и дождитесь SOFT_STOPPED. Для старых одиночных workflow команда job сверяет сохранённый checkpoint перед восстановлением ошибочно завершённого шага. Для возобновления используйте ту же команду `job`, тот же run_id и неизменный JSON.
 Durable state/lease защищают от дублирования; existing execution-commit сохраняется.
 Это не команда принудительного restart: живой контроллер не заменяется.
 Для новых параметров нужен новый run_id. Не меняйте зарегистрированные parameters,
@@ -534,7 +534,7 @@ Telegram config сохраняется как стандартный `BLOCKED_CO
 маркера ломают contract test и блокируют новый запуск. Старые job продолжают
 исполняться на своём прежнем commit; новую инструкцию читайте вместе с этим pin.
 
-<!-- reviewed-interface-sha256: c0486c8a3a337014bfe27194a4e31f82810c296be33a5da02be843942399c414 -->
+<!-- reviewed-interface-sha256: 593bd5405797bdd9b7a1a5bb0f857c19f639e81a42c7b26e99849088eb231d9f -->
 
 ## B64 bounded performance audit
 

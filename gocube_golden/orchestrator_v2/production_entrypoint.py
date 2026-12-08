@@ -1240,6 +1240,43 @@ def _require_committed_job_code() -> None:
         raise ValueError("Operator jobs require committed implementation code and launch guide; commit/review changes before launching")
 
 
+def pause_operator_job(payload, *, runs_root):
+    """Deliver the normal soft-stop signal to the registered continuous controller."""
+    from .operator_job import parse_job
+
+    job = parse_job(payload)
+    job_id = job["run_id"]
+    base = Path(runs_root).resolve() / job["topology"]
+    plan = base / "orchestration" / "jobs" / job_id
+    if load_v2_config(plan / "parameters.json") != job:
+        raise ValueError("parameters differ from registered job")
+    spec = _workflow_spec_from_payload(load_v2_config(plan / "resolved.json"))
+    if len(spec.steps) != 1 or spec.steps[0].action != "continuous_training":
+        raise ValueError("pause requires a single continuous training step")
+    lineage = load_v2_config(base / "active" / job_id / "runtime/state.json")
+    if lineage["state"] == "SOFT_STOPPED":
+        return {"state": "SOFT_STOPPED", "run_id": job_id}
+    if lineage["state"] != "RUNNING":
+        raise ValueError("continuous training is not running")
+    lease = load_v2_config(base / "orchestration/workflows" / job_id / "runtime/controller.json")
+    pid = lease["pid"]
+    fd = os.pidfd_open(pid)
+    try:
+        proc = Path("/proc") / str(pid)
+        argv = (proc / "cmdline").read_bytes().split(b"\0")
+        expected = [b"-m", b"gocube_golden.orchestrator_v2.production_entrypoint",
+                    b"workflow", os.fsencode(plan / "resolved.json")]
+        caught = next(line.split()[1] for line in (proc / "status").read_text().splitlines()
+                      if line.startswith("SigCgt:"))
+        if (lease["workflow_id"] != job_id or argv[1:5] != expected or b"--controller" not in argv
+                or not int(caught, 16) & (1 << (signal.SIGTERM - 1))):
+            raise ValueError("continuous controller or soft-stop signal handler is not ready")
+        signal.pidfd_send_signal(fd, signal.SIGTERM)
+    finally:
+        os.close(fd)
+    return {"state": "SOFT_STOP_SIGNAL_SENT", "run_id": job_id}
+
+
 def launch_operator_job(payload: Mapping[str, object], *, runs_root: str | Path | None = None,
                         check_only: bool = False) -> dict[str, object]:
     """Accept parameters only; compile and delegate to the standard V2 controller."""
@@ -1288,6 +1325,8 @@ def launch_operator_job(payload: Mapping[str, object], *, runs_root: str | Path 
         if new_registration:
             atomic_write_text(plan_root / "operator-guide.json", canonical_json(guide) + "\n")
         resolved_spec = _workflow_spec_from_payload(resolved)
+        workflow = WorkflowRunner(resolved_spec, root=plan_root.parent.parent / "workflows" / resolved_spec.workflow_id)
+        workflow.prepare_legacy_soft_resume(root / normalized["topology"] / "active" / normalized["run_id"])
         with _authority(
             mode="workflow",
             topology=resolved_spec.topology,
@@ -1448,6 +1487,10 @@ def main(argv: list[str] | None = None) -> int:
     job.add_argument("--runs-root", type=Path, default=RUNS_ROOT)
     job.add_argument("--check", action="store_true", help="validate and show the resolved plan without writes or computation")
     job.set_defaults(kind="job")
+    pause = subparsers.add_parser("pause", help="soft-stop a registered continuous training job")
+    pause.add_argument("config", type=Path)
+    pause.add_argument("--runs-root", type=Path, default=RUNS_ROOT)
+    pause.set_defaults(kind="pause")
     audit = subparsers.add_parser("b64-perf-audit", help="bounded in-memory B64 diagnostic; no artifact publication")
     audit.add_argument("config", type=Path)
     audit.set_defaults(kind="b64-perf-audit")
@@ -1499,6 +1542,8 @@ def main(argv: list[str] | None = None) -> int:
                                          run_id="b64-perf-audit", code_identity=_entrypoint_code_identity()):
                 subprocess.run([sys.executable, "-m", "gocube_golden.b64_perf_audit", str(args.config.resolve())], check=True)
         result = {"output": payload["output"]}
+    elif args.kind == "pause":
+        result = pause_operator_job(payload, runs_root=args.runs_root)
     elif args.kind == "job":
         result = launch_operator_job(payload, runs_root=args.runs_root, check_only=args.check)
     elif args.kind == "run":
