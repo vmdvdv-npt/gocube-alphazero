@@ -172,3 +172,37 @@ def test_process_exit_during_snapshot_keeps_previous_commit(tmp_path):
     (directory / digest).write_bytes(b"corrupt")
     with pytest.raises(ValueError, match="SHA-256"):
         snapshot.load(lambda stream: stream.read())
+
+
+@pytest.mark.parametrize("rename_completed", [False, True])
+def test_snapshot_collects_orphans_only_after_syncing_replacement_manifest(tmp_path, monkeypatch, rename_completed):
+    directory = PausePaths(tmp_path).snapshot(1, "training")
+    snapshot = Snapshot(directory, {"generation": 1})
+    snapshot.save(lambda stream: stream.write(b"first"))
+    old = snapshot.verified_payload(snapshot.manifest, json.loads(snapshot.manifest.read_text()))
+    orphan = directory / "tmpabcdefgh"
+    orphan.write_bytes(b"interrupted write")
+    unrelated = directory / "notes.txt"
+    unrelated.write_text("preserve")
+    write_manifest = pause.atomic_write_json
+
+    def interrupt(path, value, *, strict):
+        assert old.read_bytes() == b"first"
+        assert orphan.exists()
+        if rename_completed:
+            write_manifest(path, value)
+        raise OSError("interrupted manifest")
+
+    monkeypatch.setattr(pause, "atomic_write_json", interrupt)
+    with pytest.raises(OSError, match="interrupted manifest"):
+        snapshot.save(lambda stream: stream.write(b"second"))
+    # If a crash rolls back the manifest rename, its previous payload is
+    # still intact. If the rename survives, the new payload is complete.
+    assert snapshot.load(lambda stream: stream.read()) == (b"second" if rename_completed else b"first")
+    assert old.exists() and orphan.exists()
+    monkeypatch.setattr(pause, "atomic_write_json", write_manifest)
+    for _ in range(2):
+        snapshot.save(lambda stream: stream.write(b"second"))
+        assert snapshot.load(lambda stream: stream.read()) == b"second"
+        assert not old.exists() and not orphan.exists()
+    assert unrelated.read_text() == "preserve"

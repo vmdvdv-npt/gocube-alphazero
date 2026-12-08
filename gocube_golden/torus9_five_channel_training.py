@@ -507,7 +507,7 @@ def run_generation(resolved):
                 telemetry.update(pcr_telemetry)
                 atomic_write_json(path.with_suffix('.telemetry.json'), telemetry)
                 atomic_write_json(identity_path, {'request': expected, 'shard': shard,
-                    **({'pcr_telemetry': pcr_telemetry} if caps else {})})
+                    **({'pcr_telemetry': pcr_telemetry} if caps else {})}, strict=True)
                 fresh_shards.append(shard)
                 del result, games
         else:

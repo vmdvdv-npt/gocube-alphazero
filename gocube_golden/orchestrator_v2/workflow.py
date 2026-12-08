@@ -103,7 +103,7 @@ class WorkflowControllerLease:
     def __exit__(self, _exc_type: object, _exc: object, _tb: object) -> None:
         self._stop.set()
         if self._thread is not None:
-            self._thread.join(timeout=max(1.0, self.interval_seconds * 2.0))
+            self._thread.join()
         try:
             current = json.loads(self.path.read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError, json.JSONDecodeError):
@@ -716,7 +716,7 @@ class WorkflowRunner:
         return (isinstance(exc, WorkflowDecisionRequired)
                 or "supervisor-stop.json" in text or "durable supervisor stop" in text)
 
-    def run(self, *, on_pause=None, on_acquired=None) -> Mapping[str, object]:
+    def run(self, *, on_acquired=None) -> Mapping[str, object]:
         with self._exclusive_lock():
             state = self._load_or_create()
             if on_acquired is not None:
@@ -817,8 +817,6 @@ class WorkflowRunner:
                                 and result.get("state") == "PAUSED"):
                             record["status"] = state["state"] = "PAUSED"
                             self._persist(state)
-                            if on_pause is not None:
-                                on_pause(record["outputs"])
                             return state
                         record["status"] = "COMPLETED"
                         completed_at = _now()
@@ -851,8 +849,8 @@ class WorkflowRunner:
                         raise
                     except Exception as exc:
                         if state["state"] == "PAUSED":
-                            # Durable compute state survives an outbox/disk
-                            # failure during the acknowledgement callback.
+                            # An interrupted state write can be reconciled
+                            # from the independently persisted training state.
                             raise
                         record["error"] = {"type": type(exc).__name__, "message": str(exc)}
                         error_at = _now()

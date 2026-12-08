@@ -1,5 +1,6 @@
 """Structured operator events and durable notification delivery."""
 from __future__ import annotations
+from functools import partial
 from .compatibility import (
     LegacyEnvelope,
     legacy_key_event_id,
@@ -40,13 +41,16 @@ def create_telegram_dispatcher(owner_root: str | Path) -> NotificationDispatcher
     a bounded, inspectable local event/delivery state.
     """
     from .telegram import load_config
+    from ..orchestrator_v2.operator_pause import shutdown_delivery_guard
 
     config = load_config()
     transport = None if config is None else TelegramTransport(*config)
+    store = NotificationStore(owner_root)
     return NotificationDispatcher(
-        NotificationStore(owner_root),
+        store,
         transport=transport,
         enabled=config is not None,
+        delivery_guard=partial(shutdown_delivery_guard, store.owner_root),
     )
 
 __all__ = [

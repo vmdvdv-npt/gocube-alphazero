@@ -1,25 +1,27 @@
 """Control the real workflow/continuous state machines on temporary lineage data."""
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
+import fcntl
 import json
 from threading import Event
 import time
 
 import pytest
 
-from gocube_golden.notifications import RecordingEventSink
+from gocube_golden.notifications import NotificationDispatcher, NotificationStore, RecordingEventSink
 from gocube_golden.notifications import telegram
 from gocube_golden.orchestrator_v2 import pause, operator_job, production_entrypoint as entry
 from gocube_golden.orchestrator_v2.immutable_runtime import ImmutableRuntimeManager
-from gocube_golden.orchestrator_v2.operator_pause import RegisteredTraining
+from gocube_golden.orchestrator_v2.operator_pause import RegisteredTraining, shutdown_delivery_guard
 from gocube_golden.orchestrator_v2.pause import PausePaths
 from gocube_golden.process_supervision import atomic_write_json
 from test_orchestrator_operator_job import parent
 from test_orchestrator_v2_continuous_training import _runner
 
 
-@pytest.mark.parametrize("late", [False, True])
+@pytest.mark.parametrize(("late", "controller_loss"), [(False, False), (True, False), (False, True)])
 def test_public_commands_pause_at_arena_boundary_and_resume_same_workflow(
-        parent, tmp_path, monkeypatch, capsys, late):
+        parent, tmp_path, monkeypatch, capsys, late, controller_loss):
     monkeypatch.setattr(pause, "POLL_SECONDS", .01)
     events = RecordingEventSink()
     runner, train, arena, resolver, _ = _runner(tmp_path, generations=2, cadence=1, notifier=events)
@@ -28,6 +30,7 @@ def test_public_commands_pause_at_arena_boundary_and_resume_same_workflow(
     file = tmp_path / "parameters.json"
     atomic_write_json(file, params)
     paths = PausePaths(runner.lineage_root)
+    workflow = resolver.runs_root / "torus9" / "orchestration" / "workflows" / runner.config.lineage_id
     entered = Event()
     synthetic_arena = arena.run
 
@@ -43,6 +46,22 @@ def test_public_commands_pause_at_arena_boundary_and_resume_same_workflow(
 
     monkeypatch.setattr(arena, "run", wait_for_pause)
     monkeypatch.setattr(entry, "TelegramNotifier", lambda _: events)
+    original_publish = events.publish
+    stop_attempts = []
+
+    def publish(event):
+        if event.action_id.startswith("pause:"):
+            assert not control.busy()
+            assert not (workflow / "runtime" / "controller.json").exists()
+            assert json.loads((workflow / "state.json").read_text())["state"] == "PAUSED"
+            assert json.loads(paths.state.read_text())["pause"]["shutdown_ready_at"] == event.payload["shutdown_ready_at"]
+            assert not (paths.state.parent / "active-child.json").exists()
+            stop_attempts.append(event)
+            if controller_loss and len(stop_attempts) == 1:
+                raise SystemExit("lost controller before outbox publish")
+        return original_publish(event)
+
+    monkeypatch.setattr(events, "publish", publish)
     monkeypatch.setattr(telegram, "load_config", lambda: ("mock", "mock"))
     monkeypatch.setattr(entry, "_require_committed_job_code", lambda: None)
     monkeypatch.setattr(entry, "_entrypoint_code_identity", lambda: "test")
@@ -69,34 +88,93 @@ def test_public_commands_pause_at_arena_boundary_and_resume_same_workflow(
         assert control.status()["stage"] == "arena"
         assert entry.main(["resume", *args]) == 0  # Already running.
         assert len(launched) == 1
-        if late:
-            atomic_write_json(paths.request, {"id": "late", "requested_at": time.time() - pause.MAX_PAUSE_SECONDS - 1})
-            with pytest.raises(RuntimeError, match="deadline exceeded"):
-                entry.main(["pause", *args])
+        if late or controller_loss:
+            age = pause.MAX_PAUSE_SECONDS + 1 if late else 0
+            atomic_write_json(paths.request, {"id": "operator", "requested_at": time.time() - age})
+            if late:
+                assert entry.main(["pause", *args]) == 0
         else:
             start = time.monotonic()
             assert entry.main(["pause", *args]) == 0
             measured = time.monotonic() - start
-        assert future.result(timeout=10)["state"] == "PAUSED"
+        if controller_loss:
+            with pytest.raises(SystemExit, match="lost controller"):
+                future.result(timeout=10)
+            assert not any(e.action_id.startswith("pause:") for e in events.events)
+        else:
+            assert future.result(timeout=10)["state"] == "PAUSED"
     state = control.status()
     assert state["state"] == "PAUSED" and not state["controller_active"]
     assert state["stage"] == "arena completed" and state["generation"] == 21
     assert len(arena.requests) == 1
-    if late:
-        assert "error" in state
-        assert not any("Safe to shut down" in str(e.payload) for e in events.events)
-    else:
-        assert entry.main(["pause", *args]) == 0
-        assert entry.main(["status", *args]) == 0
-        assert sum("Safe to shut down" in str(e.payload) for e in events.events) == 1
+    assert state["deadline_exceeded"] == late
+    assert "error" not in state
+    assert entry.main(["pause", *args]) == 0
+    assert entry.main(["status", *args]) == 0
+    notices = [e for e in events.events if e.action_id.startswith("pause:")]
+    assert len(notices) == 1 and "Safe to shut down" in notices[0].payload["reason"]
+    assert ("30-minute pause window" in notices[0].payload["reason"]) == late
+    assert len({event.event_id for event in stop_attempts}) == 1
+    assert len({event.payload["shutdown_ready_at"] for event in stop_attempts}) == 1
+    if not late and not controller_loss:
         capsys.readouterr()
         print("CPU pause CLI seconds", measured)
+    monkeypatch.setattr(telegram, "load_config", lambda: None)
     assert entry.main(["resume", *args]) == 0
     assert len(launched) == 2
     assert control.status()["state"] == "RESUMING"
     assert run_workflow()["state"] == "COMPLETED"
     assert train.calls == [21, 22] and len(arena.requests) == 2
     assert json.loads((paths.lineage / "manifest.json").read_text())["status"] == "ACTIVE"
+
+
+@pytest.mark.parametrize("resumed", [False, True])
+def test_saved_confirmation_retries_only_for_the_current_pause(tmp_path, monkeypatch, resumed):
+    from types import SimpleNamespace
+
+    topology = tmp_path / "torus9"
+    paths = PausePaths(topology / "active" / "test")
+    workflow = topology / "orchestration" / "workflows" / "test"
+    plan = topology / "orchestration" / "jobs" / "test"
+    plan.mkdir(parents=True)
+    workflow.mkdir(parents=True)
+    (plan / ".registration.lock").touch()
+    (workflow / "workflow.lock").touch()
+    request = {"id": "pause1", "requested_at": time.time()}
+    atomic_write_json(paths.request, request)
+    atomic_write_json(paths.state, {"state": "PAUSED", "pause": {
+        **request, "generation": 199, "stage": "training", "completed_games": 128, "saved_games": 0}})
+    atomic_write_json(workflow / "state.json", {"state": "PAUSED"})
+
+    store = NotificationStore(paths.lineage)
+    offline = NotificationDispatcher(store, transport=None, enabled=False, background=False)
+    monkeypatch.setattr(entry, "TelegramNotifier", lambda _: offline)
+    with (workflow / "workflow.lock").open("r") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        entry._publish_pause_confirmation(paths, workflow, plan)
+        assert list(store.iter_events()) == []
+    active_child = paths.state.parent / "active-child.json"
+    atomic_write_json(active_child, {"pid": 123})
+    with pytest.raises(RuntimeError, match="supervised generation child"):
+        entry._publish_pause_confirmation(paths, workflow, plan)
+    assert list(store.iter_events()) == []
+    active_child.unlink()
+    entry._publish_pause_confirmation(paths, workflow, plan)
+    event, = store.iter_events()
+    assert store.read_delivery(event.event_id).status == "BLOCKED_CONFIGURATION"
+
+    if resumed:
+        atomic_write_json(paths.resume, {"id": request["id"]})
+    messages = []
+    dispatcher = NotificationDispatcher(
+        store, transport=SimpleNamespace(send=lambda text: messages.append(text)), background=False,
+        delivery_guard=partial(shutdown_delivery_guard, paths.lineage),
+    )
+    assert dispatcher.requeue_blocked() == 1
+    dispatcher.flush()
+    dispatcher.flush()
+    assert store.read_delivery(event.event_id).status == ("SUPERSEDED" if resumed else "DELIVERED")
+    assert len(messages) == (0 if resumed else 1)
 
 
 def test_pause_reconciles_inflight_child_after_controller_loss(tmp_path):

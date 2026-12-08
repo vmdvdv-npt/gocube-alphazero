@@ -28,7 +28,7 @@ from .artifact_resolver import ArtifactResolver, ResolvedCheckpointNode, Resolve
 from .contracts import EvaluationIdentity, StartsetRef
 from .experiment_runner import LineageFactory, TrainOne
 from .generation_runner import OutputLineage
-from .pause import GenerationPaused, PausePaths, watch_pause
+from .pause import GenerationPaused, PausePaths, sync_directory, watch_pause
 from .production_generation import ProductionTrainOne
 from .immutable_runtime import execution_report_from_lineage
 from .torus9_production import Torus9ProductionLineage
@@ -582,15 +582,19 @@ class ContinuousTrainingRunnerV2:
             resume = _read_object(receipt, "resume request") if receipt.exists() else {}
             if resume.get("id") != state["pause"]["id"]:
                 return self._result(state, original_parent, current, [], self._stored_arenas(state))
+            progress = state.pop("pause")
+            pause.retire_paused_result(progress)
             if pause.request.exists():
                 if _read_object(pause.request, "pause request")["id"] != resume["id"]:
                     raise ValueError("resume request differs from paused boundary")
                 pause.consume_request()
-            progress = state["pause"]
-            state["state"] = "RUNNING"
+            state.update(state="RUNNING", last_resume_id=resume["id"])
             self._persist_state(state)
+            sync_directory(pause.state.parent)
             self._notify_operator("START", f"Resuming M{progress['generation']} from {progress['stage']}",
-                                  key_suffix=f"resume:{resume['id']}", payload=progress)
+                                  key_suffix=f"resume:{resume['id']}", payload={
+                                      key: value for key, value in progress.items() if key != "snapshot"
+                                  })
 
         observed_pause = stack.enter_context(watch_pause(pause))
 

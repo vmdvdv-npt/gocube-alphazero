@@ -4,8 +4,10 @@ from __future__ import annotations
 import argparse
 from dataclasses import replace
 from datetime import datetime, timezone
+import fcntl
 import json
 import __main__
+import logging
 import math
 import os
 from pathlib import Path
@@ -27,7 +29,7 @@ from .artifact_resolver import ArtifactResolver
 from .continuous_training import ContinuousTrainingConfig, ContinuousTrainingRunnerV2
 from .contracts import StartsetRef
 from .generation_runner import OutputLineage
-from .pause import MAX_PAUSE_SECONDS, PausePaths
+from .pause import PausePaths
 from .execution_permit import (
     _child_execution_permit,
     _production_authority,
@@ -54,6 +56,9 @@ from ..performance_tuning import (
     scientific_contract_fingerprint,
 )
 from tools.arena_engine import ArenaExecutionConfig, DEFAULT_MASTER_SEED
+
+
+_LOG = logging.getLogger(__name__)
 
 
 def TelegramNotifier(paths: object) -> object:
@@ -1258,15 +1263,16 @@ def launch_operator_job(payload: Mapping[str, object], *, runs_root: str | Path 
     if check_only:
         return {"state": "VALIDATED", "operator_guide": guide, "telegram_configured": configured,
                 "parameters": normalized, "resolved": resolved}
-    if not configured:
+    plan_root = root / normalized["topology"] / "orchestration" / "jobs" / normalized["run_id"]
+    pin_path = plan_root / "execution-commit.json"
+    pause_paths = PausePaths(root / normalized["topology"] / ACTIVE / normalized["run_id"])
+    if not configured and not (pin_path.is_file() and (resume_only or pause_paths.request.is_file())):
         raise ValueError("Telegram is not configured. Configure the standard telegram.env before launching; "
                          "operator jobs cannot disable lifecycle notifications.")
     _require_file_backed_entrypoint()
     _require_committed_job_code()
-    plan_root = root / normalized["topology"] / "orchestration" / "jobs" / normalized["run_id"]
     # Serialize registration so simultaneous invocations cannot mix two plans.
-    import fcntl
-    if resume_only and not (plan_root / "execution-commit.json").is_file():
+    if resume_only and not pin_path.is_file():
         raise ValueError("resume requires an existing registered job")
     plan_root.mkdir(parents=True, exist_ok=True)
     with (plan_root / ".registration.lock").open("a") as lock:
@@ -1278,7 +1284,6 @@ def launch_operator_job(payload: Mapping[str, object], *, runs_root: str | Path 
             if path.exists() and path.read_text(encoding="utf-8") != text:
                 raise ValueError(f"Operator job {normalized['run_id']!r} already has different parameters; use a new run_id")
         commit = _entrypoint_code_identity()
-        pin_path = plan_root / "execution-commit.json"
         new_registration = not pin_path.exists()
         if pin_path.exists():
             commit = str(load_v2_config(pin_path)["commit"])
@@ -1287,7 +1292,7 @@ def launch_operator_job(payload: Mapping[str, object], *, runs_root: str | Path 
             existing = RegisteredTraining(payload, root).authorize_resume()
             if existing is not None:
                 return existing
-        elif PausePaths(root / normalized["topology"] / ACTIVE / normalized["run_id"]).request.exists():
+        elif pause_paths.request.exists():
             from .operator_pause import RegisteredTraining
             state = RegisteredTraining(payload, root).status()
             if state["state"] != "PAUSING" or state["controller_active"]:
@@ -1317,6 +1322,37 @@ def launch_operator_job(payload: Mapping[str, object], *, runs_root: str | Path 
                 return _launch_durable_workflow_controller(
                     plan_root / "resolved.json", runs_root=root, runtime=runtime
                 )
+
+
+def _publish_pause_confirmation(paths, workflow, plan):
+    from .operator_pause import persist_shutdown_ready
+
+    with (plan / ".registration.lock").open("r") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        progress = persist_shutdown_ready(paths, workflow)
+        if progress is None:
+            return
+        reason = (f"M{progress['generation']}, {progress['stage']}. "
+                  f"Completed games: {progress['completed_games']}. "
+                  f"Saved unfinished games: {progress['saved_games']}. "
+                  f"Pause took {progress['elapsed_seconds']:.1f} s. Safe to shut down.")
+        if progress["target_exceeded"]:
+            reason += " The 15-minute pause target was exceeded."
+        if progress["deadline_exceeded"]:
+            reason += " The 30-minute pause window was exceeded."
+        event = operator_event("RUN_STOPPED", topology=paths.lineage.parent.parent.name,
+                               owner_type="lineage", owner_id=paths.lineage.name,
+                               action_id="pause:" + progress["id"], message=reason,
+                               payload={"reason": reason, "shutdown_ready_at": progress["shutdown_ready_at"],
+                                        "elapsed_seconds": progress["elapsed_seconds"],
+                                        "deadline_exceeded": progress["deadline_exceeded"]})
+        try:
+            coerce_event_sink(TelegramNotifier(_notification_paths(paths.lineage))).publish(event)
+        except (OSError, RuntimeError, ValueError):
+            _LOG.exception("Could not enqueue pause confirmation for %s", paths.lineage.name)
+    # Delivery may acquire the registration lock. Compute and workflow state
+    # were already finalized before publishing to the independent outbox.
+    flush_all()
 
 
 def run_workflow_from_config(
@@ -1389,27 +1425,15 @@ def run_workflow_from_config(
         ),
     )
 
-    def confirm_pause(outputs):
-        paths = PausePaths(Path(outputs["lineage_root"]))
-        state = load_v2_config(paths.state)
-        progress = state["pause"]
-        elapsed = progress.setdefault("elapsed_seconds", time.time() - progress["requested_at"])
-        atomic_write_json(paths.state, state)
-        reason = (f"M{progress['generation']}, {progress['stage']}. "
-                  f"Completed games: {progress['completed_games']}. "
-                  f"Saved unfinished games: {progress['saved_games']}. Pause took {elapsed:.1f} s.")
-        on_time = 0 <= elapsed <= MAX_PAUSE_SECONDS
-        reason += (" Safe to shut down." if on_time else " Pause deadline exceeded; check status.")
-        sink = coerce_event_sink(TelegramNotifier(_notification_paths(paths.lineage)))
-        sink.publish(operator_event("RUN_STOPPED" if on_time else "CRITICAL", topology=spec.topology,
-                     owner_type="lineage", owner_id=paths.lineage.name, action_id="pause:" + progress["id"],
-                     message=reason, payload={**progress, "reason": reason}))
-        progress["confirmation_published"] = True
-        atomic_write_json(paths.state, state)
-
     try:
         with _authority(mode="workflow", topology=spec.topology, run_id=spec.workflow_id):
-            return WorkflowRunner(spec, root=root, handlers=handlers).run(on_pause=confirm_pause, on_acquired=on_acquired)
+            state = WorkflowRunner(spec, root=root, handlers=handlers).run(on_acquired=on_acquired)
+        if state["state"] == "PAUSED" and len(spec.steps) == 1:
+            outputs = state["steps"][spec.steps[0].step_id]["outputs"]
+            plan = root.parent.parent / "jobs" / spec.workflow_id
+            if (plan / ".registration.lock").is_file():
+                _publish_pause_confirmation(PausePaths(Path(outputs["lineage_root"])), root, plan)
+        return state
     finally:
         flush_all()
 
@@ -1449,7 +1473,7 @@ def drain_notifications(root: str | Path, *, timeout: float = 7.0) -> dict[str, 
     requeued = dispatcher.requeue_blocked()
     dispatcher.flush(timeout)
     states = [dispatcher.store.read_delivery(event.event_id) for event in dispatcher.store.iter_events()]
-    pending = sum(1 for state in states if state is not None and state.status != "DELIVERED")
+    pending = sum(1 for state in states if state is not None and state.status not in {"DELIVERED", "SUPERSEDED"})
     delivered = sum(1 for state in states if state is not None and state.status == "DELIVERED")
     dispatcher.close(timeout=max(0.0, timeout - 0.01))
     return {"requeued": requeued, "pending": pending, "delivered": delivered, "legacy_migrated": legacy["migrated"], "legacy_unknown": legacy["unknown"]}
@@ -1542,7 +1566,7 @@ def main(argv: list[str] | None = None) -> int:
     elif args.kind in {"pause", "status"}:
         from .operator_pause import RegisteredTraining
         control = RegisteredTraining(payload, args.runs_root)
-        result = control.pause() if args.kind == "pause" else control.status()
+        result = control.pause(_publish_pause_confirmation) if args.kind == "pause" else control.status()
     elif args.kind == "resume":
         launch_operator_job(payload, runs_root=args.runs_root, check_only=True)
         result = launch_operator_job(payload, runs_root=args.runs_root, resume_only=True)

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 import json
+import logging
 import os
 from pathlib import Path
 import subprocess
@@ -24,7 +25,7 @@ from .contracts import CheckpointRef, EffectiveConfigRef
 from .execution_permit import _child_execution_permit
 from .generation_runner import GenerationRunner, OutputLineage, ResolvedGenerationInput
 from .immutable_runtime import ImmutableRuntimeManager, execution_commit_from_lineage, validate_runtime_head
-from .pause import GenerationPaused, PausePaths
+from .pause import GenerationPaused, PausePaths, sync_directory
 from .supervisor import SupervisorPolicy, SupervisorV2
 from .topology_binding import get_topology_binding, production_path_for
 from ..performance_tuning.contracts import (
@@ -34,6 +35,7 @@ from ..performance_tuning.contracts import (
 
 TRAIN_ONE_REQUEST_SCHEMA = "gocube-orchestrator-v2-train-one-request-v1"
 TRAIN_ONE_RESULT_SCHEMA = "gocube-orchestrator-v2-train-one-result-v1"
+_LOG = logging.getLogger(__name__)
 
 
 def _read_json(path: Path) -> Mapping[str, object]:
@@ -113,6 +115,25 @@ def _reuse_committed_child(resolver: ArtifactResolver, *, parent: ResolvedCheckp
     return _validate_child(child, parent=parent, config=config, output_lineage=output_lineage, generation=generation)
 
 
+def _discard_committed_snapshots(root: Path, child: ResolvedCheckpointNode) -> None:
+    paths = PausePaths(root)
+    if not paths.generation_root(child.generation).is_dir():
+        return
+    try:
+        # The graph, marker and their payloads have been verified. Sync their
+        # directory entries before discarding the fallback, including after
+        # reattachment to a generation that already crossed the commit fence.
+        for directory in (
+            (root / child.ref.path).parent, (root / child.node.fresh_replay.path).parent,
+            (root / child.node.provenance.path).parent, root / "metadata" / "checkpoints",
+            root / "metadata", root / "training", root / "runtime", root,
+        ):
+            sync_directory(directory)
+        paths.discard_committed_generation(child.generation)
+    except OSError:
+        _LOG.warning("Could not retire pause data for committed M%s", child.generation, exc_info=True)
+
+
 class ProductionTrainOne:
     """Run or reuse exactly one committed production generation."""
 
@@ -166,6 +187,7 @@ class ProductionTrainOne:
             ).reconcile_completed_execution()
             if not reconciliation.success:
                 raise RuntimeError(f"committed generation M{generation} supervisor reconciliation failed: {reconciliation.reason or 'unknown reason'}")
+            _discard_committed_snapshots(output_lineage.root, reused)
             return reused
         if runtime is None or execution_commit is None:
             raise RuntimeError("production generation requires a committed lineage manifest/code identity")
@@ -271,7 +293,9 @@ class ProductionTrainOne:
         if not isinstance(raw_child, Mapping):
             raise RuntimeError("generation worker returned no child checkpoint ref")
         child = self.resolver.checkpoint(CheckpointRef.from_dict(raw_child))
-        return _validate_child(child, parent=parent, config=config, output_lineage=output_lineage, generation=generation)
+        child = _validate_child(child, parent=parent, config=config, output_lineage=output_lineage, generation=generation)
+        _discard_committed_snapshots(output_lineage.root, child)
+        return child
 
 
 def run_generation_worker(request_path: str | Path, result_path: str | Path) -> None:

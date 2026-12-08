@@ -269,6 +269,18 @@ def test_two_generations_commit_replay_rollover_and_restart(parent,tmp_path,monk
                 assert torch.equal(restored["optimizer_state_dict"]["state"][key][name], value)
     resolver=ArtifactResolver(runs)
     child=resolver.checkpoint(first.checkpoint)
+    if check_pause:
+        from gocube_golden.orchestrator_v2.production_generation import _discard_committed_snapshots
+        next_snapshot = pause.snapshot(200, "training")
+        next_snapshot.mkdir(parents=True)
+        assert pause.generation_root(199).is_dir()
+        for _ in range(2):
+            _discard_committed_snapshots(root, child)
+            assert not pause.generation_root(199).exists()
+            assert next_snapshot.is_dir()
+        assert validate_generation_commit(root=root,lineage_id=root.name,generation=199).checkpoint == first.checkpoint
+        next_snapshot.rmdir()
+        next_snapshot.parent.rmdir()
     with _test_authority():
         second=ordinary.run_generation(ResolvedGenerationInput(child,200,resolved_cfg,output))
     validate_generation_commit(root=root,lineage_id=root.name,generation=200,reuse_committed_rolling_replay_identity=True)

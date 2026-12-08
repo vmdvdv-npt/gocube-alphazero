@@ -1,13 +1,14 @@
 """Event publication, durable delivery, retries, and test sinks."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from contextlib import ExitStack, nullcontext
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import logging
 import threading
 import time
 import weakref
-from typing import Any, Callable, Mapping, Protocol
+from typing import Any, Callable, ContextManager, Mapping, Protocol
 
 from .events import EventType, OperatorEvent, utc_now
 from .formatter import DEFAULT_MESSAGE_BUDGET, format_event
@@ -246,6 +247,7 @@ class NotificationDispatcher:
         policy: DeliveryPolicy | None = None,
         enabled: bool = True,
         background: bool = True,
+        delivery_guard: Callable[[OperatorEvent], ContextManager[bool | None]] | None = None,
         now: Callable[[], float] = _now_seconds,
         utc_clock: Callable[[], str] = utc_now,
         sleeper: Callable[[float], None] = time.sleep,
@@ -256,6 +258,7 @@ class NotificationDispatcher:
         self.policy = policy or DeliveryPolicy()
         self.enabled = bool(enabled)
         self.background = bool(background)
+        self.delivery_guard = delivery_guard
         self._now = now
         self._utc_clock = utc_clock
         self._sleep = sleeper
@@ -330,6 +333,14 @@ class NotificationDispatcher:
         return when is None or when <= self._now()
 
     def _attempt(self, event: OperatorEvent, state: DeliveryState, deadline: float | None = None) -> None:
+        with ExitStack() as scope:
+            allowed = scope.enter_context(self.delivery_guard(event) if self.delivery_guard else nullcontext(True))
+            if allowed is False:
+                self.store.write_delivery(replace(state, status="SUPERSEDED", next_attempt_at=None))
+            elif allowed is True:
+                self._send(event, state, deadline, scope)
+
+    def _send(self, event: OperatorEvent, state: DeliveryState, deadline: float | None, scope: ExitStack) -> None:
         attempts = state.attempts + 1
         attempted_at = self._utc_clock()
         try:
@@ -379,8 +390,20 @@ class NotificationDispatcher:
                 self.store._diagnose({"kind": "receipt_persist_failed",
                     "event_id": event.event_id, "at": self._utc_clock()})
 
-        sender = threading.Thread(target=send_once, name="gocube-notification-attempt", daemon=False)
-        sender.start()
+        # A bounded flush may return before HTTP completes. Keep the delivery
+        # guard with the actual send until its outcome has been persisted.
+        send_scope = scope.pop_all()
+
+        def guarded_send() -> None:
+            with send_scope:
+                send_once()
+
+        sender = threading.Thread(target=guarded_send, name="gocube-notification-attempt", daemon=False)
+        try:
+            sender.start()
+        except BaseException:
+            send_scope.close()
+            raise
         sender.join(timeout=None if deadline is None else max(0.0, deadline - self._now()))
 
     def _drain(self, deadline: float) -> None:
