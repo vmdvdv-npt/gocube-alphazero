@@ -387,6 +387,7 @@ def validate_config(config):
 def run_generation(resolved):
     from .orchestrator_v2.execution_permit import require_engine_execution
     from .orchestrator_v2.generation_runner import GenerationExecutionResult
+    from .orchestrator_v2.pause import GenerationPaused, PausePaths, Snapshot
     require_engine_execution(__name__, action='training', topology='torus9')
     cfg = resolved.effective_config.config
     validate_config(cfg)
@@ -396,6 +397,7 @@ def run_generation(resolved):
     from .orchestrator_v2.offline_replay import iteration_input
     offline = iteration_input(cfg, resolved.generation)
     root, generation = resolved.output_lineage.root, resolved.generation
+    pause = PausePaths(root)
     parent = resolved.parent_checkpoint
     if file_sha256(parent.path) != parent.ref.sha256:
         raise ValueError('Parent checkpoint SHA mismatch')
@@ -451,10 +453,14 @@ def run_generation(resolved):
                     if caps is not None:
                         shard_telemetry.append(saved['pcr_telemetry'])
                     continue
+                snapshot = Snapshot(pause.snapshot(generation, f"selfplay-{offset:04d}"), expected)
+                if pause.request.exists() and not snapshot.manifest.exists():
+                    raise GenerationPaused({"stage": "selfplay", "completed_games": offset, "saved_games": 0})
                 mark('selfplay', offset, games_count)
                 ids = [f'{root.name}-g{generation:04d}-game-{i:04d}' for i in range(offset,offset+number)]
                 result = selfplay(trainer.model, checkpoint=parent.path, run_id=root.name, ids=ids,
                     seed=int(cfg.execution['selfplay_master_seed']), device=device,
+                    pause_paths=pause, snapshot=snapshot, offset=offset,
                     workers=int(cfg.execution['workers']), simulations=caps.full_simulations if caps else int(cfg.self_play['mcts_simulations']),
                     **({'search_mode': 'pcr', 'pcr': dict(cfg.self_play['pcr'])} if caps else {}),
                     **({'tree_reuse': True} if cfg.self_play.get('tree_reuse', False) else {}),
@@ -465,6 +471,8 @@ def run_generation(resolved):
                 with gzip.open(temporary, 'wt', encoding='utf-8') as stream:
                     for game in result.records:
                         stream.write(json.dumps(game.to_dict())+'\n')
+                with temporary.open("rb") as stream:
+                    os.fsync(stream.fileno())
                 os.replace(temporary,raw_path)
                 games = []
                 for i, record in enumerate(result.records):
@@ -521,13 +529,37 @@ def run_generation(resolved):
         if device.startswith('cuda'):
             torch.cuda.synchronize()
             torch.cuda.reset_peak_memory_stats()
+        elapsed = 0.
+        training_snapshot = Snapshot(pause.snapshot(generation, "training"), {
+            "parent": parent.ref.to_dict(), "config": cfg.fingerprint, "generation": generation,
+            "replay": buckets,
+        })
+        if offline is None:
+            saved = training_snapshot.load(lambda stream: torch.load(stream, map_location="cpu", weights_only=True))
+            if saved is not None:
+                metrics, elapsed = saved["metrics"], saved["elapsed"]
+                if saved["update"] != trainer.update + len(metrics) or len(metrics) > updates:
+                    raise ValueError("pause snapshot optimizer clock mismatch")
+                trainer.model.load_state_dict(saved["model"], strict=True)
+                trainer.optimizer.load_state_dict(saved["optimizer"])
+                trainer.update = saved["update"]
+                trainer.validate_clocks()
+                del saved
         training_started = time.perf_counter()
-        for i in range(updates):
+        for i in range(len(metrics), updates):
+            if offline is None and pause.request.exists():
+                elapsed += time.perf_counter() - training_started
+                training_snapshot.save(lambda stream: torch.save({
+                    "model": trainer.model.state_dict(), "optimizer": trainer.optimizer.state_dict(),
+                    "update": trainer.update, "metrics": metrics, "elapsed": elapsed,
+                }, stream))
+                raise GenerationPaused({"stage": "training", "completed_games": games_count,
+                                        "saved_games": 0, "updates": i, "snapshot": training_snapshot.reference()})
             metrics.append(trainer.step(games))
             mark('training',i+1,updates)
         if device.startswith('cuda'):
             torch.cuda.synchronize()
-        training_wall = time.perf_counter() - training_started
+        training_wall = elapsed + time.perf_counter() - training_started
         performance = {'training_wall_time_sec': training_wall,
                        'training_minutes': training_wall / 60,
                        'optimizer_updates_per_sec': updates / training_wall,

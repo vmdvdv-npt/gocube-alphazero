@@ -24,6 +24,7 @@ from .contracts import CheckpointRef, EffectiveConfigRef
 from .execution_permit import _child_execution_permit
 from .generation_runner import GenerationRunner, OutputLineage, ResolvedGenerationInput
 from .immutable_runtime import ImmutableRuntimeManager, execution_commit_from_lineage, validate_runtime_head
+from .pause import GenerationPaused, PausePaths
 from .supervisor import SupervisorPolicy, SupervisorV2
 from .topology_binding import get_topology_binding, production_path_for
 from ..performance_tuning.contracts import (
@@ -221,12 +222,23 @@ class ProductionTrainOne:
                     popen=subprocess.Popen,
                 )
 
+        def paused_child_completed():
+            paths = PausePaths(output_lineage.root)
+            if not paths.request.is_file() or not result_path.is_file():
+                return False
+            saved = _read_json(result_path)
+            return (saved.get("schema") == "gocube-generation-paused-v1"
+                    and saved.get("generation") == generation
+                    and saved.get("execution_code_commit") == execution_commit
+                    and saved.get("request_id") == _read_json(paths.request)["id"])
+
         supervisor = SupervisorV2(
             output_lineage.root,
             execution_id=f"{output_lineage.lineage_id}:generation:{generation}",
             liveness_path=heartbeat_path,
             progress_path=heartbeat_path,
             launcher=launch,
+            completion_check=paused_child_completed,
             command=command,
             cwd=runtime.path,
             policy=self.supervisor_policy,
@@ -238,6 +250,9 @@ class ProductionTrainOne:
         result = supervisor.run_once()
         if not result.success:
             raise RuntimeError(f"production generation M{generation} stopped: {result.reason or output_lineage.root / 'runtime' / 'supervisor-stop.json'}")
+
+        if paused_child_completed():
+            raise GenerationPaused(_read_json(result_path)["progress"])
 
         post_commit_started = time.perf_counter()
         validate_generation_commit(
@@ -303,7 +318,14 @@ def run_generation_worker(request_path: str | Path, result_path: str | Path) -> 
         if payload.get("scientific_contract_fingerprint") is None
         else str(payload["scientific_contract_fingerprint"]),
     )
-    result = GenerationRunner(production_path_for(output.topology)).run(resolved)
+    try:
+        result = GenerationRunner(production_path_for(output.topology)).run(resolved)
+    except GenerationPaused as paused:
+        request = _read_json(PausePaths(output.root).request)
+        _write_json(Path(result_path), {"schema": "gocube-generation-paused-v1",
+                    "request_id": request["id"], "generation": resolved.generation,
+                    "execution_code_commit": execution_commit, "progress": paused.progress})
+        return
     _write_json(
         Path(result_path).resolve(),
         {

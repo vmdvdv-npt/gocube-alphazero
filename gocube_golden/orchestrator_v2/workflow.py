@@ -31,8 +31,8 @@ WORKFLOW_STATE_SCHEMA = "gocube-orchestrator-v2-workflow-state-v1"
 WORKFLOW_ACTIONS = frozenset(
     {"arena", "calibration", "continuous_training", "experiment", "adaptation_phase", "select", "stop"}
 )
-WORKFLOW_STATUSES = frozenset({"PENDING", "RUNNING", "COMPLETED", "FAILED", "SKIPPED"})
-WORKFLOW_STATES = frozenset({"RUNNING", "COMPLETED", "FAILED", "STOPPED"})
+WORKFLOW_STATUSES = frozenset({"PENDING", "RUNNING", "COMPLETED", "FAILED", "SKIPPED", "PAUSED"})
+WORKFLOW_STATES = frozenset({"RUNNING", "COMPLETED", "FAILED", "STOPPED", "PAUSED"})
 CONTROLLER_SCHEMA = "gocube-orchestrator-v2-controller-v1"
 _COMPONENT_RE = re.compile(r"^[^/\\]+$")
 _REF_RE = re.compile(r"^\$\{([^}]+)\}$")
@@ -716,9 +716,11 @@ class WorkflowRunner:
         return (isinstance(exc, WorkflowDecisionRequired)
                 or "supervisor-stop.json" in text or "durable supervisor stop" in text)
 
-    def run(self) -> Mapping[str, object]:
+    def run(self, *, on_pause=None, on_acquired=None) -> Mapping[str, object]:
         with self._exclusive_lock():
             state = self._load_or_create()
+            if on_acquired is not None:
+                on_acquired()
             if state.get("state") in {"STOPPED", "COMPLETED"}:
                 return state
             if state.get("state") == "FAILED":
@@ -811,6 +813,13 @@ class WorkflowRunner:
                             else:
                                 result = handler(dict(resolved_config))
                         record["outputs"] = _jsonable(result)
+                        if (step.action == "continuous_training" and isinstance(result, Mapping)
+                                and result.get("state") == "PAUSED"):
+                            record["status"] = state["state"] = "PAUSED"
+                            self._persist(state)
+                            if on_pause is not None:
+                                on_pause(record["outputs"])
+                            return state
                         record["status"] = "COMPLETED"
                         completed_at = _now()
                         record["completed_at"] = completed_at
@@ -841,6 +850,10 @@ class WorkflowRunner:
                     except (KeyboardInterrupt, SystemExit):
                         raise
                     except Exception as exc:
+                        if state["state"] == "PAUSED":
+                            # Durable compute state survives an outbox/disk
+                            # failure during the acknowledgement callback.
+                            raise
                         record["error"] = {"type": type(exc).__name__, "message": str(exc)}
                         error_at = _now()
                         timestamps = record.setdefault("timestamps", {})

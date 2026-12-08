@@ -21,6 +21,7 @@ from .inference import BatchedPolicyWDLInferenceOwner
 from .selfplay_engine import (
     CooperativeSelfPlayAdapter,
     GameFinished,
+    GameSuspended,
     InferenceNeed,
     InferenceClient,
     InferenceTransportError,
@@ -162,12 +163,14 @@ class _Torus9CooperativeGame:
             tree=self._tree,
         )
 
-    def advance(self) -> InferenceNeed | GameFinished:
+    def advance(self, *, pause_at_move: bool = False) -> InferenceNeed | GameFinished | GameSuspended:
         if self.technical is not None or self.formal is not None:
             return GameFinished(self._finish())
         try:
             while True:
                 if self._session is None:
+                    if pause_at_move:
+                        return GameSuspended(self)
                     if len(self.trace) >= self.context.contract.watchdog:
                         self.technical = "TRUNCATED_MOVE_LIMIT"
                         self.error = "Torus 9×9 self-play watchdog reached 500 actions"

@@ -32,6 +32,7 @@ from ..process_supervision import (
     terminate_process_group,
     timestamp_seconds,
     write_active_child,
+    wait_for_process_group_exit,
 )
 
 
@@ -883,6 +884,10 @@ class SupervisorV2:
                 returncode = process.poll()
                 if returncode is not None:
                     if int(returncode) == 0:
+                        # A clean leader exit is insufficient evidence for a
+                        # shutdown acknowledgement if it left live descendants.
+                        if not wait_for_process_group_exit(active.process_group, 1.0):
+                            self._terminate_group(active, reason="successful child left descendants", process=process)
                         return 0
                     raise TechnicalFailure(
                         f"child exited with code {int(returncode)}",

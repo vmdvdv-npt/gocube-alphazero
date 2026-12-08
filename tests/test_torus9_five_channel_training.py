@@ -226,11 +226,38 @@ def test_two_generations_commit_replay_rollover_and_restart(parent,tmp_path,monk
     with _test_authority(),pytest.raises(RuntimeError,match='interruption'):
         ordinary.run_generation(request)
     assert not (root/'generation-199.complete.json').exists()
+    check_pause = tree_reuse and not offline
+    if check_pause:
+        from gocube_golden.orchestrator_v2.pause import GenerationPaused, PausePaths
+        pause = PausePaths(root)
+        def pause_after_update(trainer, games):
+            row = original_step(trainer, games)
+            atomic_write_json(pause.request, {"id": "test", "requested_at": 1})
+            return row
+        monkeypatch.setattr(ordinary.OrdinaryTrainer, 'step', pause_after_update)
+        with _test_authority(), pytest.raises(GenerationPaused) as paused:
+            ordinary.run_generation(request)
+        assert paused.value.progress["updates"] == 1
+        assert not (root / "generation-199.complete.json").exists()
+        pause.request.unlink()
     monkeypatch.setattr(ordinary.OrdinaryTrainer,'step',original_step)
     with _test_authority():
         first=ordinary.run_generation(request)
     assert len(calls)==(0 if offline else 1)
     validate_generation_commit(root=root,lineage_id=root.name,generation=199,reuse_committed_rolling_replay_identity=True)
+    if check_pause:
+        restored = torch.load(root / first.checkpoint.path, weights_only=False)
+        replay = ordinary.load_replay(restored["replay_buckets"], split="train")
+        uninterrupted = ordinary.OrdinaryTrainer(parent, learning_rate=cfg.training["learning_rate"],
+            seed=cfg.execution["training_master_seed"], batch_size=cfg.training["batch_size"],
+            gradient_clip=cfg.training.get("gradient_clip", 1.0))
+        with _test_authority():
+            expected_metrics = [uninterrupted.step(replay) for _ in range(2)]
+        assert json.loads((root / "training/iter-199.json").read_text())["updates"] == expected_metrics
+        assert model_hash(uninterrupted.model) == restored["metadata"]["model_hash"]
+        for key, moments in uninterrupted.optimizer.state_dict()["state"].items():
+            for name, value in moments.items():
+                assert torch.equal(restored["optimizer_state_dict"]["state"][key][name], value)
     resolver=ArtifactResolver(runs)
     child=resolver.checkpoint(first.checkpoint)
     with _test_authority():
