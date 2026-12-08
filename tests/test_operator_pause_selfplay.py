@@ -1,4 +1,5 @@
 """CPU-only process teardown/restart with actual Torus9 search and target construction."""
+from contextlib import ExitStack
 from dataclasses import replace
 from functools import partial
 import json
@@ -12,6 +13,7 @@ import torch
 
 from gocube_golden import torus9_adaptation as adapter
 from gocube_golden.orchestrator_v2.execution_permit import _test_authority
+from gocube_golden.orchestrator_v2 import pause
 from gocube_golden.orchestrator_v2.pause import GenerationPaused, PausePaths, Snapshot
 from gocube_golden.process_supervision import atomic_write_json
 from gocube_golden.provenance import sha256_fingerprint
@@ -44,10 +46,11 @@ class CPUAdapter(Torus9SelfPlayAdapter):
         return partial(_start_once, directory)
 
     def infer_shared_batch(self, batch):
-        if self.trigger == "move" and not self.paths.request.exists():
+        if self.trigger == "move" and not hasattr(self, "requested"):
             # Advance the eight-minute drain deadline without a real eight-minute wait.
             atomic_write_json(self.paths.request, {"id": "cpu", "requested_at": time.time() - 480})
             self.requested = time.monotonic()
+            self.await_signal()
         policy = torch.zeros((len(batch), 82))
         policy[:, -1] = 1.
         return policy, torch.full((len(batch), 3), 1 / 3)
@@ -56,25 +59,43 @@ class CPUAdapter(Torus9SelfPlayAdapter):
 def _batch_owner(root, mode):
     torch.set_num_threads(1)
     paths = PausePaths(root)
+    paths.signal_path.parent.mkdir(parents=True, exist_ok=True)
     snapshot = Snapshot(paths.snapshot(1, "selfplay-0000"), {"parent": "synthetic", "generation": 1})
     scientific = CPUAdapter(paths, mode)
     config = adapter.SelfPlayEngineConfig
     start_method = "fork" if mode in {"baseline", "normal"} else "spawn"
 
     def progress(done, total):
-        if mode in {"drain", "full-drain"} and not paths.request.exists():
+        if mode in {"drain", "full-drain"} and not hasattr(scientific, "requested"):
             atomic_write_json(paths.request, {"id": "drain", "requested_at": time.time()})
             scientific.requested = time.monotonic()
+            scientific.await_signal()
 
     # Each owner and its worker pool exit before another owner is started.
-    with _test_authority(), patch.object(adapter, "AdaptationSelfPlayAdapter", return_value=scientific), \
+    with ExitStack() as stack, _test_authority(), patch.object(adapter, "AdaptationSelfPlayAdapter", return_value=scientific), \
             patch.object(adapter, "SelfPlayEngineConfig",
                          side_effect=lambda **kw: replace(config(**kw), process_start_method=start_method)):
+        pause_signal = None
+        if mode != "baseline":
+            if mode not in {"normal", "restart", "full-resume"}:
+                stack.enter_context(patch.object(pause, "POLL_SECONDS", .01))
+            stack.enter_context(pause.watch_pause(paths))
+            pause_signal = stack.enter_context(paths.open_signal())
+            def await_signal():
+                while not pause_signal[0]:
+                    assert time.monotonic() - scientific.requested < 5
+                    time.sleep(.001)
+            scientific.await_signal = await_signal
+        def snapshot_factory():
+            assert mode not in {"baseline", "normal"}, "normal self-play entered the snapshot path"
+            return snapshot
+
         started = time.monotonic()
         try:
             batch = adapter.selfplay(None, checkpoint=None, run_id="cpu", ids=[f"game-{n}" for n in range(4 if mode.startswith("full-") else 12)],
                                      seed=1, device="cpu", workers=1, progress=progress,
-                                     pause_paths=paths, snapshot=None if mode == "baseline" else snapshot)
+                                     pause_signal=pause_signal, snapshot_factory=snapshot_factory,
+                                     recovering=mode not in {"baseline", "normal"} and snapshot.manifest.exists())
         except GenerationPaused as exc:
             outcome = {**exc.progress, "pause_seconds": time.monotonic() - scientific.requested}
         else:

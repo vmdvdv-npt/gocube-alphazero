@@ -9,6 +9,7 @@ checkpoint, or Arena decision logic belongs here.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from contextlib import ExitStack
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 import json
@@ -27,7 +28,7 @@ from .artifact_resolver import ArtifactResolver, ResolvedCheckpointNode, Resolve
 from .contracts import EvaluationIdentity, StartsetRef
 from .experiment_runner import LineageFactory, TrainOne
 from .generation_runner import OutputLineage
-from .pause import GenerationPaused, PausePaths
+from .pause import GenerationPaused, PausePaths, watch_pause
 from .production_generation import ProductionTrainOne
 from .immutable_runtime import execution_report_from_lineage
 from .torus9_production import Torus9ProductionLineage
@@ -512,7 +513,8 @@ class ContinuousTrainingRunnerV2:
                 continue
 
         try:
-            return self._run()
+            with ExitStack() as stack:
+                return self._run(stack)
         finally:
             for signum, previous in previous_handlers.items():
                 try:
@@ -533,7 +535,7 @@ class ContinuousTrainingRunnerV2:
         state["soft_stop_requested"] = True
         self._pending_signal_soft_stop = None
 
-    def _run(self) -> ContinuousTrainingResult:
+    def _run(self, stack) -> ContinuousTrainingResult:
         self._launch_id = uuid.uuid4().hex
         original_parent = self.resolver.checkpoint(self.config.parent_checkpoint)
         prepare_args: dict[str, object] = {
@@ -590,6 +592,8 @@ class ContinuousTrainingRunnerV2:
             self._notify_operator("START", f"Resuming M{progress['generation']} from {progress['stage']}",
                                   key_suffix=f"resume:{resume['id']}", payload=progress)
 
+        observed_pause = stack.enter_context(watch_pause(pause))
+
         # A stopped lineage is resumable by a new launch.  A RUNNING lineage
         # with a stop request remains stopped at its next safe boundary.
         if state.get("state") == "SOFT_STOPPED":
@@ -625,8 +629,8 @@ class ContinuousTrainingRunnerV2:
             # Re-enter its saved stage to reattach or reconcile the result before
             # accepting a pause at the coordinator boundary.
             in_flight = state.get("active_phase") in {"generation", "arena"}
-            if pause.request.exists() and (not in_flight or "pause_progress" in state):
-                request = _read_object(pause.request, "pause request")
+            request = observed_pause()
+            if request is not None and (not in_flight or "pause_progress" in state):
                 progress = state.pop("pause_progress", None)
                 if progress is None:
                     progress = {"generation": current.generation, "stage": "generation committed",
@@ -636,7 +640,7 @@ class ContinuousTrainingRunnerV2:
                 state.update(state="PAUSED", pause={**request, **progress})
                 self._persist_state(state)
                 return self._result(state, original_parent, current, committed, arenas)
-            if self.soft_stop_path.is_file() and not (in_flight and pause.request.exists()):
+            if self.soft_stop_path.is_file() and not (in_flight and request is not None):
                 state.update(
                     {
                         "state": "SOFT_STOPPED",
@@ -682,7 +686,7 @@ class ContinuousTrainingRunnerV2:
                 # A stop requested during Arena takes precedence over completion
                 # or another generation. Reuse the safe-stop path above after
                 # durably recording the finished Arena result.
-                if pause.request.exists():
+                if observed_pause() is not None:
                     state["pause_progress"] = {"generation": current.generation, "stage": "arena completed",
                                                "completed_games": self.config.arena_config.games, "saved_games": 0}
                     continue
@@ -736,7 +740,7 @@ class ContinuousTrainingRunnerV2:
                 )
                 self._materialize_pending_signal_soft_stop(state)
             except GenerationPaused as paused:
-                if not pause.request.exists():
+                if observed_pause() is None:
                     raise RuntimeError("generation paused without an operator request")
                 state["pause_progress"] = {**paused.progress, "generation": next_generation}
                 continue

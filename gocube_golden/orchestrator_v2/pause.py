@@ -1,11 +1,14 @@
 """Durable operational state, separate from immutable generation artifacts."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 import json
+import mmap
 import os
 from pathlib import Path
 import re
+import threading
 import time
 from tempfile import NamedTemporaryFile
 
@@ -13,7 +16,12 @@ from ..process_supervision import atomic_write_json
 from ..provenance import file_sha256
 
 
-MAX_PAUSE_SECONDS = 900
+POLL_SECONDS = 60
+DRAIN_SECONDS = 8 * 60
+MAX_PAUSE_SECONDS = 30 * 60
+
+# The controller is the sole writer. Children only read this mapped byte.
+RUNNING, DRAIN, SUSPEND = range(3)
 
 
 @dataclass(frozen=True)
@@ -27,6 +35,18 @@ class PausePaths:
     @property
     def resume(self):
         return self.request.with_name("resume.json")
+
+    @property
+    def signal_path(self):
+        return self.lineage / "runtime" / "pause-signal"
+
+    def open_signal(self):
+        try:
+            stream = self.signal_path.open("rb")
+        except FileNotFoundError:
+            return None  # Generation outside a continuous controller.
+        with stream:
+            return mmap.mmap(stream.fileno(), 1, access=mmap.ACCESS_READ)
 
     def consume_request(self):
         self.request.unlink()
@@ -115,10 +135,58 @@ class Snapshot:
             return read(stream)
 
 
-def drain_deadline(paths):
-    """Translate the original request's eight-minute drain budget to monotonic time."""
-    try:
-        request = json.loads(paths.request.read_text())
-    except FileNotFoundError:
-        return None
-    return time.monotonic() + max(0, request["requested_at"] + 480 - time.time())
+@contextmanager
+def watch_pause(paths):
+    """Keep one poll schedule across shards, optimizer steps and generations.
+
+    Map the same inode on controller reattachment so an existing child sees
+    the recovered signal. The durable request is authoritative after a reboot.
+    """
+    with paths.signal_path.open("a+b") as stream:
+        if not os.fstat(stream.fileno()).st_size:
+            stream.write(bytes([RUNNING]))
+            stream.flush()
+        signal = mmap.mmap(stream.fileno(), 1)
+    stopped = threading.Event()
+    request = None
+    error = None
+
+    def poll():
+        nonlocal request
+        try:
+            raw = paths.request.read_bytes()
+        except FileNotFoundError:
+            if signal[0] != RUNNING:
+                signal[0] = RUNNING
+            return
+        request = json.loads(raw)
+        remaining = request["requested_at"] + DRAIN_SECONDS - time.time()
+        signal[0] = DRAIN if remaining > 0 else SUSPEND
+
+    def observe():
+        nonlocal error
+        try:
+            while request is None:
+                if stopped.wait(POLL_SECONDS):
+                    return
+                poll()
+            remaining = request["requested_at"] + DRAIN_SECONDS - time.time()
+            if not stopped.wait(max(0, remaining)):
+                signal[0] = SUSPEND
+        except Exception as exc:
+            error = exc
+
+    def observed_request():
+        if error is not None:
+            raise RuntimeError("pause monitor failed") from error
+        return request
+
+    with signal:
+        poll()
+        watcher = threading.Thread(target=observe, name="operator-pause", daemon=True)
+        watcher.start()
+        try:
+            yield observed_request
+        finally:
+            stopped.set()
+            watcher.join()

@@ -88,7 +88,7 @@ class RegisteredTraining:
             result["elapsed_seconds"] = time.time() - request["requested_at"]
             result["seconds_to_deadline"] = max(0, round(MAX_PAUSE_SECONDS - result["elapsed_seconds"], 1))
         if result["state"] in {"PAUSED", "PAUSING"} and not 0 <= result["elapsed_seconds"] <= MAX_PAUSE_SECONDS:
-            result["error"] = "15-minute pause deadline exceeded"
+            result["error"] = f"{MAX_PAUSE_SECONDS // 60}-minute pause deadline exceeded"
         return result
 
     def resume_authorized(self, request_id):

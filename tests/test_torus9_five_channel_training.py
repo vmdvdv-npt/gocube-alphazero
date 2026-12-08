@@ -228,18 +228,27 @@ def test_two_generations_commit_replay_rollover_and_restart(parent,tmp_path,monk
     assert not (root/'generation-199.complete.json').exists()
     check_pause = tree_reuse and not offline
     if check_pause:
+        from gocube_golden.orchestrator_v2 import pause as pause_module
         from gocube_golden.orchestrator_v2.pause import GenerationPaused, PausePaths
+        import time
+        monkeypatch.setattr(pause_module, 'POLL_SECONDS', .01)
         pause = PausePaths(root)
         def pause_after_update(trainer, games):
             row = original_step(trainer, games)
             atomic_write_json(pause.request, {"id": "test", "requested_at": 1})
+            deadline = time.monotonic() + 5
+            while observed() is None:
+                assert time.monotonic() < deadline
+                time.sleep(.001)
             return row
         monkeypatch.setattr(ordinary.OrdinaryTrainer, 'step', pause_after_update)
-        with _test_authority(), pytest.raises(GenerationPaused) as paused:
+        with pause_module.watch_pause(pause) as observed, _test_authority(), pytest.raises(GenerationPaused) as paused:
             ordinary.run_generation(request)
         assert paused.value.progress["updates"] == 1
         assert not (root / "generation-199.complete.json").exists()
-        pause.request.unlink()
+        pause.consume_request()
+        with pause_module.watch_pause(pause):
+            pass  # Resume clears the mapped signal before starting the generation.
     monkeypatch.setattr(ordinary.OrdinaryTrainer,'step',original_step)
     with _test_authority():
         first=ordinary.run_generation(request)

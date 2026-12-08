@@ -70,7 +70,7 @@ def run_cooperative_selfplay(
     worker_diagnostics_factory: Callable[[], object] | None = None,
     active_games_per_worker: int | None = None,
     total_active_contexts: int | None = None,
-    pause_deadline: Callable[[], float | None] | None = None,
+    pause_signal: Sequence[int] | None = None,
     restored_games: Mapping[str, object] | None = None,
 ) -> CooperativeSelfPlayResult:
     """Run any cooperative scientific adapter through the one shared engine."""
@@ -94,8 +94,8 @@ def run_cooperative_selfplay(
         "active_games_per_worker": active_games_per_worker,
         "total_active_contexts": total_active_contexts,
     }
-    if pause_deadline is not None:
-        run_kwargs.update(pause_deadline=pause_deadline, restored_games=restored_games)
+    if pause_signal is not None:
+        run_kwargs.update(pause_signal=pause_signal, restored_games=restored_games)
     if worker_diagnostics_factory is not None:
         if "worker_diagnostics_factory" not in inspect.signature(engine.run).parameters:
             raise TypeError("SelfPlayEngine.run does not support worker diagnostics")

@@ -145,17 +145,17 @@ class _GameUnpickler(pickle.Unpickler):
 
 def selfplay(model, *, checkpoint, run_id, ids, seed, device='cuda', workers=16,
              simulations=200, progress=None, search_mode='fixed', pcr=None, tree_reuse=False,
-             pause_paths=None, snapshot=None, offset=0):
+             pause_signal=None, snapshot_factory=None, recovering=False, offset=0):
     from gocube_golden.orchestrator_v2.execution_permit import require_engine_execution
     require_engine_execution('gocube_golden/torus9_adaptation.py:selfplay', action='selfplay', topology='torus9')
     adapter = AdaptationSelfPlayAdapter(model, run_id=run_id, checkpoint=checkpoint,
                                         seed=seed, device=device, simulations=simulations,
                                         search_mode=search_mode, pcr=pcr, tree_reuse=tree_reuse)
-    from .orchestrator_v2.pause import GenerationPaused, drain_deadline
+    from .orchestrator_v2.pause import GenerationPaused
     completed, suspended = {}, {}
     options = {}
-    if snapshot is not None:
-        saved = snapshot.load(_GameUnpickler.load_snapshot)
+    if pause_signal is not None:
+        saved = snapshot_factory().load(_GameUnpickler.load_snapshot) if recovering else None
         if saved is not None:
             context, completed, suspended = saved
             if (context != adapter.worker_context or completed.keys() & suspended.keys()
@@ -163,26 +163,27 @@ def selfplay(model, *, checkpoint, run_id, ids, seed, device='cuda', workers=16,
                     or any(game.context != context or game.game_id != key for key, game in suspended.items())
                     or any(record.game_id != key for key, record in completed.items())):
                 raise ValueError("saved self-play batch differs from generation request")
-        if pause_paths.request.exists():
+        if pause_signal[0]:
             raise GenerationPaused({"stage": "selfplay", "completed_games": offset + len(completed),
                                     "saved_games": len(suspended),
-                                    **({"snapshot": snapshot.reference()} if saved is not None else {})})
-        options.update(pause_deadline=lambda: drain_deadline(pause_paths), restored_games=suspended)
+                                    **({"snapshot": snapshot_factory().reference()} if saved is not None else {})})
+        options.update(pause_signal=pause_signal, restored_games=suspended)
     previous = len(completed)
     try:
         result = run_cooperative_selfplay(
-            [key for key in ids if key not in completed], adapter=adapter,
+            [key for key in ids if key not in completed] if completed else ids, adapter=adapter,
             engine_config=SelfPlayEngineConfig(workers=workers, inference_batch_cap=64,
                 inference_batch_wait_ms=1.0, device=device, process_start_method='spawn',
                 lanes_per_worker=1, active_games_per_worker=4),
             active_games_per_worker=4,
-            progress_callback=(lambda done, total: progress(previous + done, previous + total)) if progress else None,
+            progress_callback=(lambda done, total: progress(previous + done, previous + total)) if previous and progress else progress,
             **options)
     except BatchSuspended as batch:
         completed.update(batch.completed)
         suspended.update(batch.suspended)
         for key in completed:
             suspended.pop(key, None)
+        snapshot = snapshot_factory()
         snapshot.save(lambda stream: pickle.dump((adapter.worker_context, completed, suspended),
                                                   stream, protocol=5))
         raise GenerationPaused({"stage": "selfplay", "completed_games": offset + len(completed),

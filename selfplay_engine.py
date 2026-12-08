@@ -446,11 +446,12 @@ def _shared_worker_main(
                 add_task(task, 0)
 
             pending: list[tuple[int, object]] = []
+            suspend = pause_flag is not None and pause_flag.value
             for slot in tuple(sorted(active)):
                 game_id, game, cpu_seconds = active[slot]
                 cpu_started = time.thread_time()
                 try:
-                    if pause_flag is not None and pause_flag.value:
+                    if suspend:
                         outcome = game.advance(pause_at_move=True)
                     else:
                         outcome = game.advance()
@@ -863,10 +864,11 @@ class SelfPlayEngine:
         worker_game_factory: Callable[[object, str, InferenceClient], object] | None = None,
         active_games_per_worker: int | None = None,
         total_active_contexts: int | None = None,
-        pause_deadline: Callable[[], float | None] | None = None,
+        pause_signal: Sequence[int] | None = None,
         restored_games: Mapping[str, object] | None = None,
     ) -> tuple[object, ...]:
         from gocube_golden.orchestrator_v2.execution_permit import require_engine_execution
+        from gocube_golden.orchestrator_v2.pause import SUSPEND
         require_engine_execution('selfplay_engine.py:run', action='selfplay', topology=None)
         ids = tuple(sorted(str(game_id) for game_id in game_ids))
         if len(set(ids)) != len(ids):
@@ -904,11 +906,11 @@ class SelfPlayEngine:
         per_worker = [target // count + (1 if index < target % count else 0) for index in range(count)]
         slots_per_worker = max(per_worker)
 
-        if pause_deadline and not shared_path:
+        if pause_signal is not None and not shared_path:
             raise ValueError("pause requires cooperative self-play")
-        pause_flag = ctx.RawValue("b", False) if pause_deadline else None
+        pause_flag = ctx.RawValue("b", False) if pause_signal is not None else None
         restored_games = restored_games or {}
-        if not restored_games.keys() <= set(ids):
+        if restored_games and not restored_games.keys() <= set(ids):
             raise ValueError("saved games outside current batch")
 
         task_queues = [ctx.Queue() for _ in range(count)]
@@ -1015,21 +1017,10 @@ class SelfPlayEngine:
         worker_process_cpu: dict[int, float] = {}
         moves = technical = 0
 
-        drain_until = None
-
-        def check_pause():
-            nonlocal drain_until
-            if pause_deadline and not stop_sent:
-                drain_until = pause_deadline()
-                if drain_until is not None:
-                    send_stops()
-            if drain_until is not None and not pause_flag.value and time.monotonic() >= drain_until:
-                pause_flag.value = True
+        draining = False
 
         def assign_next(worker_id: int) -> None:
             nonlocal pending_empty_at
-            if pause_deadline:
-                check_pause()
             if pending and not stop_sent:
                 dispatch(worker_id)
                 pending_samples.append(len(pending))
@@ -1045,11 +1036,17 @@ class SelfPlayEngine:
 
         try:
             suspended = {}
-            next_poll = 0.0
-            while len(completed) + len(suspended) < len(ids) - (len(pending) if stop_sent else 0):
-                if pause_deadline and time.monotonic() >= next_poll:
-                    next_poll = time.monotonic() + 0.1
-                    check_pause()
+            expected_completions = len(ids)
+            while len(completed) < expected_completions:
+                if pause_signal is not None and (phase := pause_signal[0]):
+                    if not draining:
+                        draining = True
+                        expected_completions -= len(pending)
+                        send_stops()
+                        if len(completed) == expected_completions:
+                            break
+                    if phase == SUSPEND and not pause_flag.value:
+                        pause_flag.value = True
                 if service.fatal is not None:
                     raise SelfPlayEngineError(service.fatal)
                 try:
@@ -1101,6 +1098,7 @@ class SelfPlayEngine:
                     if not stop_sent or game_id in suspended or game_id in completed:
                         raise SelfPlayEngineError("unexpected suspended game")
                     suspended[game_id] = pickle.loads(game)
+                    expected_completions -= 1
                 elif kind == "game_completed":
                     _, worker_id, pid, _slot, game_id, record, cpu = event
                     pid = int(pid)
@@ -1159,7 +1157,7 @@ class SelfPlayEngine:
         service.stop()
         teardown_wall_time = max(0.0, time.perf_counter() - teardown_started)
 
-        if drain_until is not None:
+        if draining:
             raise BatchSuspended(completed, suspended)
 
         wall_s = max(0.0, time.perf_counter() - wall_started)

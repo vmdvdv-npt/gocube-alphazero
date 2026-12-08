@@ -8,7 +8,7 @@ import pytest
 
 from gocube_golden.notifications import RecordingEventSink
 from gocube_golden.notifications import telegram
-from gocube_golden.orchestrator_v2 import operator_job, production_entrypoint as entry
+from gocube_golden.orchestrator_v2 import pause, operator_job, production_entrypoint as entry
 from gocube_golden.orchestrator_v2.immutable_runtime import ImmutableRuntimeManager
 from gocube_golden.orchestrator_v2.operator_pause import RegisteredTraining
 from gocube_golden.orchestrator_v2.pause import PausePaths
@@ -20,6 +20,7 @@ from test_orchestrator_v2_continuous_training import _runner
 @pytest.mark.parametrize("late", [False, True])
 def test_public_commands_pause_at_arena_boundary_and_resume_same_workflow(
         parent, tmp_path, monkeypatch, capsys, late):
+    monkeypatch.setattr(pause, "POLL_SECONDS", .01)
     events = RecordingEventSink()
     runner, train, arena, resolver, _ = _runner(tmp_path, generations=2, cadence=1, notifier=events)
     params = {"schema": operator_job.SCHEMA, "run_id": runner.config.lineage_id,
@@ -34,9 +35,10 @@ def test_public_commands_pause_at_arena_boundary_and_resume_same_workflow(
         if not entered.is_set():
             entered.set()
             deadline = time.monotonic() + 15
-            while not paths.request.exists():
-                assert time.monotonic() < deadline
-                time.sleep(.01)
+            with paths.open_signal() as observed:
+                while not observed[0]:
+                    assert time.monotonic() < deadline
+                    time.sleep(.01)
         return synthetic_arena(request)
 
     monkeypatch.setattr(arena, "run", wait_for_pause)
@@ -68,7 +70,7 @@ def test_public_commands_pause_at_arena_boundary_and_resume_same_workflow(
         assert entry.main(["resume", *args]) == 0  # Already running.
         assert len(launched) == 1
         if late:
-            atomic_write_json(paths.request, {"id": "late", "requested_at": time.time() - 901})
+            atomic_write_json(paths.request, {"id": "late", "requested_at": time.time() - pause.MAX_PAUSE_SECONDS - 1})
             with pytest.raises(RuntimeError, match="deadline exceeded"):
                 entry.main(["pause", *args])
         else:
@@ -118,3 +120,34 @@ def test_pause_reconciles_inflight_child_after_controller_loss(tmp_path):
     assert len(attempts) == 2 and attempts[0] == attempts[1]
     progress = json.loads(paths.state.read_text())["pause"]
     assert progress["completed_games"] == 17 and progress["saved_games"] == 2
+
+
+def test_one_poll_schedule_across_generations_and_reattachment(tmp_path, monkeypatch):
+    from contextlib import ExitStack
+    from pathlib import Path
+
+    assert pause.POLL_SECONDS == 60
+    paths = PausePaths(tmp_path)
+    paths.signal_path.parent.mkdir()
+    polls = []
+    original = Path.read_bytes
+
+    def read_bytes(path):
+        if path == paths.request:
+            polls.append(time.monotonic())
+        return original(path)
+
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    with ExitStack() as stack:
+        with pause.watch_pause(paths) as observed:
+            child = stack.enter_context(paths.open_signal())
+            atomic_write_json(paths.request, {"id": "new", "requested_at": time.time()})
+            for _ in range(4):
+                with paths.open_signal() as generation:
+                    for _ in range(1000):
+                        assert generation[0] == pause.RUNNING and observed() is None
+            assert len(polls) == 1
+        # The recovered controller must update the surviving child's original inode.
+        with pause.watch_pause(paths) as recovered:
+            assert recovered()["id"] == "new" and child[0] == pause.DRAIN
+    assert len(polls) == 2

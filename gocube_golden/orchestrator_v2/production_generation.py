@@ -224,12 +224,13 @@ class ProductionTrainOne:
 
         def paused_child_completed():
             paths = PausePaths(output_lineage.root)
-            if not paths.request.is_file() or not result_path.is_file():
+            if not result_path.is_file():
                 return False
             saved = _read_json(result_path)
             return (saved.get("schema") == "gocube-generation-paused-v1"
                     and saved.get("generation") == generation
                     and saved.get("execution_code_commit") == execution_commit
+                    and paths.request.is_file()
                     and saved.get("request_id") == _read_json(paths.request)["id"])
 
         supervisor = SupervisorV2(
@@ -239,6 +240,7 @@ class ProductionTrainOne:
             progress_path=heartbeat_path,
             launcher=launch,
             completion_check=paused_child_completed,
+            wait_for_descendants=True,
             command=command,
             cwd=runtime.path,
             policy=self.supervisor_policy,

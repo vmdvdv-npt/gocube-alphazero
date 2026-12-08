@@ -434,7 +434,13 @@ def run_generation(resolved):
     heartbeat_writer = TrainingHeartbeat(heartbeat, generation)
     mark = heartbeat_writer.mark
     heartbeat_writer.start()
+    pause_signal = None
     try:
+        if offline is None:
+            pause_signal = pause.open_signal()
+        # A fresh generation has no snapshot manifests. Probe once at startup
+        # so normal shards and optimizer updates never perform recovery I/O.
+        recovering = pause_signal is not None and pause.snapshot(generation, "").is_dir()
         fresh_shards = []
         shard_telemetry = []
         games_count = int(cfg.self_play['games_per_iteration'])
@@ -453,14 +459,15 @@ def run_generation(resolved):
                     if caps is not None:
                         shard_telemetry.append(saved['pcr_telemetry'])
                     continue
-                snapshot = Snapshot(pause.snapshot(generation, f"selfplay-{offset:04d}"), expected)
-                if pause.request.exists() and not snapshot.manifest.exists():
+                def shard_snapshot():
+                    return Snapshot(pause.snapshot(generation, f"selfplay-{offset:04d}"), expected)
+                if pause_signal is not None and pause_signal[0] and not recovering:
                     raise GenerationPaused({"stage": "selfplay", "completed_games": offset, "saved_games": 0})
                 mark('selfplay', offset, games_count)
                 ids = [f'{root.name}-g{generation:04d}-game-{i:04d}' for i in range(offset,offset+number)]
                 result = selfplay(trainer.model, checkpoint=parent.path, run_id=root.name, ids=ids,
                     seed=int(cfg.execution['selfplay_master_seed']), device=device,
-                    pause_paths=pause, snapshot=snapshot, offset=offset,
+                    pause_signal=pause_signal, snapshot_factory=shard_snapshot, recovering=recovering, offset=offset,
                     workers=int(cfg.execution['workers']), simulations=caps.full_simulations if caps else int(cfg.self_play['mcts_simulations']),
                     **({'search_mode': 'pcr', 'pcr': dict(cfg.self_play['pcr'])} if caps else {}),
                     **({'tree_reuse': True} if cfg.self_play.get('tree_reuse', False) else {}),
@@ -468,11 +475,12 @@ def run_generation(resolved):
                 raw_path = path.with_suffix('.games.jsonl.gz')
                 raw_path.parent.mkdir(parents=True, exist_ok=True)
                 temporary = raw_path.with_suffix('.tmp')
-                with gzip.open(temporary, 'wt', encoding='utf-8') as stream:
-                    for game in result.records:
-                        stream.write(json.dumps(game.to_dict())+'\n')
-                with temporary.open("rb") as stream:
-                    os.fsync(stream.fileno())
+                with temporary.open("wb") as raw:
+                    with gzip.open(raw, 'wt', encoding='utf-8') as stream:
+                        for game in result.records:
+                            stream.write(json.dumps(game.to_dict())+'\n')
+                    raw.flush()
+                    os.fsync(raw.fileno())
                 os.replace(temporary,raw_path)
                 games = []
                 for i, record in enumerate(result.records):
@@ -530,12 +538,14 @@ def run_generation(resolved):
             torch.cuda.synchronize()
             torch.cuda.reset_peak_memory_stats()
         elapsed = 0.
-        training_snapshot = Snapshot(pause.snapshot(generation, "training"), {
-            "parent": parent.ref.to_dict(), "config": cfg.fingerprint, "generation": generation,
-            "replay": buckets,
-        })
-        if offline is None:
-            saved = training_snapshot.load(lambda stream: torch.load(stream, map_location="cpu", weights_only=True))
+        def training_snapshot():
+            return Snapshot(pause.snapshot(generation, "training"), {
+                "parent": parent.ref.to_dict(), "config": cfg.fingerprint, "generation": generation,
+                "replay": buckets,
+            })
+
+        if recovering:
+            saved = training_snapshot().load(lambda stream: torch.load(stream, map_location="cpu", weights_only=True))
             if saved is not None:
                 metrics, elapsed = saved["metrics"], saved["elapsed"]
                 if saved["update"] != trainer.update + len(metrics) or len(metrics) > updates:
@@ -547,14 +557,15 @@ def run_generation(resolved):
                 del saved
         training_started = time.perf_counter()
         for i in range(len(metrics), updates):
-            if offline is None and pause.request.exists():
+            if pause_signal is not None and pause_signal[0]:
                 elapsed += time.perf_counter() - training_started
-                training_snapshot.save(lambda stream: torch.save({
+                snapshot = training_snapshot()
+                snapshot.save(lambda stream: torch.save({
                     "model": trainer.model.state_dict(), "optimizer": trainer.optimizer.state_dict(),
                     "update": trainer.update, "metrics": metrics, "elapsed": elapsed,
                 }, stream))
                 raise GenerationPaused({"stage": "training", "completed_games": games_count,
-                                        "saved_games": 0, "updates": i, "snapshot": training_snapshot.reference()})
+                                        "saved_games": 0, "updates": i, "snapshot": snapshot.reference()})
             metrics.append(trainer.step(games))
             mark('training',i+1,updates)
         if device.startswith('cuda'):
@@ -633,6 +644,8 @@ def run_generation(resolved):
         mark('committed',updates,updates)
         return GenerationExecutionResult(generation,True,checkpoint_ref,marker_ref,fresh_ref)
     finally:
+        if pause_signal is not None:
+            pause_signal.close()
         heartbeat_writer.close()
 
 
