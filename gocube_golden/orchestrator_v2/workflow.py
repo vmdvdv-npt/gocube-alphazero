@@ -31,8 +31,8 @@ WORKFLOW_STATE_SCHEMA = "gocube-orchestrator-v2-workflow-state-v1"
 WORKFLOW_ACTIONS = frozenset(
     {"arena", "calibration", "continuous_training", "experiment", "adaptation_phase", "select", "stop"}
 )
-WORKFLOW_STATUSES = frozenset({"PENDING", "RUNNING", "COMPLETED", "FAILED", "SKIPPED"})
-WORKFLOW_STATES = frozenset({"RUNNING", "COMPLETED", "FAILED", "STOPPED"})
+WORKFLOW_STATUSES = frozenset({"PENDING", "RUNNING", "COMPLETED", "FAILED", "SKIPPED", "SOFT_STOPPED"})
+WORKFLOW_STATES = frozenset({"RUNNING", "COMPLETED", "FAILED", "STOPPED", "SOFT_STOPPED"})
 CONTROLLER_SCHEMA = "gocube-orchestrator-v2-controller-v1"
 _COMPONENT_RE = re.compile(r"^[^/\\]+$")
 _REF_RE = re.compile(r"^\$\{([^}]+)\}$")
@@ -811,6 +811,13 @@ class WorkflowRunner:
                             else:
                                 result = handler(dict(resolved_config))
                         record["outputs"] = _jsonable(result)
+                        if (step.action == "continuous_training"
+                                and isinstance(result, Mapping)
+                                and result.get("state") == "SOFT_STOPPED"):
+                            record["status"] = "SOFT_STOPPED"
+                            state["state"] = "SOFT_STOPPED"
+                            self._persist(state)
+                            return state
                         record["status"] = "COMPLETED"
                         completed_at = _now()
                         record["completed_at"] = completed_at

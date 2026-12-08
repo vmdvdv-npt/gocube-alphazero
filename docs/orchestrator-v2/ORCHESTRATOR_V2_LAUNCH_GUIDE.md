@@ -429,7 +429,7 @@ runner. Изменение кода действующего run требует 
 
 Для обычного continuous runner SIGINT/SIGTERM контроллеру преобразуются в durable
 soft stop: активное поколение или арена завершается, затем lineage становится
-SOFT_STOPPED. При возобновлении тем же job запрос потребляется. Обработчики
+SOFT_STOPPED. Workflow сохраняет шаг обучения в состоянии SOFT_STOPPED. При возобновлении тем же job этот шаг выполняется повторно и запрос потребляется. Обработчики
 восстанавливаются после выхода. Эта процедура относится к continuous runner;
 не переносите её автоматически на offline experiment или отдельный arena worker.
 Подробности: [continuous-training.md](continuous-training.md). Сигнал посылается
@@ -534,7 +534,7 @@ Telegram config сохраняется как стандартный `BLOCKED_CO
 маркера ломают contract test и блокируют новый запуск. Старые job продолжают
 исполняться на своём прежнем commit; новую инструкцию читайте вместе с этим pin.
 
-<!-- reviewed-interface-sha256: a2336e5050dc53eecef45821e639944798944d4d28adc6ffb437a883553a1b04 -->
+<!-- reviewed-interface-sha256: c0486c8a3a337014bfe27194a4e31f82810c296be33a5da02be843942399c414 -->
 
 ## B64 bounded performance audit
 
