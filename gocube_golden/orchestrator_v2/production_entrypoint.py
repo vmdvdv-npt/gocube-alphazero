@@ -1247,7 +1247,8 @@ def _require_committed_job_code() -> None:
 
 
 def launch_operator_job(payload: Mapping[str, object], *, runs_root: str | Path | None = None,
-                        check_only: bool = False, resume_only: bool = False) -> dict[str, object]:
+                        check_only: bool = False, resume_only: bool = False,
+                        recover_runtime: bool = False) -> dict[str, object]:
     """Accept parameters only; compile and delegate to the standard V2 controller."""
     from .operator_job import compile_job, parse_job
     from .operator_rollover import require_completed_rollover
@@ -1275,6 +1276,8 @@ def launch_operator_job(payload: Mapping[str, object], *, runs_root: str | Path 
     # Serialize registration so simultaneous invocations cannot mix two plans.
     if resume_only and not pin_path.is_file():
         raise ValueError("resume requires an existing registered job")
+    if recover_runtime and not pin_path.is_file():
+        raise ValueError("runtime recovery requires an existing registered job")
     plan_root.mkdir(parents=True, exist_ok=True)
     with (plan_root / ".registration.lock").open("a") as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
@@ -1283,6 +1286,8 @@ def launch_operator_job(payload: Mapping[str, object], *, runs_root: str | Path 
         for name, value in (("parameters.json", normalized), ("resolved.json", resolved)):
             path = plan_root / name
             text = canonical_json(value) + "\n"
+            if recover_runtime and not path.is_file():
+                raise ValueError("runtime recovery requires the original registered plan")
             if path.exists() and path.read_text(encoding="utf-8") != text:
                 raise ValueError(f"Operator job {normalized['run_id']!r} already has different parameters; use a new run_id")
         commit = _entrypoint_code_identity()
@@ -1301,7 +1306,13 @@ def launch_operator_job(payload: Mapping[str, object], *, runs_root: str | Path 
                 raise ValueError("operator pause is pending or confirmed; use resume")
             # Recover the existing request after controller loss. The request
             # remains in place while the supervisor reconciles its owned child.
-        runtime = ImmutableRuntimeManager(_repo_root()).ensure(commit)
+        resolved_spec = _workflow_spec_from_payload(resolved)
+        if recover_runtime:
+            from .operator_recovery import recover_generation_runtime
+
+            runtime = recover_generation_runtime(spec=resolved_spec, runs_root=root, repo_root=_repo_root(), commit=commit)
+        else:
+            runtime = ImmutableRuntimeManager(_repo_root()).ensure(commit)
         for name, value in (("parameters.json", normalized), ("resolved.json", resolved),
                             ("execution-commit.json", {"commit": commit})):
             path = plan_root / name
@@ -1309,7 +1320,6 @@ def launch_operator_job(payload: Mapping[str, object], *, runs_root: str | Path 
                 atomic_write_text(path, canonical_json(value) + "\n")
         if new_registration:
             atomic_write_text(plan_root / "operator-guide.json", canonical_json(guide) + "\n")
-        resolved_spec = _workflow_spec_from_payload(resolved)
         with _authority(
             mode="workflow",
             topology=resolved_spec.topology,
@@ -1508,6 +1518,7 @@ def main(argv: list[str] | None = None) -> int:
     job.add_argument("config", type=Path)
     job.add_argument("--runs-root", type=Path, default=RUNS_ROOT)
     job.add_argument("--check", action="store_true", help="validate and show the resolved plan without writes or computation")
+    job.add_argument("--recover-runtime", action="store_true", help="repair the pinned Git runtime of an interrupted generation")
     job.set_defaults(kind="job")
     for name in ("pause", "resume", "status"):
         control = subparsers.add_parser(name, help=f"{name} a registered ordinary training job")
@@ -1609,7 +1620,8 @@ def main(argv: list[str] | None = None) -> int:
                                           repo_root=repo_root, commit=commit, launch_worker=launch_worker,
                                           repeat_capture=args.repeat_capture)
     elif args.kind == "job":
-        result = launch_operator_job(payload, runs_root=args.runs_root, check_only=args.check)
+        result = launch_operator_job(payload, runs_root=args.runs_root, check_only=args.check,
+                                     recover_runtime=args.recover_runtime)
     elif args.kind == "run":
         result = run_spec(payload, runs_root=args.runs_root)
     elif args.kind == "continuous":

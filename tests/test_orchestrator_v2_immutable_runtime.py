@@ -99,6 +99,18 @@ def test_resume_uses_last_execution_commit_after_repository_move(tmp_path: Path)
     assert (runtime.path / "runtime_fixture.py").read_text(encoding="utf-8") == "VALUE = 'A'\n"
 
 
+def test_recreates_missing_runtime_without_pruning_other_registrations(tmp_path: Path) -> None:
+    repo, commit_a, commit_b = _temporary_repo(tmp_path)
+    manager = ImmutableRuntimeManager(repo, runtime_root=tmp_path / "runtime")
+    first = manager.ensure(commit_a)
+    other = manager.ensure(commit_b)
+    first.path.rename(tmp_path / "old-checkout")
+    other.path.rename(tmp_path / "other-checkout")
+    assert manager.ensure(commit_a) == first
+    assert _git(first.path, "rev-parse", "HEAD") == commit_a
+    assert str(other.path) in _git(repo, "worktree", "list", "--porcelain")
+
+
 def _lineage_inputs(tmp_path: Path) -> tuple[SimpleNamespace, EffectiveConfig]:
     parent = SimpleNamespace(
         ref=CheckpointRef(
