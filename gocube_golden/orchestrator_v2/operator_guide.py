@@ -14,6 +14,8 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 INTERFACE_PATHS = (
     "gocube_golden/orchestrator_v2/operator_guide.py",
     "gocube_golden/orchestrator_v2/operator_pause.py",
+    "gocube_golden/orchestrator_v2/operator_pause_audit.py",
+    "gocube_golden/orchestrator_v2/operator_rollover.py",
     "gocube_golden/orchestrator_v2/supervisor.py",
     "gocube_golden/orchestrator_v2/pause.py",
     "selfplay_engine.py",

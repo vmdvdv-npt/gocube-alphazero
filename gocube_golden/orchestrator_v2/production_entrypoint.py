@@ -1250,6 +1250,7 @@ def launch_operator_job(payload: Mapping[str, object], *, runs_root: str | Path 
                         check_only: bool = False, resume_only: bool = False) -> dict[str, object]:
     """Accept parameters only; compile and delegate to the standard V2 controller."""
     from .operator_job import compile_job, parse_job
+    from .operator_rollover import require_completed_rollover
     from .immutable_runtime import ImmutableRuntimeManager
     from ..notifications.telegram import load_config
 
@@ -1277,6 +1278,7 @@ def launch_operator_job(payload: Mapping[str, object], *, runs_root: str | Path 
     plan_root.mkdir(parents=True, exist_ok=True)
     with (plan_root / ".registration.lock").open("a") as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        require_completed_rollover(plan_root)
         # Existing run identities cannot be repurposed by editing the small file.
         for name, value in (("parameters.json", normalized), ("resolved.json", resolved)):
             path = plan_root / name
@@ -1512,6 +1514,18 @@ def main(argv: list[str] | None = None) -> int:
         control.add_argument("config", type=Path)
         control.add_argument("--runs-root", type=Path, default=RUNS_ROOT)
         control.set_defaults(kind=name)
+    rollover = subparsers.add_parser("rollover", help="repin a committed legacy soft-stopped training job")
+    rollover.add_argument("config", type=Path)
+    rollover.add_argument("--runs-root", type=Path, default=RUNS_ROOT)
+    rollover.add_argument("--from-commit", required=True)
+    rollover.add_argument("--check", action="store_true", help="verify the boundary without writing")
+    rollover.set_defaults(kind="rollover")
+    pause_audit = subparsers.add_parser("pause-audit", help="run a bounded CUDA audit on an idle GPU")
+    pause_audit.add_argument("config", type=Path)
+    pause_audit.add_argument("--runs-root", type=Path, default=RUNS_ROOT)
+    pause_audit.add_argument("--output", type=Path, required=True)
+    pause_audit.add_argument("--repeat-capture", type=Path, help="repeat only capture/resume after natural drain")
+    pause_audit.set_defaults(kind="pause-audit")
     audit = subparsers.add_parser("b64-perf-audit", help="bounded in-memory B64 diagnostic; no artifact publication")
     audit.add_argument("config", type=Path)
     audit.set_defaults(kind="b64-perf-audit")
@@ -1570,6 +1584,30 @@ def main(argv: list[str] | None = None) -> int:
     elif args.kind == "resume":
         launch_operator_job(payload, runs_root=args.runs_root, check_only=True)
         result = launch_operator_job(payload, runs_root=args.runs_root, resume_only=True)
+    elif args.kind == "rollover":
+        from .operator_rollover import rollover_legacy_job
+        validated = launch_operator_job(payload, runs_root=args.runs_root, check_only=True)
+        _require_committed_job_code()
+        result = rollover_legacy_job(validated, runs_root=args.runs_root, repo_root=_repo_root(),
+                                     from_commit=args.from_commit, check_only=args.check)
+    elif args.kind == "pause-audit":
+        from ..process_supervision import start_owned_child
+        from .operator_pause_audit import AUDIT_ID, audit_registered_job
+
+        validated = launch_operator_job(payload, runs_root=args.runs_root, check_only=True)
+        _require_committed_job_code()
+        commit = _entrypoint_code_identity()
+        repo_root = _repo_root()
+
+        def launch_worker(command, request):
+            with _child_execution_permit(action_type="generation", topology="torus9", run_id=AUDIT_ID,
+                                         code_identity=commit, attempt=request.attempt):
+                return start_owned_child(command, cwd=repo_root)
+
+        with _authority(mode="performance-tuning", topology="torus9", run_id=AUDIT_ID):
+            result = audit_registered_job(validated, runs_root=args.runs_root, output=args.output,
+                                          repo_root=repo_root, commit=commit, launch_worker=launch_worker,
+                                          repeat_capture=args.repeat_capture)
     elif args.kind == "job":
         result = launch_operator_job(payload, runs_root=args.runs_root, check_only=args.check)
     elif args.kind == "run":
@@ -1585,6 +1623,8 @@ def main(argv: list[str] | None = None) -> int:
             startup_ready_fd = getattr(args, "startup_ready_fd", None)
             try:
                 spec = _require_operator_workflow_controller(payload)
+                from .operator_rollover import require_completed_rollover
+                require_completed_rollover(Path(args.runs_root) / spec.topology / "orchestration" / "jobs" / spec.workflow_id)
                 if startup_ready_fd is None:
                     raise RuntimeError(
                         "workflow controller requires the internal startup handshake"

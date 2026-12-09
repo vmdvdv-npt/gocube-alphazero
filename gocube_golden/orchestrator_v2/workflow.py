@@ -8,7 +8,7 @@ owned by their existing action runners.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field, is_dataclass
 from datetime import datetime, timezone
 import fcntl
@@ -476,7 +476,7 @@ class WorkflowRunner:
         self.lock_path = self.root / "workflow.lock"
 
     @contextmanager
-    def _exclusive_lock(self):
+    def _exclusive_lock(self, *, controller: bool = True):
         self.root.mkdir(parents=True, exist_ok=True)
         handle = self.lock_path.open("a+", encoding="utf-8")
         try:
@@ -486,7 +486,7 @@ class WorkflowRunner:
                 raise WorkflowError(
                     f"workflow {self.spec.workflow_id!r} is already managed by another coordinator"
                 ) from exc
-            with WorkflowControllerLease(self.root, self.spec.workflow_id):
+            with WorkflowControllerLease(self.root, self.spec.workflow_id) if controller else nullcontext():
                 yield
         finally:
             try:
@@ -547,9 +547,9 @@ class WorkflowRunner:
                 raise WorkflowError(f"workflow step {step.step_id} has an invalid status")
         return dict(state)
 
-    def _persist(self, state: dict[str, object]) -> None:
+    def _persist(self, state: dict[str, object], *, strict: bool = False) -> None:
         state["updated_at"] = _now()
-        atomic_write_json(self.state_path, state)
+        atomic_write_json(self.state_path, state, strict=strict)
 
     @staticmethod
     def _resolve(value: object, outputs: Mapping[str, object]) -> object:

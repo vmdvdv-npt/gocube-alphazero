@@ -384,6 +384,48 @@ def validate_config(config):
         raise ValueError('Ordinary block requires a fixed LR')
 
 
+def publish_selfplay_shard(path, result, model, cfg, caps, *, expected, generation,
+                           offset, number, games_count, mark):
+    """Publish one production shard, including its raw games and durable identity."""
+    identity_path = path.with_suffix('.identity.json')
+    raw_path = path.with_suffix('.games.jsonl.gz')
+    raw_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = raw_path.with_suffix('.tmp')
+    with temporary.open("wb") as raw:
+        with gzip.open(raw, 'wt', encoding='utf-8') as stream:
+            for game in result.records:
+                stream.write(json.dumps(game.to_dict())+'\n')
+        raw.flush()
+        os.fsync(raw.fileno())
+    os.replace(temporary,raw_path)
+    games = []
+    for i, record in enumerate(result.records):
+        mark('target-build', offset+i,games_count)
+        game = game_targets(record)
+        if game is None:
+            continue
+        game['split'] = 'train'
+        validate_game(game)
+        games.append(game)
+    if len(result.records) != number:
+        raise ValueError('Incomplete self-play batch')
+    save_torch(path, {'contract': FINGERPRINT, 'actor_hash': model_hash(model),
+        'games': games, 'raw_games_sha': file_sha256(raw_path), 'generation': generation,
+        'selfplay_simulations': None if caps else cfg.self_play['mcts_simulations'],
+        **({'search_mode': 'pcr', 'pcr': dict(cfg.self_play['pcr'])} if caps else {})})
+    shard = {'path': str(path), 'sha': file_sha256(path), 'games': number}
+    telemetry = dict(result.telemetry)
+    pcr_telemetry = position_telemetry(result.records, caps) if caps else {}
+    if caps:
+        if pcr_telemetry['training_positions'] != sum(len(g['score']) for g in games):
+            raise ValueError('PCR learner position count drift')
+    telemetry.update(pcr_telemetry)
+    atomic_write_json(path.with_suffix('.telemetry.json'), telemetry)
+    atomic_write_json(identity_path, {'request': expected, 'shard': shard,
+        **({'pcr_telemetry': pcr_telemetry} if caps else {})}, strict=True)
+    return shard, pcr_telemetry
+
+
 def run_generation(resolved):
     from .orchestrator_v2.execution_permit import require_engine_execution
     from .orchestrator_v2.generation_runner import GenerationExecutionResult
@@ -472,44 +514,13 @@ def run_generation(resolved):
                     **({'search_mode': 'pcr', 'pcr': dict(cfg.self_play['pcr'])} if caps else {}),
                     **({'tree_reuse': True} if cfg.self_play.get('tree_reuse', False) else {}),
                     progress=lambda d,n: mark('selfplay',offset+d,games_count))
-                raw_path = path.with_suffix('.games.jsonl.gz')
-                raw_path.parent.mkdir(parents=True, exist_ok=True)
-                temporary = raw_path.with_suffix('.tmp')
-                with temporary.open("wb") as raw:
-                    with gzip.open(raw, 'wt', encoding='utf-8') as stream:
-                        for game in result.records:
-                            stream.write(json.dumps(game.to_dict())+'\n')
-                    raw.flush()
-                    os.fsync(raw.fileno())
-                os.replace(temporary,raw_path)
-                games = []
-                for i, record in enumerate(result.records):
-                    mark('target-build', offset+i,games_count)
-                    game = game_targets(record)
-                    if game is None:
-                        continue
-                    game['split'] = 'train'
-                    validate_game(game)
-                    games.append(game)
-                if len(result.records) != number:
-                    raise ValueError('Incomplete self-play batch')
-                save_torch(path, {'contract': FINGERPRINT, 'actor_hash': model_hash(trainer.model),
-                    'games': games, 'raw_games_sha': file_sha256(raw_path), 'generation': generation,
-                    'selfplay_simulations': None if caps else cfg.self_play['mcts_simulations'],
-                    **({'search_mode': 'pcr', 'pcr': dict(cfg.self_play['pcr'])} if caps else {})})
-                shard = {'path': str(path), 'sha': file_sha256(path), 'games': number}
-                telemetry = dict(result.telemetry)
-                pcr_telemetry = position_telemetry(result.records, caps) if caps else {}
-                if caps:
-                    if pcr_telemetry['training_positions'] != sum(len(g['score']) for g in games):
-                        raise ValueError('PCR learner position count drift')
-                    shard_telemetry.append(pcr_telemetry)
-                telemetry.update(pcr_telemetry)
-                atomic_write_json(path.with_suffix('.telemetry.json'), telemetry)
-                atomic_write_json(identity_path, {'request': expected, 'shard': shard,
-                    **({'pcr_telemetry': pcr_telemetry} if caps else {})}, strict=True)
+                shard, pcr_telemetry = publish_selfplay_shard(
+                    path, result, trainer.model, cfg, caps, expected=expected, generation=generation,
+                    offset=offset, number=number, games_count=games_count, mark=mark)
                 fresh_shards.append(shard)
-                del result, games
+                if caps:
+                    shard_telemetry.append(pcr_telemetry)
+                del result
         else:
             # Offline experiment inputs are immutable external references. No
             # self-play adapter is called and no source artifact is rewritten.
