@@ -5,6 +5,7 @@ import argparse
 from contextlib import ExitStack
 import fcntl
 from functools import partial
+import gzip
 import hashlib
 import json
 import os
@@ -21,7 +22,7 @@ from .contracts import EffectiveConfig
 from .execution_permit import require_child_execution_permit
 from .immutable_runtime import validate_runtime_head
 from .operator_pause import workflow_busy
-from .pause import GenerationPaused, PausePaths, Snapshot, watch_pause
+from .pause import DRAIN_SECONDS, GenerationPaused, PausePaths, Snapshot, watch_pause
 from .supervisor import SupervisorPolicy, SupervisorV2
 from .workflow import WorkflowSpec
 
@@ -29,6 +30,13 @@ from .workflow import WorkflowSpec
 SHARD_GAMES = 128
 AUDIT_ID = "torus9-pause-audit"
 STAGES = ("baseline", "ordinary", "interrupt", "resume")
+AUDIT_ONLY_PATHS = frozenset({
+    "docs/orchestrator-v2/ORCHESTRATOR_V2_LAUNCH_GUIDE.md",
+    "gocube_golden/orchestrator_v2/operator_guide.py",
+    "gocube_golden/orchestrator_v2/operator_pause_audit.py",
+    "gocube_golden/orchestrator_v2/production_entrypoint.py",
+    "tests/test_operator_rollover.py",
+})
 
 
 def _read(path):
@@ -73,7 +81,34 @@ def _run_stage(*, output, stage, repo_root, generation, launch_worker):
     return report
 
 
-def audit_registered_job(validated, *, runs_root, output, repo_root, commit, launch_worker):
+def _trajectory_digest(records):
+    provenance = {"git_commit", "git_tree", "git_worktree_clean"}
+    return sha256_fingerprint([{key: value for key, value in record.items() if key not in provenance}
+                               for record in sorted(records, key=lambda game: game["game_id"])])
+
+
+def _prior_throughput(source, request, repo_root):
+    prior = _read(source / "request.json")
+    if any(prior[key] != request[key] for key in ("checkpoint", "sha256", "generation", "config")):
+        raise ValueError("previous CUDA measurement used a different checkpoint or configuration")
+    previous_commit = prior["commit"]
+    paths = subprocess.check_output(["git", "diff", "--name-only", previous_commit, request["commit"], "--"],
+                                    cwd=repo_root, text=True).splitlines()
+    if not set(paths) <= AUDIT_ONLY_PATHS:
+        raise ValueError("previous CUDA measurement used a different execution implementation")
+    stages = []
+    for stage in ("baseline", "ordinary"):
+        root = source / stage
+        report = _read(root / "report.json")
+        if report["stage"] != stage or report["generation"] != request["generation"]:
+            raise ValueError("previous CUDA stage identity mismatch")
+        with gzip.open(root / "shard.games.jsonl.gz", "rt", encoding="utf-8") as stream:
+            report["trajectory_sha256"] = _trajectory_digest(json.loads(row) for row in stream)
+        stages.append(report)
+    return stages
+
+
+def audit_registered_job(validated, *, runs_root, output, repo_root, commit, launch_worker, repeat_capture=None):
     spec = WorkflowSpec.from_dict(validated["resolved"]["workflow"])
     if (spec.topology != "torus9" or len(spec.steps) != 1
             or spec.steps[0].action != "continuous_training"
@@ -101,21 +136,30 @@ def audit_registered_job(validated, *, runs_root, output, repo_root, commit, lau
         _require_free_gpu()
         checkpoint = ArtifactResolver(runs_root).checkpoint(state["current_checkpoint"])
         generation = checkpoint.generation + 1
-        output.mkdir()
-        atomic_write_json(output / "request.json", {
+        request = {
             "generation": generation, "checkpoint": str(checkpoint.path), "sha256": checkpoint.ref.sha256,
-            "config": config.to_dict(), "commit": commit,
-        }, strict=True)
-        stages = [_run_stage(output=output, stage=stage, repo_root=repo_root, generation=generation,
-                             launch_worker=launch_worker) for stage in STAGES]
+            "config": config.to_dict(), "commit": commit, "drain_window_elapsed": repeat_capture is not None,
+        }
+        prior = []
+        if repeat_capture is not None:
+            source = Path(repeat_capture).resolve()
+            if source == runs_root or runs_root in source.parents:
+                raise ValueError("previous CUDA measurement must be outside runs root")
+            prior = _prior_throughput(source, request, repo_root)
+            request["throughput_source"] = str(source)
+        output.mkdir()
+        atomic_write_json(output / "request.json", request, strict=True)
+        stages = prior + [_run_stage(output=output, stage=stage, repo_root=repo_root, generation=generation,
+                                     launch_worker=launch_worker) for stage in STAGES[len(prior):]]
         baseline, ordinary, paused, resumed = stages
         report = {
             "checkpoint": checkpoint.ref.to_dict(), "config_fingerprint": config.fingerprint,
             "games_per_arm": SHARD_GAMES, "stages": stages,
             "ordinary_rate_change_percent": 100 * (ordinary["games_per_sec"] / baseline["games_per_sec"] - 1),
-            "records_bitwise_equal_after_resume": ordinary["record_sha256"] == resumed["record_sha256"],
+            "trajectories_bitwise_equal_after_resume": ordinary["trajectory_sha256"] == resumed["trajectory_sha256"],
             "targets_bitwise_equal_after_resume": ordinary["target_sha256"] == resumed["target_sha256"],
             "snapshot_games": paused["saved_games"], "snapshot_bytes": paused["snapshot_bytes"],
+            "drain_window_elapsed": request["drain_window_elapsed"],
         }
         atomic_write_json(output / "report.json", report, strict=True)
         return report
@@ -194,7 +238,8 @@ def run_stage(output, stage):
         if stage == "interrupt" and done >= 16 and requested_at is None:
             ready_rss_kib = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
             requested_at = time.time()
-            atomic_write_json(paths.request, {"id": AUDIT_ID, "requested_at": requested_at}, strict=True)
+            age = DRAIN_SECONDS + 1 if request.get("drain_window_elapsed") else 0
+            atomic_write_json(paths.request, {"id": AUDIT_ID, "requested_at": requested_at - age}, strict=True)
 
     ids = [f"{AUDIT_ID}-{index:04d}" for index in range(SHARD_GAMES)]
     try:
@@ -248,6 +293,7 @@ def run_stage(output, stage):
                 shard_seconds = time.perf_counter() - commit_started
                 digest, learner_games, samples = _target_digest(shard_path)
                 results.update(record_sha256=sha256_fingerprint([records[key].to_dict() for key in ids]),
+                               trajectory_sha256=_trajectory_digest(record.to_dict() for record in batch.records),
                                target_sha256=digest, learner_games=learner_games, training_samples=samples,
                                durable_shard_seconds=shard_seconds)
                 if stage in {"baseline", "ordinary"}:

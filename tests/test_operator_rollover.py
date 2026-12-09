@@ -133,3 +133,12 @@ def test_cuda_audit_requires_inactive_job_and_free_gpu(legacy, tmp_path, monkeyp
         operator_pause_audit.audit_registered_job(legacy.validated, runs_root=runs, output=output,
                                                  repo_root=runs, commit=legacy.new, launch_worker=launch_worker)
     assert not output.exists()
+
+
+def test_cuda_trajectory_identity_excludes_only_code_provenance():
+    a = {"game_id": "audit-0000", "git_commit": "old", "git_tree": "old", "git_worktree_clean": True,
+         "moves": [7, "PASS"], "pi": [1., 0.]}
+    b = {**a, "git_commit": "new", "git_tree": "new"}
+    assert operator_pause_audit._trajectory_digest([a]) == operator_pause_audit._trajectory_digest([b])
+    b["pi"] = [0.9, 0.1]
+    assert operator_pause_audit._trajectory_digest([a]) != operator_pause_audit._trajectory_digest([b])

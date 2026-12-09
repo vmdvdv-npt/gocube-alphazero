@@ -1524,6 +1524,7 @@ def main(argv: list[str] | None = None) -> int:
     pause_audit.add_argument("config", type=Path)
     pause_audit.add_argument("--runs-root", type=Path, default=RUNS_ROOT)
     pause_audit.add_argument("--output", type=Path, required=True)
+    pause_audit.add_argument("--repeat-capture", type=Path, help="repeat only capture/resume after natural drain")
     pause_audit.set_defaults(kind="pause-audit")
     audit = subparsers.add_parser("b64-perf-audit", help="bounded in-memory B64 diagnostic; no artifact publication")
     audit.add_argument("config", type=Path)
@@ -1605,7 +1606,8 @@ def main(argv: list[str] | None = None) -> int:
 
         with _authority(mode="performance-tuning", topology="torus9", run_id=AUDIT_ID):
             result = audit_registered_job(validated, runs_root=args.runs_root, output=args.output,
-                                          repo_root=repo_root, commit=commit, launch_worker=launch_worker)
+                                          repo_root=repo_root, commit=commit, launch_worker=launch_worker,
+                                          repeat_capture=args.repeat_capture)
     elif args.kind == "job":
         result = launch_operator_job(payload, runs_root=args.runs_root, check_only=args.check)
     elif args.kind == "run":
