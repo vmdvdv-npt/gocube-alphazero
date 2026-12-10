@@ -1,6 +1,6 @@
 # Torus9 training history
 
-Open [the interactive HTML report](report.html) locally. GitHub stores the HTML as a file. Download it or open the checkout’s copy in a browser. [The metadata catalog](catalog.json) is the portable input used to regenerate it.
+Open [the interactive HTML report](report.html) locally. GitHub stores the HTML as a file. Download it or open the checkout’s copy in a browser. [The metadata catalog](catalog.json) is the portable GoCube input. The [external benchmark inputs](external/README.md) add published Go 9×9 curves. See the [research report in Russian](external/ANALYSIS_RU.md) for the comparison.
 
 ## Update
 

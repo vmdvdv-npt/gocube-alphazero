@@ -1,0 +1,603 @@
+{
+  "schema": 1,
+  "inputs": {
+    "scratch.svg": [
+      "https://rlg.iis.sinica.edu.tw/papers/rgsc/assets/board_games/9x9_Go_Elo.svg",
+      "42accc7f79f5883593ab750aa18700dfb1927ab5b549155f14f3c753bc3d1972"
+    ],
+    "continued.svg": [
+      "https://rlg.iis.sinica.edu.tw/papers/rgsc/assets/continue_training/9x9_go_continued_training_Elo.svg",
+      "9f979388c78ffe336ec387f35271d6e98594c2fc4c1ea1fcb1cc84bd828470c4"
+    ],
+    "mini.svg": [
+      "https://rlg.iis.sinica.edu.tw/papers/minizero/assets/minizero_go_9x9.svg",
+      "e8ab2c40ea9ac387bae9c5cd392e8cc2e262978cf1bba8d86dc73a8f0f777da2"
+    ],
+    "evaluation.csv": [
+      "https://raw.githubusercontent.com/michaelnny/alpha_zero/41ec8d65b3db3ef94949e006f25475c0a4624bb0/logs/go/9x9/evaluation.csv",
+      "b5ea0521f00a528430af17ce6a620df932d4ec0ad527185598111316bfaa8598"
+    ],
+    "training.csv": [
+      "https://raw.githubusercontent.com/michaelnny/alpha_zero/41ec8d65b3db3ef94949e006f25475c0a4624bb0/logs/go/9x9/training.csv",
+      "538e06216050df27c5401c7f4acec93cd0258675634a213a8b138757a627485e"
+    ],
+    "pgx.pdf": [
+      "https://papers.neurips.cc/paper_files/paper/2023/file/8f153093758af93861a74a1305dfdc18-Paper-Datasets_and_Benchmarks.pdf",
+      "ffbf4aac9eb410ee7096a11a3b75d184b8868e40b877696c15523c0898fa91d8"
+    ]
+  },
+  "svg": {
+    "scratch.svg": {
+      "view_box": [
+        0,
+        0,
+        603.74084,
+        450.08722
+      ],
+      "matrix": [
+        1.3333333,
+        -1.3333333,
+        0,
+        450.08723
+      ],
+      "stroke_width": "4",
+      "x": [
+        [
+          75.746875,
+          0
+        ],
+        [
+          431.13687,
+          60000
+        ]
+      ],
+      "y": [
+        [
+          64.582867,
+          0
+        ],
+        [
+          324.67011,
+          1400
+        ]
+      ],
+      "stride": 3000,
+      "end": 60000,
+      "colors": {
+        "rgsc-scratch-az": "#2ca02c",
+        "rgsc-scratch-ge": "#1f77b4",
+        "rgsc-scratch-rgsc": "#ff7f0e"
+      }
+    },
+    "continued.svg": {
+      "view_box": [
+        0,
+        0,
+        603.96277,
+        450.28668
+      ],
+      "matrix": [
+        1.3333333,
+        -1.3333333,
+        0,
+        450.28667
+      ],
+      "stroke_width": "4",
+      "x": [
+        [
+          75.746875,
+          0
+        ],
+        [
+          418.62687,
+          40000
+        ]
+      ],
+      "y": [
+        [
+          112.64339,
+          1050
+        ],
+        [
+          303.34054,
+          1350
+        ]
+      ],
+      "stride": 5000,
+      "end": 40000,
+      "colors": {
+        "rgsc-continued-az": "#2ca02c",
+        "rgsc-continued-ge": "#1f77b4",
+        "rgsc-continued-rgsc": "#ff7f0e"
+      }
+    },
+    "mini.svg": {
+      "view_box": [
+        0,
+        0,
+        2490.6016,
+        2033.6094
+      ],
+      "matrix": [
+        1,
+        -1,
+        0,
+        2033.6094
+      ],
+      "stroke_width": "6",
+      "x": [
+        [
+          263.9375,
+          0
+        ],
+        [
+          2423.9376,
+          60000
+        ]
+      ],
+      "y": [
+        [
+          232.19318,
+          0
+        ],
+        [
+          1868.5568,
+          2000
+        ]
+      ],
+      "stride": 3000,
+      "end": 60000,
+      "colors": {
+        "mini-az200": "#1f77b4",
+        "mini-mz200": "#ff7f0e",
+        "mini-gaz16": "#2ca02c",
+        "mini-gmz16": "#d62728",
+        "mini-gaz2": "#9467bd",
+        "mini-gmz2": "#8c564b"
+      },
+      "verify_marker_anchors": true
+    }
+  },
+  "studies": {
+    "rgsc": {
+      "title": "Regret-Guided Search Control for Efficient Learning in AlphaZero",
+      "url": "https://arxiv.org/html/2602.20809v1",
+      "version": "ICLR 2026 · arXiv:2602.20809v1 · code 5c7f84f14690b8bf4bb1407a387ac15d973347fb",
+      "code": "https://github.com/rlglab/rgsc/tree/5c7f84f14690b8bf4bb1407a387ac15d973347fb"
+    },
+    "mini": {
+      "title": "MiniZero: Comparative Analysis of AlphaZero and MuZero on Go, Othello, and Atari Games",
+      "url": "https://arxiv.org/html/2310.11305v3",
+      "version": "IEEE ToG · arXiv:2310.11305v3",
+      "code": "https://github.com/rlglab/minizero/tree/06bcbef9e85936e47e2d2df3efa172cae2d2b4fd"
+    },
+    "pytorch": {
+      "title": "AlphaZero PyTorch",
+      "url": "https://github.com/michaelnny/alpha_zero/tree/41ec8d65b3db3ef94949e006f25475c0a4624bb0#training-alphazero-on-a-9x9-go-board",
+      "version": "41ec8d65b3db3ef94949e006f25475c0a4624bb0",
+      "code": "https://github.com/michaelnny/alpha_zero/tree/41ec8d65b3db3ef94949e006f25475c0a4624bb0"
+    },
+    "pgx": {
+      "title": "Pgx: Hardware-Accelerated Parallel Game Simulators for Reinforcement Learning",
+      "url": "https://papers.neurips.cc/paper_files/paper/2023/file/8f153093758af93861a74a1305dfdc18-Paper-Datasets_and_Benchmarks.pdf",
+      "version": "NeurIPS 2023 proceedings · experiments with Pgx v0.8.0",
+      "code": "https://github.com/sotetsuk/pgx/tree/v0.8.0"
+    }
+  },
+  "series": {
+    "rgsc-scratch-az": {
+      "study": "rgsc",
+      "name": "RGSC study · AlphaZero",
+      "stage": "scratch",
+      "rating_scale": "rgsc-scratch",
+      "figure": "4(a)",
+      "asset": "scratch.svg",
+      "method": "SVG line and shaded polygon at evaluation vertices",
+      "quality": "vector_extracted",
+      "accuracy": "≤0.1 Elo axis calibration and rounding; optimizer steps snapped to the plotted evaluation grid.",
+      "original_unit": "optimizer updates",
+      "model": "3 residual blocks × 256 channels; 200 nominal simulations per self-play move",
+      "metric": "Published Elo",
+      "protocol": "Fixed 150-iteration AlphaZero reference at 1000 Elo; 400 evaluation simulations; two experiments.",
+      "interval": "Published 95% confidence band for the mean",
+      "limits": "Accepted positions implement the target quota. Full-game overshoot, discarded and in-flight work are outside the nominal budget. Elo 0 is the authors' clipping floor and is excluded from rate endpoints.",
+      "budget": {
+        "kind": "nominal",
+        "field": "x",
+        "numerator": 32000000,
+        "denominator": 200,
+        "formula": "optimizer updates × (160,000 states / 200 updates) × 200 simulations"
+      },
+      "totals": {
+        "optimizer_updates": 60000,
+        "selfplay_target_positions": 48000000,
+        "gpu_hours": {
+          "value": 150,
+          "accelerator": "RTX A6000",
+          "approximate": true
+        }
+      },
+      "rates": true,
+      "min_checkpoints": 3,
+      "min_span_simulations": 200000000,
+      "censor_at_or_below": 0
+    },
+    "rgsc-scratch-ge": {
+      "study": "rgsc",
+      "name": "RGSC study · Go-Exploit (GEVC)",
+      "stage": "scratch",
+      "rating_scale": "rgsc-scratch",
+      "figure": "4(a)",
+      "asset": "scratch.svg",
+      "method": "SVG line and shaded polygon at evaluation vertices",
+      "quality": "vector_extracted",
+      "accuracy": "≤0.1 Elo axis calibration and rounding; optimizer steps snapped to the plotted evaluation grid.",
+      "original_unit": "optimizer updates",
+      "model": "3 residual blocks × 256 channels; 200 nominal simulations per self-play move",
+      "metric": "Published Elo",
+      "protocol": "Fixed 150-iteration AlphaZero reference at 1000 Elo; 400 evaluation simulations; two experiments.",
+      "interval": "Published 95% confidence band for the mean",
+      "limits": "Restarts change which states are searched or collected. Work outside the position quota is unverified. Elo 0 is the authors' clipping floor and is excluded from rate endpoints.",
+      "budget": null,
+      "totals": {
+        "optimizer_updates": 60000,
+        "selfplay_target_positions": 48000000,
+        "gpu_hours": {
+          "value": 150,
+          "accelerator": "RTX A6000",
+          "approximate": true
+        }
+      },
+      "rates": false,
+      "min_checkpoints": 3,
+      "min_span_simulations": 200000000,
+      "censor_at_or_below": 0
+    },
+    "rgsc-scratch-rgsc": {
+      "study": "rgsc",
+      "name": "RGSC study · RGSC",
+      "stage": "scratch",
+      "rating_scale": "rgsc-scratch",
+      "figure": "4(a)",
+      "asset": "scratch.svg",
+      "method": "SVG line and shaded polygon at evaluation vertices",
+      "quality": "vector_extracted",
+      "accuracy": "≤0.1 Elo axis calibration and rounding; optimizer steps snapped to the plotted evaluation grid.",
+      "original_unit": "optimizer updates",
+      "model": "3 residual blocks × 256 channels; 200 nominal simulations per self-play move",
+      "metric": "Published Elo",
+      "protocol": "Fixed 150-iteration AlphaZero reference at 1000 Elo; 400 evaluation simulations; two experiments.",
+      "interval": "Published 95% confidence band for the mean",
+      "limits": "Restarts change which states are searched or collected. Work outside the position quota is unverified. Elo 0 is the authors' clipping floor and is excluded from rate endpoints.",
+      "budget": null,
+      "totals": {
+        "optimizer_updates": 60000,
+        "selfplay_target_positions": 48000000,
+        "gpu_hours": {
+          "value": 150,
+          "accelerator": "RTX A6000",
+          "approximate": true
+        }
+      },
+      "rates": false,
+      "min_checkpoints": 3,
+      "min_span_simulations": 200000000,
+      "censor_at_or_below": 0
+    },
+    "rgsc-continued-az": {
+      "study": "rgsc",
+      "name": "RGSC study · AlphaZero",
+      "stage": "continued",
+      "rating_scale": "rgsc-continued",
+      "figure": "5",
+      "asset": "continued.svg",
+      "method": "SVG line and shaded polygon at evaluation vertices",
+      "quality": "vector_extracted",
+      "accuracy": "≤0.1 Elo axis calibration and rounding; optimizer steps snapped to the plotted evaluation grid.",
+      "original_unit": "optimizer updates",
+      "model": "15 residual blocks × 128 channels; 400 nominal simulations per self-play move",
+      "metric": "Published Elo",
+      "protocol": "Within Fig. 5 AlphaZero-reference scale; 400 evaluation simulations. Separate fixed KataGo endpoint evaluation in §4.3.",
+      "interval": "Published 95% confidence band for the mean",
+      "limits": "Accepted positions implement the target quota. Full-game overshoot, discarded and in-flight work are outside the nominal budget. The starting checkpoint already had substantial training. RGSC also had separate warm-up work.",
+      "budget": {
+        "kind": "nominal",
+        "field": "x",
+        "numerator": 64000000,
+        "denominator": 1000,
+        "formula": "optimizer updates × (160,000 states / 1,000 updates) × 400 simulations"
+      },
+      "totals": {
+        "optimizer_updates": 40000,
+        "selfplay_target_positions": 6400000,
+        "gpu_hours": {
+          "value": 100,
+          "accelerator": "RTX A6000",
+          "approximate": true
+        },
+        "pretraining_gpu_hours": 1060
+      },
+      "rates": true,
+      "min_checkpoints": 3,
+      "min_span_simulations": 200000000
+    },
+    "rgsc-continued-ge": {
+      "study": "rgsc",
+      "name": "RGSC study · Go-Exploit (GEVC)",
+      "stage": "continued",
+      "rating_scale": "rgsc-continued",
+      "figure": "5",
+      "asset": "continued.svg",
+      "method": "SVG line and shaded polygon at evaluation vertices",
+      "quality": "vector_extracted",
+      "accuracy": "≤0.1 Elo axis calibration and rounding; optimizer steps snapped to the plotted evaluation grid.",
+      "original_unit": "optimizer updates",
+      "model": "15 residual blocks × 128 channels; 400 nominal simulations per self-play move",
+      "metric": "Published Elo",
+      "protocol": "Within Fig. 5 AlphaZero-reference scale; 400 evaluation simulations. Separate fixed KataGo endpoint evaluation in §4.3.",
+      "interval": "Published 95% confidence band for the mean",
+      "limits": "Restarts change which states are searched or collected. Work outside the position quota is unverified. The starting checkpoint already had substantial training. RGSC also had separate warm-up work.",
+      "budget": null,
+      "totals": {
+        "optimizer_updates": 40000,
+        "selfplay_target_positions": 6400000,
+        "gpu_hours": {
+          "value": 100,
+          "accelerator": "RTX A6000",
+          "approximate": true
+        },
+        "pretraining_gpu_hours": 1060
+      },
+      "rates": false,
+      "min_checkpoints": 3,
+      "min_span_simulations": 200000000
+    },
+    "rgsc-continued-rgsc": {
+      "study": "rgsc",
+      "name": "RGSC study · RGSC",
+      "stage": "continued",
+      "rating_scale": "rgsc-continued",
+      "figure": "5",
+      "asset": "continued.svg",
+      "method": "SVG line and shaded polygon at evaluation vertices",
+      "quality": "vector_extracted",
+      "accuracy": "≤0.1 Elo axis calibration and rounding; optimizer steps snapped to the plotted evaluation grid.",
+      "original_unit": "optimizer updates",
+      "model": "15 residual blocks × 128 channels; 400 nominal simulations per self-play move",
+      "metric": "Published Elo",
+      "protocol": "Within Fig. 5 AlphaZero-reference scale; 400 evaluation simulations. Separate fixed KataGo endpoint evaluation in §4.3.",
+      "interval": "Published 95% confidence band for the mean",
+      "limits": "Restarts change which states are searched or collected. Work outside the position quota is unverified. The starting checkpoint already had substantial training. RGSC also had separate warm-up work.",
+      "budget": null,
+      "totals": {
+        "optimizer_updates": 40000,
+        "selfplay_target_positions": 6400000,
+        "gpu_hours": {
+          "value": 100,
+          "accelerator": "RTX A6000",
+          "approximate": true
+        },
+        "pretraining_gpu_hours": 1060
+      },
+      "rates": false,
+      "min_checkpoints": 3,
+      "min_span_simulations": 200000000
+    },
+    "mini-az200": {
+      "study": "mini",
+      "name": "MiniZero · AlphaZero (200)",
+      "stage": "scratch",
+      "rating_scale": "mini-fig3",
+      "figure": "3",
+      "asset": "mini.svg",
+      "method": "SVG line vertices verified against marker anchors, with shaded polygon bounds",
+      "quality": "vector_extracted",
+      "accuracy": "≤0.1 Elo axis calibration and rounding; optimizer steps snapped to the published 3,000-step grid.",
+      "original_unit": "optimizer updates",
+      "model": "3 blocks × 256 channels in published config; 200 nominal simulations per self-play move",
+      "metric": "Published Elo",
+      "protocol": "Fixed MuZero-200 checkpoint at 15,000 updates; 200 games and 400 evaluation simulations per checkpoint.",
+      "interval": "Published 95% confidence band",
+      "limits": "Game length and total searched moves for this individual run are unverified. The publisher's floor at Elo 0 is censored for slope interpretation.",
+      "budget": null,
+      "totals": {
+        "optimizer_updates": 60000,
+        "selfplay_games": 600000,
+        "nominal_simulations_per_move": 200
+      },
+      "rates": false,
+      "censor_at_or_below": 0
+    },
+    "mini-mz200": {
+      "study": "mini",
+      "name": "MiniZero · MuZero (200)",
+      "stage": "scratch",
+      "rating_scale": "mini-fig3",
+      "figure": "3",
+      "asset": "mini.svg",
+      "method": "SVG line vertices verified against marker anchors, with shaded polygon bounds",
+      "quality": "vector_extracted",
+      "accuracy": "≤0.1 Elo axis calibration and rounding; optimizer steps snapped to the published 3,000-step grid.",
+      "original_unit": "optimizer updates",
+      "model": "3 blocks × 256 channels in published config; 200 nominal simulations per self-play move",
+      "metric": "Published Elo",
+      "protocol": "Fixed MuZero-200 checkpoint at 15,000 updates; 200 games and 400 evaluation simulations per checkpoint.",
+      "interval": "Published 95% confidence band",
+      "limits": "Game length and total searched moves for this individual run are unverified. The publisher's floor at Elo 0 is censored for slope interpretation.",
+      "budget": null,
+      "totals": {
+        "optimizer_updates": 60000,
+        "selfplay_games": 600000,
+        "nominal_simulations_per_move": 200
+      },
+      "rates": false,
+      "censor_at_or_below": 0
+    },
+    "mini-gaz16": {
+      "study": "mini",
+      "name": "MiniZero · Gumbel AlphaZero (16)",
+      "stage": "scratch",
+      "rating_scale": "mini-fig3",
+      "figure": "3",
+      "asset": "mini.svg",
+      "method": "SVG line vertices verified against marker anchors, with shaded polygon bounds",
+      "quality": "vector_extracted",
+      "accuracy": "≤0.1 Elo axis calibration and rounding; optimizer steps snapped to the published 3,000-step grid.",
+      "original_unit": "optimizer updates",
+      "model": "3 blocks × 256 channels in published config; 16 nominal simulations per self-play move",
+      "metric": "Published Elo",
+      "protocol": "Fixed MuZero-200 checkpoint at 15,000 updates; 200 games and 400 evaluation simulations per checkpoint.",
+      "interval": "Published 95% confidence band",
+      "limits": "Game length and total searched moves for this individual run are unverified. The publisher's floor at Elo 0 is censored for slope interpretation.",
+      "budget": null,
+      "totals": {
+        "optimizer_updates": 60000,
+        "selfplay_games": 600000,
+        "nominal_simulations_per_move": 16
+      },
+      "rates": false,
+      "censor_at_or_below": 0
+    },
+    "mini-gmz16": {
+      "study": "mini",
+      "name": "MiniZero · Gumbel MuZero (16)",
+      "stage": "scratch",
+      "rating_scale": "mini-fig3",
+      "figure": "3",
+      "asset": "mini.svg",
+      "method": "SVG line vertices verified against marker anchors, with shaded polygon bounds",
+      "quality": "vector_extracted",
+      "accuracy": "≤0.1 Elo axis calibration and rounding; optimizer steps snapped to the published 3,000-step grid.",
+      "original_unit": "optimizer updates",
+      "model": "3 blocks × 256 channels in published config; 16 nominal simulations per self-play move",
+      "metric": "Published Elo",
+      "protocol": "Fixed MuZero-200 checkpoint at 15,000 updates; 200 games and 400 evaluation simulations per checkpoint.",
+      "interval": "Published 95% confidence band",
+      "limits": "Game length and total searched moves for this individual run are unverified. The publisher's floor at Elo 0 is censored for slope interpretation.",
+      "budget": null,
+      "totals": {
+        "optimizer_updates": 60000,
+        "selfplay_games": 600000,
+        "nominal_simulations_per_move": 16
+      },
+      "rates": false,
+      "censor_at_or_below": 0
+    },
+    "mini-gaz2": {
+      "study": "mini",
+      "name": "MiniZero · Gumbel AlphaZero (2)",
+      "stage": "scratch",
+      "rating_scale": "mini-fig3",
+      "figure": "3",
+      "asset": "mini.svg",
+      "method": "SVG line vertices verified against marker anchors, with shaded polygon bounds",
+      "quality": "vector_extracted",
+      "accuracy": "≤0.1 Elo axis calibration and rounding; optimizer steps snapped to the published 3,000-step grid.",
+      "original_unit": "optimizer updates",
+      "model": "3 blocks × 256 channels in published config; 2 nominal simulations per self-play move",
+      "metric": "Published Elo",
+      "protocol": "Fixed MuZero-200 checkpoint at 15,000 updates; 200 games and 400 evaluation simulations per checkpoint.",
+      "interval": "Published 95% confidence band",
+      "limits": "Game length and total searched moves for this individual run are unverified. The publisher's floor at Elo 0 is censored for slope interpretation.",
+      "budget": null,
+      "totals": {
+        "optimizer_updates": 60000,
+        "selfplay_games": 600000,
+        "nominal_simulations_per_move": 2
+      },
+      "rates": false,
+      "censor_at_or_below": 0
+    },
+    "mini-gmz2": {
+      "study": "mini",
+      "name": "MiniZero · Gumbel MuZero (2)",
+      "stage": "scratch",
+      "rating_scale": "mini-fig3",
+      "figure": "3",
+      "asset": "mini.svg",
+      "method": "SVG line vertices verified against marker anchors, with shaded polygon bounds",
+      "quality": "vector_extracted",
+      "accuracy": "≤0.1 Elo axis calibration and rounding; optimizer steps snapped to the published 3,000-step grid.",
+      "original_unit": "optimizer updates",
+      "model": "3 blocks × 256 channels in published config; 2 nominal simulations per self-play move",
+      "metric": "Published Elo",
+      "protocol": "Fixed MuZero-200 checkpoint at 15,000 updates; 200 games and 400 evaluation simulations per checkpoint.",
+      "interval": "Published 95% confidence band",
+      "limits": "Game length and total searched moves for this individual run are unverified. The publisher's floor at Elo 0 is censored for slope interpretation.",
+      "budget": null,
+      "totals": {
+        "optimizer_updates": 60000,
+        "selfplay_games": 600000,
+        "nominal_simulations_per_move": 2
+      },
+      "rates": false,
+      "censor_at_or_below": 0
+    },
+    "pytorch-az": {
+      "study": "pytorch",
+      "name": "AlphaZero PyTorch · 10×128",
+      "stage": "scratch",
+      "rating_scale": "pytorch-online",
+      "figure": "logs/go/9x9/evaluation.csv + training.csv",
+      "asset": "evaluation.csv",
+      "method": "Original CSV joined on checkpoint training step",
+      "quality": "original_numeric",
+      "accuracy": "Rating and position counts retain published CSV precision. Budget applies to accepted replay data.",
+      "original_unit": "optimizer updates",
+      "model": "10 residual blocks × 128 channels; target 200 root simulations; komi 7.5",
+      "metric": "Black-side online Elo diagnostic",
+      "protocol": "One game per checkpoint vs its predecessor. The current checkpoint plays Black. Its updated rating becomes the starting rating for White at the next evaluation.",
+      "interval": null,
+      "limits": "Changing opponent and one game per checkpoint make this diagnostic unsuitable for learning-rate comparisons. Tree reuse, batched search and rejected games separate the nominal proxy from actual search.",
+      "budget": {
+        "kind": "derived_estimate",
+        "field": "positions",
+        "numerator": 200,
+        "denominator": 1,
+        "formula": "cumulative accepted self-play positions × 200 configured simulations"
+      },
+      "totals": {
+        "optimizer_updates": 220000,
+        "selfplay_games": 1115000,
+        "selfplay_positions": 59641988
+      },
+      "rates": false
+    },
+    "pgx-go": {
+      "study": "pgx",
+      "name": "Pgx · Gumbel AlphaZero (A100 ×1)",
+      "stage": "scratch",
+      "rating_scale": "pgx-fig5",
+      "figure": "5, Go 9×9",
+      "asset": "pgx.pdf",
+      "method": "PDF vector standard-error edges; midpoint at each published evaluation coordinate",
+      "quality": "vector_extracted",
+      "accuracy": "≤0.2 Elo coordinate precision. Plotted x values are truncated to millions and match a ten-iteration grid.",
+      "original_unit": "million frames (truncated labels)",
+      "model": "6 ResNet v2 blocks × 128 channels; 32 simulations per frame",
+      "metric": "Published BayesElo",
+      "protocol": "Pairwise matches vs fixed 200-iteration Pgx model at Elo 1000; each side searches 32 simulations.",
+      "interval": "Published standard error across two runs",
+      "limits": "First points are below the drawing frame in the center line; their band endpoints survive. Frame budget is nominal and measures vectorized environment slots, including terminal/reset handling.",
+      "budget": {
+        "kind": "nominal",
+        "field": "frames",
+        "numerator": 32,
+        "denominator": 1,
+        "formula": "10 iterations per evaluation × 256 steps × 1,024 slots × 32 simulations per slot"
+      },
+      "totals": {
+        "selfplay_frames": 104857600,
+        "gpu_hours": {
+          "value": 8.6,
+          "accelerator": "A100",
+          "approximate": true
+        }
+      },
+      "rates": true,
+      "min_checkpoints": 4,
+      "min_span_simulations": 200000000,
+      "rate_floor": 0
+    }
+  }
+}
