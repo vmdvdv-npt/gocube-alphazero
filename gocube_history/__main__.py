@@ -40,7 +40,7 @@ def main(argv=None, *, repo: Path | None = None):
         save(args.catalog, data)
     from .report import render
 
-    render(data, args.output, args.lineage, args.reference)
+    render(data, args.output, args.lineage, args.reference, benchmarks=docs / "external")
     print(f'{len(data["checkpoints"])} checkpoints, {len(data["arenas"])} Arena records → {args.output}')
 
 

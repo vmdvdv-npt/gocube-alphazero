@@ -177,6 +177,11 @@ def test_ingest_resume_is_idempotent_and_report_rebuilds_without_artifacts(tmp_p
             "--catalog", str(catalog_path), "--output", str(report_path)]
     main(["rebuild", *args], repo=tmp_path)
     original = catalog_path.read_bytes(), report_path.read_bytes()
+    def benchmark_marker(html):
+        embedded = html.split(b'id="report-data">', 1)[1].split(b"</script>", 1)[0]
+        return json.loads(embedded)["benchmarks"]["marker"]["known"]
+
+    assert benchmark_marker(original[1]) == 345_600
     main(["update", *args], repo=tmp_path)
     assert original == (catalog_path.read_bytes(), report_path.read_bytes())
     data = load(catalog_path)
@@ -191,6 +196,7 @@ def test_ingest_resume_is_idempotent_and_report_rebuilds_without_artifacts(tmp_p
     main(["update", *args], repo=tmp_path)
     assert len(load(catalog_path)["checkpoints"]) == 3
     updated_html = report_path.read_bytes()
+    assert benchmark_marker(updated_html) == 345_600 + 42 * 64
     main(["report", *args, "--runs", str(tmp_path / "unavailable")], repo=tmp_path)
     assert report_path.read_bytes() == updated_html
     assert b"https://" not in updated_html

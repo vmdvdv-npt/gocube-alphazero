@@ -130,11 +130,13 @@ class Chart {
       ctx.fillText(options.empty ?? "No observations with sufficient evidence.", 10, 36);
       return;
     }
-    const allX = points.map(point => transform(point.x));
+    const anchors = (options.anchors ?? []).filter(value => Number.isFinite(value) && (!options.log || value > 0));
+    const allX = [...points.map(point => transform(point.x)), ...anchors.map(transform)];
     let xMin = Math.min(...allX), xMax = Math.max(...allX);
     const pad = (xMax - xMin || (options.xlabel === "Completion date (UTC)" ? 86400000 : 1)) * .055;
     xMin -= pad;
     xMax += pad;
+    if (options.domain) [xMin, xMax] = options.domain.map(transform);
     if (this.zoomRange) {
       const [a, b] = this.zoomRange;
       if (Math.min(b, xMax) > Math.max(a, xMin)) {
@@ -179,6 +181,11 @@ class Chart {
       if (text !== undefined) ctx.fillText(text, px, bottom + 8, 88);
     }
     ctx.fillText(options.xlabel ?? "", (left + right) / 2, bottom + 29);
+    if (options.highlight) {
+      const [a, b] = options.highlight.map(mapX);
+      ctx.fillStyle = "rgba(244,191,114,.10)";
+      ctx.fillRect(Math.max(a, left), top, Math.max(0, Math.min(b, right) - Math.max(a, left)), bottom - top);
+    }
     if (options.baseline !== undefined) {
       ctx.setLineDash([4, 5]);
       stroke(left, mapY(options.baseline), right, mapY(options.baseline), colors.neutral);
@@ -200,6 +207,9 @@ class Chart {
       const color = point.partial ? colors.partial : colors.main;
       if (options.connect && previous && previous.segment === point.segment) {
         stroke(previous.sx, previous.sy, sx, sy, colors.line);
+      }
+      if (point.span) {
+        stroke(Math.max(left, mapX(point.span[0])), sy, Math.min(right, mapX(point.span[1])), sy, color);
       }
       if (point.lo !== undefined && point.hi !== undefined) {
         const lo = mapY(point.lo), hi = mapY(point.hi);
