@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Torus9 AlphaZero training history</title>
+<style>
+:root{color-scheme:dark;--page:#10171c;--panel:#151f26;--line:#30404a;--ink:#edf4f5;--muted:#a7bac3;--accent:#69e0bf;--gold:#f4bf72;font:16px system-ui,sans-serif}
+*{box-sizing:border-box}
+body{margin:0;background:var(--page);color:var(--ink)}
+main{max-width:1290px;margin:auto;padding:46px clamp(14px,4vw,58px)}
+header{padding-bottom:22px}
+h1{font-size:clamp(2rem,5vw,3.5rem);line-height:1.05;margin:0 0 12px;letter-spacing:-.045em}
+h2{font-size:1.35rem;margin:0;letter-spacing:-.01em}
+p{color:var(--muted);max-width:80ch;line-height:1.5;margin:8px 0 12px}
+section{margin-top:20px;padding:clamp(14px,2.5vw,27px);border:1px solid var(--line);background:var(--panel);border-radius:10px;min-width:0}
+.summary{display:grid;grid-template-columns:repeat(auto-fit,minmax(183px,1fr));gap:12px;margin:0 0 16px}
+.summary div{padding:15px 17px;border-top:2px solid var(--accent);background:var(--panel)}
+.summary small{display:block;color:var(--muted);margin:3px 0}
+.summary strong{font-size:1.65rem;font-variant-numeric:tabular-nums}
+nav{display:flex;flex-wrap:wrap;gap:8px 17px;padding:3px 0}
+a{color:var(--accent)}
+.controls{display:flex;flex-wrap:wrap;gap:8px 15px;align-items:end;margin:12px 0}
+.controls label{display:grid;gap:4px;color:var(--muted);font-size:.86rem;min-width:0;max-width:100%}
+button,select{background:#192932;border:1px solid #4a616b;color:var(--ink);font:inherit;font-size:.88rem;border-radius:5px;padding:7px 10px;min-width:0;max-width:100%}
+button{cursor:pointer}button:hover{border-color:var(--accent)}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.figure{position:relative;min-width:0}
+canvas{width:100%;height:315px;display:block;touch-action:pan-y}
+#strength canvas{height:390px}
+.tooltip{position:absolute;max-width:min(420px,95%);pointer-events:none;white-space:pre-line;font-size:.81rem;line-height:1.5;background:#091218;border:1px solid #4d6972;padding:9px 12px;border-radius:5px;z-index:2;overflow-wrap:anywhere}
+.chart-note{min-height:1.5em;font-size:.84rem}
+.table-scroll{overflow-x:auto}
+table{border-collapse:collapse;width:100%;font-size:.89rem;font-variant-numeric:tabular-nums}
+th,td{text-align:left;border-bottom:1px solid var(--line);padding:9px 10px;vertical-align:top}
+th{color:var(--muted);font-weight:600}
+td:first-child{font-weight:600}
+.config-list{margin:10px 0;color:var(--muted);line-height:1.5}
+.config-list li{margin:.36em 0}
+details{margin-top:14px}summary{cursor:pointer;color:var(--accent)}
+small,code{overflow-wrap:anywhere}
+</style>
+</head>
+<body>
+<main>
+<header>
+<h1>Torus9 AlphaZero training history</h1>
+<p id="lineage"></p>
+<nav aria-label="Report sections">
+<a href="#strength">Relative Elo</a><a href="#efficiency">Efficiency</a><a href="#recent">Fixed reference</a>
+<a href="#compute">Compute</a><a href="#config">Configuration</a><a href="#coverage">Evidence</a>
+</nav>
+</header>
+<div id="summary" class="summary"></div>
+<section id="strength">
+<h2>Relative Elo by self-play search budget</h2>
+<p>Each comparison component has its own zero. The x-axis shows the recovered subtotal. Hover for checkpoint settings and budget coverage.</p>
+<div class="controls">
+<label>Rating component<select id="component"></select></label>
+<label>Checkpoints<select id="scope"><option value="main">Current ancestry</option><option value="all">All in component</option></select></label>
+<label>X scale<select id="scale"><option value="linear">Linear</option><option value="log">Logarithmic</option></select></label>
+<button id="zoom-narrow">Zoom in</button><button id="zoom-wide">Zoom out</button><button id="zoom-reset">Reset</button>
+</div>
+<div class="figure"><canvas aria-label="Relative Elo with 95% intervals over known self-play MCTS simulations"></canvas><div class="tooltip" hidden></div></div>
+<p class="chart-note" id="strength-note"></p>
+</section>
+<section id="efficiency">
+<h2>Learning efficiency</h2>
+<p>Intervals span at least three checkpoint transitions and 100 million recovered simulations within the selected rating component.</p>
+<div class="controls"><label>Unit<select id="efficiency-unit"><option value="100m">Elo per 100M simulations</option><option value="1b">Elo per 1B simulations</option><option value="doubling">Elo per doubling</option></select></label></div>
+<div class="figure"><canvas aria-label="Learning efficiency with 95% intervals"></canvas><div class="tooltip" hidden></div></div>
+<p class="chart-note" id="efficiency-note"></p>
+</section>
+<section id="recent">
+<h2>Score against the fixed reference</h2>
+<p id="reference"></p>
+<div class="figure"><canvas aria-label="Head-to-head score with 95% intervals"></canvas><div class="tooltip" hidden></div></div>
+<div class="table-scroll"><table>
+<thead><tr><th>Checkpoint</th><th>W / L / D</th><th>Candidate score</th><th>95% interval</th><th>Search</th><th>Evidence</th></tr></thead>
+<tbody id="recent-table"></tbody></table></div>
+</section>
+<section id="compute">
+<h2>Cumulative compute</h2>
+<p>Checkpoint order follows the selected model’s recorded parents. Amber marks recovered subtotals with missing inputs. Time is summed phase wall time.</p>
+<div class="controls"><label>Metric<select id="compute-metric"></select></label>
+<label>Timeline for compute and configuration<select id="time-axis"><option value="order">Checkpoint order</option><option value="date">Completion date (UTC)</option></select></label></div>
+<div class="figure"><canvas aria-label="Cumulative resource use by checkpoint"></canvas><div class="tooltip" hidden></div></div>
+<p class="chart-note" id="compute-note"></p>
+</section>
+<section id="config">
+<h2>Training configuration</h2>
+<p>Configuration and compute use the same checkpoint order. Hover for completion dates where recorded.</p>
+<div class="controls"><label>Parameter<select id="config-metric"></select></label></div>
+<div class="figure"><canvas aria-label="Historical training parameter by checkpoint"></canvas><div class="tooltip" hidden></div></div>
+<details><summary>Configuration changes</summary><ul id="changes" class="config-list"></ul></details>
+</section>
+<section id="coverage">
+<h2>Evidence and coverage</h2>
+<p id="coverage-note"></p>
+<div class="table-scroll"><table>
+<thead><tr><th>Scope</th><th>Simulations counted</th><th>Reconstructed</th><th>Missing inputs</th></tr></thead>
+<tbody id="budget-table"></tbody></table></div>
+<p>Exact counts come from surviving counters or explicit zero-work records. Reconstructed search budgets use observed moves and the recorded budgets per search mode. The fitted Elo intervals quantify match uncertainty. The compute axis has separate uncertainty from missing telemetry and reconstructed budgets.</p>
+<details><summary>Unresolved ancestry or imported replay</summary><ul id="gaps" class="config-list"></ul></details>
+</section>
+</main>
+<script type="application/json" id="report-data">{{DATA}}</script>
+<script>
+{{SCRIPT}}
+</script>
+</body>
+</html>

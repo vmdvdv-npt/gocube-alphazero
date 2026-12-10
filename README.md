@@ -33,6 +33,12 @@ The bootstrap does not choose a new rules komi. It is optimizer-ready but is
 not published as a production-training checkpoint until a fresh 5-channel
 komi calibration selects the immutable rules komi.
 
+## Torus9 training history
+
+The [training history](docs/torus9-history/README.md) tracks relative Elo,
+cumulative self-play compute, and configuration changes. It includes a
+standalone HTML report and a catalog that can be updated from local metadata.
+
 ## GoCube Protocol V1
 
 Run the service with the Golden catalog:
