@@ -16,3 +16,6 @@ training_reports/
 
 # Local offline komi re-evaluation artifacts; canonical calibration docs are tracked separately.
 /docs/torus9-komi-reeval-20260913/
+
+# Upstream Daoqi source, binaries, weights, and local runtime data.
+/external/daoqi/
