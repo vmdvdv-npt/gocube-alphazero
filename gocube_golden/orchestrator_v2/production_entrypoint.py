@@ -1260,13 +1260,21 @@ def launch_operator_job(payload: Mapping[str, object], *, runs_root: str | Path 
     guide = announce_guide()
     normalized = parse_job(payload)
     root = Path(runs_root or RUNS_ROOT).resolve()
-    resolved = compile_job(payload, runs_root=root)
+    plan_root = root / normalized["topology"] / "orchestration" / "jobs" / normalized["run_id"]
+    pin_path = plan_root / "execution-commit.json"
+    saved_plan = plan_root / "resolved.json"
+    registered = load_v2_config(saved_plan) if saved_plan.is_file() else None
+    if registered is not None and "referee_default" in registered and registered["referee_default"] != "daoqi":
+        raise ValueError("Unsupported referee contract in the registered job")
+    default_daoqi = registered is None or registered.get("referee_default") == "daoqi"
+    if not default_daoqi:
+        normalized = parse_job(payload, legacy_referee=True)
+    pin = str(load_v2_config(pin_path)["commit"]) if pin_path.is_file() else None
+    resolved = compile_job(payload, runs_root=root, default_daoqi=default_daoqi, execution_commit=pin)
     configured = load_config() is not None
     if check_only:
         return {"state": "VALIDATED", "operator_guide": guide, "telegram_configured": configured,
                 "parameters": normalized, "resolved": resolved}
-    plan_root = root / normalized["topology"] / "orchestration" / "jobs" / normalized["run_id"]
-    pin_path = plan_root / "execution-commit.json"
     pause_paths = PausePaths(root / normalized["topology"] / ACTIVE / normalized["run_id"])
     if not configured and not (pin_path.is_file() and (resume_only or pause_paths.request.is_file())):
         raise ValueError("Telegram is not configured. Configure the standard telegram.env before launching; "

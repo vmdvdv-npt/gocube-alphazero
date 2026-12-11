@@ -125,9 +125,12 @@ class RegisteredTraining:
         self.job_id = job["run_id"]
         base = Path(runs_root).resolve() / job["topology"]
         self.plan = base / "orchestration" / "jobs" / self.job_id
+        resolved = _read(self.plan / "resolved.json")
+        if resolved.get("referee_default") != "daoqi":
+            job = parse_job(payload, legacy_referee=True)
         if _read(self.plan / "parameters.json") != job:
             raise ValueError("parameters differ from registered job")
-        spec = WorkflowSpec.from_dict(_read(self.plan / "resolved.json")["workflow"])
+        spec = WorkflowSpec.from_dict(resolved["workflow"])
         if (spec.workflow_id != self.job_id or len(spec.steps) != 1
                 or spec.steps[0].action != "continuous_training"
                 or spec.steps[0].config["lineage_id"] != self.job_id):

@@ -56,12 +56,16 @@ class CPUAdapter(Torus9SelfPlayAdapter):
         return policy, torch.full((len(batch), 3), 1 / 3)
 
 
-def _batch_owner(root, mode):
+def _batch_owner(root, mode, oracle=None):
     torch.set_num_threads(1)
     paths = PausePaths(root)
     paths.signal_path.parent.mkdir(parents=True, exist_ok=True)
     snapshot = Snapshot(paths.snapshot(1, "selfplay-0000"), {"parent": "synthetic", "generation": 1})
     scientific = CPUAdapter(paths, mode)
+    if oracle is not None:
+        from tools.arena_profiles.daoqi_referee import referee_contract
+        scientific.worker_context = replace(scientific.worker_context,
+                                            referee=referee_contract(1.5), daoqi_oracle=str(oracle))
     config = adapter.SelfPlayEngineConfig
     start_method = "fork" if mode in {"baseline", "normal"} else "spawn"
 
@@ -112,8 +116,8 @@ def _batch_owner(root, mode):
     atomic_write_json(root / "result.json", {**outcome, "seconds": time.monotonic() - started})
 
 
-def _run_owner(root, mode):
-    p = mp.get_context("spawn").Process(target=_batch_owner, args=(root, mode))
+def _run_owner(root, mode, oracle=None):
+    p = mp.get_context("spawn").Process(target=_batch_owner, args=(root, mode, oracle))
     p.start()
     p.join(timeout=120)
     if p.is_alive():
@@ -149,6 +153,22 @@ def test_drain_saves_all_records_when_last_batch_is_fully_dispatched(tmp_path):
     assert (paused["completed_games"], paused["saved_games"]) == (4, 0)
     PausePaths(tmp_path).request.unlink()
     assert _run_owner(tmp_path, "full-resume")["ids"] == [f"game-{n}" for n in range(4)]
+
+
+@pytest.mark.katago_reference
+def test_daoqi_pause_restores_suspended_games_with_same_rules_and_targets(tmp_path):
+    from tools.arena_profiles.daoqi_referee import prepare_oracle
+    oracle, _ = prepare_oracle(1.5)
+    baseline = _run_owner(tmp_path / "baseline", "baseline", oracle)
+    root = tmp_path / "pause"
+    paused = _run_owner(root, "move", oracle)
+    assert paused["saved_games"] > 0
+    PausePaths(root).request.unlink()
+    relocated = tmp_path / "oracle"
+    relocated.symlink_to(oracle)
+    resumed = _run_owner(root, "restart", relocated)
+    for key in ("records", "samples", "ids"):
+        assert resumed[key] == baseline[key]
 
 
 def _interrupt_save(directory):

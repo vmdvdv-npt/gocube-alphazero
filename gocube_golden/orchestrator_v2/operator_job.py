@@ -109,7 +109,7 @@ def _arena(value, *, defaults=ARENA_DEFAULTS):
     return result
 
 
-def _arena_runs(value, *, defaults):
+def _arena_runs(value, *, defaults, legacy_referee=False):
     if value is None:
         return []
     if not isinstance(value, list):
@@ -149,14 +149,14 @@ def _arena_runs(value, *, defaults):
                 "games": games,
                 "mcts_simulations": simulations,
                 "master_seed": seed,
-                **({"referee": "daoqi"} if referee == "daoqi" else {}),
+                **({"referee": referee} if "referee" in item and (referee == "daoqi" or not legacy_referee) else {}),
                 **({"tree_reuse": reuse} if "tree_reuse" in item or "tree_reuse" in defaults else {}),
             }
         )
     return normalized
 
 
-def parse_job(value):
+def parse_job(value, *, legacy_referee=False):
     raw = _object(
         value,
         {
@@ -183,7 +183,7 @@ def parse_job(value):
             _integer(self_play['master_seed'], 'self_play.master_seed', minimum=0)
         resolve_search_mode(self_play)
     arena = _arena(raw.get("arena", {}))
-    arenas = _arena_runs(raw.get("arenas", []), defaults=arena)
+    arenas = _arena_runs(raw.get("arenas", []), defaults=arena, legacy_referee=legacy_referee)
     winner_selection = None
     if raw.get("winner_selection") is not None:
         selection = _object(raw["winner_selection"],
@@ -374,7 +374,7 @@ def _require_five_channel_checkpoint(node, label):
         raise ValueError(f"{label} must use the current 5-channel Torus9 network")
 
 
-def _base_config(parent):
+def _base_config(parent, *, historical_replay=True):
     """Inherit ordinary config, or bind the completed adaptation's replay."""
     effective = parent.effective_config.config
     if effective.extensions.get("training_driver") == DRIVER:
@@ -394,34 +394,7 @@ def _base_config(parent):
         or meta.get("artifact_sha256") != parent.ref.sha256
     ):
         raise ValueError("Parent must be a completed komi=1.5 5CH adaptation or ordinary checkpoint")
-    state = json.loads((root / "state.json").read_text())
-    requested = set(meta["replay_ids"])
-    shards = [s for s in state["shards"] if s["sha"] in requested]
-    if {s["sha"] for s in shards} != requested:
-        raise ValueError("Adaptation replay references are incomplete")
-
-    def shard_ref(shard):
-        path = Path(shard["path"]).resolve()
-        path.relative_to(root.resolve())
-        if file_sha256(path) != shard["sha"]:
-            raise ValueError("Adaptation replay SHA mismatch")
-        return {"path": str(path), "sha": shard["sha"]}
-
-    buckets = [
-        {
-            "generation": g,
-            "shards": [shard_ref(s) for s in shards if s["generation"] == g],
-        }
-        for g in sorted({s["generation"] for s in shards})
-    ]
-    validation = [
-        {
-            "generation": 0,
-            "shards": [
-                shard_ref(s) for s in state["shards"] if s["generation"] == 0
-            ],
-        }
-    ]
+    replay_fields = _adaptation_replay(root, meta) if historical_replay else {}
     return EffectiveConfig(
         topology="torus9",
         compatibility={
@@ -453,13 +426,37 @@ def _base_config(parent):
         extensions={
             "training_driver": DRIVER,
             "adaptation_parent": parent.ref.to_dict(),
-            "initial_replay_buckets": buckets,
-            "validation_buckets": validation,
+            **replay_fields,
         },
     ).to_dict()
 
 
-def _effective(base, training, arena, self_play=None, offline=None):
+def _adaptation_replay(root, meta):
+    state = json.loads((root / "state.json").read_text())
+    requested = set(meta["replay_ids"])
+    shards = [s for s in state["shards"] if s["sha"] in requested]
+    if {s["sha"] for s in shards} != requested:
+        raise ValueError("Adaptation replay references are incomplete")
+
+    def shard_ref(shard):
+        path = Path(shard["path"]).resolve()
+        path.relative_to(root.resolve())
+        if file_sha256(path) != shard["sha"]:
+            raise ValueError("Adaptation replay SHA mismatch")
+        return {"path": str(path), "sha": shard["sha"]}
+
+    return {
+        "initial_replay_buckets": [
+            {"generation": g, "shards": [shard_ref(s) for s in shards if s["generation"] == g]}
+            for g in sorted({s["generation"] for s in shards})
+        ],
+        "validation_buckets": [{"generation": 0, "shards": [
+            shard_ref(s) for s in state["shards"] if s["generation"] == 0
+        ]}],
+    }
+
+
+def _effective(base, training, arena, self_play=None, offline=None, *, daoqi=False):
     cfg = copy.deepcopy(base)
     # A new job defaults to fixed even when its parent used PCR.
     cfg['self_play'].pop('pcr', None)
@@ -503,13 +500,24 @@ def _effective(base, training, arena, self_play=None, offline=None):
     }
     if offline is not None:
         cfg["extensions"]["offline_ab_replay"] = offline
+    if daoqi and offline is None:
+        from tools.arena_profiles.daoqi_referee import referee_contract
+        from ..torus9_adaptation import target_fingerprint
+        referee = referee_contract(1.5)
+        cfg["self_play"]["referee"] = referee
+        cfg["arena"]["referee"] = referee
+        cfg["compatibility"]["target_fingerprint"] = target_fingerprint(referee)
+        for field in ("initial_replay_buckets", "validation_buckets"):
+            cfg["extensions"].pop(field, None)
+    elif cfg["self_play"].get("referee") is not None:
+        raise ValueError("Historical Golden replay experiments cannot take a Daoqi parent")
     result = EffectiveConfig.from_dict(cfg)
     validate_config(result)
     return result.to_dict()
 
 
-def _offline_effective(base, training, arena, offline, self_play=None, training_seed=None):
-    cfg = _effective(base, training, arena, self_play, offline=offline)
+def _offline_effective(base, training, arena, offline, self_play=None, training_seed=None, *, daoqi=False):
+    cfg = _effective(base, training, arena, self_play, offline=offline, daoqi=daoqi)
     if offline is not None:
         if any(len(row["buckets"]) != training["replay_generations"] for row in offline):
             raise ValueError("offline replay window differs from requested replay_generations")
@@ -538,22 +546,24 @@ def _arena_execution(arena):
     }
 
 
-def _arena_profile(arena):
+def _arena_profile(arena, *, daoqi=False):
     return (
         f"torus9|komi=1.5|simulations={arena['mcts_simulations']}"
         "|cpuct=1.25|fpu=0|watchdog=1000|5ch"
         + ("|tree_reuse=true" if arena.get("tree_reuse", False) else "")
+        + ("|referee=daoqi" if daoqi else "")
     )
 
 
-def _arena_step(job, item, candidate, reference, previous):
+def _arena_step(job, item, candidate, reference, previous, *, daoqi, execution_commit):
     arena = {
         "games": item["games"],
         "mcts_simulations": item["mcts_simulations"],
         **({"tree_reuse": item["tree_reuse"]} if "tree_reuse" in item else {}),
     }
     step_id = "arena-" + item["id"]
-    profile = _arena_profile(arena)
+    use_daoqi = item.get("referee", "daoqi" if daoqi else "golden") == "daoqi"
+    profile = _arena_profile(arena, daoqi=use_daoqi)
     config = {
         "candidate_checkpoint": candidate.ref.to_dict(),
         "reference_checkpoint": reference.ref.to_dict(),
@@ -572,11 +582,10 @@ def _arena_step(job, item, candidate, reference, previous):
             "arena_id": item["id"],
         },
     }
-    if item.get("referee") == "daoqi":
-        config["profile"] = profile + "|referee=daoqi"
+    if use_daoqi:
         # The new Arena implementation can use older checkpoints without moving
         # either checkpoint owner's immutable execution pin.
-        config["execution_code_commit"] = resolve_execution_commit(Path(__file__).resolve().parents[2], "HEAD")
+        config["execution_code_commit"] = execution_commit or resolve_execution_commit(Path(__file__).resolve().parents[2], "HEAD")
     return {
         "step_id": step_id,
         "action": "arena",
@@ -585,9 +594,9 @@ def _arena_step(job, item, candidate, reference, previous):
     }
 
 
-def compile_job(value, *, runs_root=None, resolver=None):
+def compile_job(value, *, runs_root=None, resolver=None, default_daoqi=True, execution_commit=None):
     """Read/verify input identities and return a deterministic standard workflow."""
-    job = parse_job(value)
+    job = parse_job(value, legacy_referee=not default_daoqi)
     resolver = resolver or ArtifactResolver(runs_root)
     steps = []
     previous = None
@@ -602,18 +611,20 @@ def compile_job(value, *, runs_root=None, resolver=None):
             node = resolve_checkpoint(item[role], resolver=resolver)
             _require_five_channel_checkpoint(node, "Winner selection " + role)
             candidates[role] = node
-        step = _arena_step(job, item, candidates["candidate"], candidates["reference"], None)
+        step = _arena_step(job, item, candidates["candidate"], candidates["reference"], None,
+                           daoqi=default_daoqi, execution_commit=execution_commit)
         steps.append(step)
         choices = {}
         for role, node in candidates.items():
-            effective = _effective(_base_config(node), job["training"], job["arena"], job.get("self_play"))
+            effective = _effective(_base_config(node, historical_replay=not default_daoqi),
+                                   job["training"], job["arena"], job.get("self_play"), daoqi=default_daoqi)
             choices[role] = {"checkpoint": node.ref.to_dict(), "effective_config": effective}
             ContinuousTrainingConfig(
                 parent_checkpoint=node.ref.to_dict(), lineage_id=job["run_id"],
                 effective_config=effective, generations=job["training"]["iterations"],
                 arena_cadence=job["arena"]["every_iterations"],
                 arena_config=_arena_execution(job["arena"]),
-                arena_profile=_arena_profile(job["arena"]),
+                arena_profile=_arena_profile(job["arena"], daoqi=default_daoqi),
             )
         steps.append({"step_id": "winner", "action": "select",
                       "dependencies": [step["step_id"]], "config": {
@@ -629,10 +640,12 @@ def compile_job(value, *, runs_root=None, resolver=None):
             parent_ref = {"$ref": "winner.outputs.selected"}
         else:
             parent = resolve_parent(job["parent"], resolver=resolver)
-            base = _base_config(parent)
+            need_history = not default_daoqi or any("offline_replay" in test for test in job["ab_tests"])
+            base = _base_config(parent, historical_replay=need_history)
             if base["compatibility"].get("input_channels") != 5:
                 raise ValueError("Simple jobs cannot launch retired 6-channel training")
-            main_config = _effective(base, job["training"], arena, job.get("self_play"))
+            if training_requested:
+                main_config = _effective(base, job["training"], arena, job.get("self_play"), daoqi=default_daoqi)
             parent_ref = parent.ref.to_dict()
         if training_requested:
             config = {
@@ -644,7 +657,7 @@ def compile_job(value, *, runs_root=None, resolver=None):
                 "arena_reference_gap": arena["every_iterations"],
                 "arena_reference_parent": arena.get("compare_to_parent", False),
                 "arena_config": _arena_execution(arena),
-                "arena_profile": _arena_profile(arena),
+                "arena_profile": _arena_profile(arena, daoqi=default_daoqi),
                 "arena_master_seed": ARENA_RUN_MASTER_SEED,
                 "arena_workload": {
                     "mode": "diagnostic-only",
@@ -700,13 +713,14 @@ def compile_job(value, *, runs_root=None, resolver=None):
                             offline,
                             job.get("self_play"),
                             training_seed=test.get("training_seed"),
+                            daoqi=default_daoqi and offline is None,
                         ),
                     }
                     for arm in test.get("arms", {"A": {}, "B": {}})
                 ],
                 "arena": {
                     "config": _arena_execution(test_arena),
-                    "profile": _arena_profile(test_arena),
+                    "profile": _arena_profile(test_arena, daoqi=default_daoqi and offline is None),
                     "master_seed": test_arena.get("master_seed", ARENA_RUN_MASTER_SEED),
                     "winner_rule": "candidate_if_wins_gt_losses_else_reference",
                 },
@@ -743,11 +757,13 @@ def compile_job(value, *, runs_root=None, resolver=None):
         _require_five_channel_checkpoint(reference, "Arena reference")
         if candidate.ref.topology != reference.ref.topology:
             raise ValueError("Arena candidate/reference topologies differ")
-        step = _arena_step(job, item, candidate, reference, previous)
+        step = _arena_step(job, item, candidate, reference, previous,
+                           daoqi=default_daoqi, execution_commit=execution_commit)
         steps.append(step)
         previous = step["step_id"]
 
     result = {
+        **({"referee_default": "daoqi"} if default_daoqi else {}),
         "schema": "gocube-orchestrator-v2-run-spec-v1",
         "mode": "workflow",
         "workflow": {

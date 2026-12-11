@@ -2,13 +2,14 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import random
 import subprocess
 from types import SimpleNamespace
 
 import pytest
 
 from gocube_golden.provenance import file_sha256, sha256_fingerprint
-from gocube_golden.rules import apply_action
+from gocube_golden.rules import apply_action, legal_actions
 from gocube_golden.scoring import score_terminal
 from gocube_golden.state import PASS, initial_state
 from gocube_golden.topology import TORUS_9X9
@@ -49,7 +50,84 @@ def test_b9_witness_from_empty_board(oracle, swapped, golden, daoqi):
     trace = witness(swapped=swapped)
     final = replay(trace)
     assert score_terminal(final).margin_black == golden
-    assert daoqi_referee.score_trace(path, final, trace).margin_black == daoqi
+    result = daoqi_referee.score_trace(path, final, trace)
+    assert result.margin_black == daoqi
+    assert daoqi_referee.score_board(path, final) == result
+    assert daoqi_referee.DaoqiSearchAdapter(str(path)).terminal_result(final).margin_black == daoqi
+
+
+@pytest.mark.katago_reference
+def test_board_shortcut_matches_full_trace_and_reuses_process(oracle):
+    import os
+    path, _ = oracle
+    connection = daoqi_referee._connection(os.getpid(), str(path))
+    for seed in range(40):
+        rng = random.Random(seed)
+        state = replay([])
+        trace = []
+        for _ in range(10 + seed * 3):
+            actions = tuple(a for a in legal_actions(state) if a != PASS)
+            if not actions:
+                break
+            trace.append(rng.choice(actions))
+            state = apply_action(state, trace[-1]).after
+        trace.extend([PASS, PASS])
+        final = replay(trace)
+        assert daoqi_referee.score_board(path, final) == daoqi_referee.score_trace(path, final, trace, persistent=True)
+        assert daoqi_referee._connection(os.getpid(), str(path)) is connection
+
+
+@pytest.mark.katago_reference
+def test_b9_daoqi_record_builds_the_same_wdl_score_and_ownership(oracle):
+    from gocube_golden.torus9_adaptation import game_targets, target_fingerprint
+    from gocube_golden.torus9_contract import TORUS9_CURRENT_PROFILE_ID, TORUS9_CURRENT_SELFPLAY_CONTRACT_ID
+    from gocube_golden.torus9_monolith import Torus9SelfPlayGameRecord, Torus9SelfPlayPosition
+
+    path, _ = oracle
+    trace = witness()
+    initial = state = replay([])
+    positions = []
+    for ply, move in enumerate(trace, 1):
+        index = 81 if move == PASS else move
+        visits = tuple(int(a == index) for a in range(82))
+        positions.append(Torus9SelfPlayPosition(
+            ply, torus9_state_identity(state), state.side_to_move.name, visits,
+            tuple(map(float, visits)), move, ply, "test"))
+        state = apply_action(state, move).after
+    exact = daoqi_referee.score_game(path, state, trace)
+    referee = daoqi_referee.referee_contract(KOMI)
+    game = Torus9SelfPlayGameRecord(
+        "test", "b9", TORUS9_CURRENT_PROFILE_ID, "profile", TORUS9_CURRENT_SELFPLAY_CONTRACT_ID,
+        "search", "weights", "test", "checkpoint", "commit", "tree", True, 1, 1,
+        torus9_state_identity(initial), tuple(positions), tuple(trace), exact.winner, None,
+        referee=referee, formal_area=exact.ownership,
+    )
+    targets = game_targets(game)
+    assert targets["contract"] == target_fingerprint(referee)
+    assert targets["z"][:2].tolist() == [[1., 0., 0.], [0., 0., 1.]]
+    assert targets["score"][:2].tolist() == pytest.approx([79.5 / 81.5, -79.5 / 81.5])
+    assert targets["ownership"][:2].tolist() == [[0] * 81, [1] * 81]
+
+
+def test_persistent_oracle_rejects_missing_executable_and_wrong_protocol(monkeypatch):
+    state = replay([PASS, PASS])
+    with pytest.raises(daoqi_referee.DaoqiRefereeError, match="unavailable"):
+        daoqi_referee.score_board("/missing-daoqi-binary", state)
+    monkeypatch.setattr(daoqi_referee, "_connection", lambda *a: SimpleNamespace(
+        request=lambda data: {"ok": True, "katago_commit": daoqi_referee.SOURCE_COMMIT, "protocol": "old"}))
+    with pytest.raises(daoqi_referee.DaoqiRefereeError, match="incompatible protocol"):
+        daoqi_referee.score_board("/wrong-protocol", state)
+
+
+def test_unresponsive_oracle_does_not_yield_a_terminal_value(tmp_path, monkeypatch):
+    import sys
+
+    script = tmp_path / "unresponsive-oracle"
+    script.write_text(f"#!{sys.executable}\nimport time\ntime.sleep(60)\n")
+    script.chmod(0o700)
+    monkeypatch.setattr(daoqi_referee, "REQUEST_TIMEOUT_SECONDS", 0.03)
+    with pytest.raises(daoqi_referee.DaoqiRefereeError, match="unavailable"):
+        daoqi_referee.DaoqiSearchAdapter(str(script)).terminal_utility(replay([PASS, PASS]))
 
 
 @pytest.mark.katago_reference

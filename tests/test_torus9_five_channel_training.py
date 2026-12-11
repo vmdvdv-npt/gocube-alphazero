@@ -156,6 +156,14 @@ def test_legacy_rejected_before_driver_or_workers():
 def test_two_generations_commit_replay_rollover_and_restart(parent,tmp_path,monkeypatch,tree_reuse,offline,sampling):
     if sampling == 'policy_surprise' and not offline:
         pytest.skip('historical surprise is offline only')
+    _check_generations(parent, tmp_path, monkeypatch, tree_reuse, offline, sampling)
+
+
+def test_daoqi_new_line_uses_only_compatible_replay_and_resumes_adam(parent, tmp_path, monkeypatch):
+    _check_generations(parent, tmp_path, monkeypatch, True, False, 'uniform', daoqi=True)
+
+
+def _check_generations(parent, tmp_path, monkeypatch, tree_reuse, offline, sampling, *, daoqi=False):
     raw=torch.load(parent,weights_only=False)
     actor=raw['metadata']['model_hash']
     actor_path=tmp_path/'historical-actor.pt'
@@ -182,6 +190,19 @@ def test_two_generations_commit_replay_rollover_and_restart(parent,tmp_path,monk
                   'training_master_seed':91,'selfplay_master_seed':92},
         extensions={'training_driver':ordinary.SCHEMA,'adaptation_parent':ref.to_dict(),
                     'initial_replay_buckets':buckets,'validation_buckets':[buckets[0]]})
+    referee = None
+    contract = FINGERPRINT
+    if daoqi:
+        from tools.arena_profiles import daoqi_referee
+        referee = daoqi_referee.referee_contract(1.5)
+        contract = ordinary.target_fingerprint(referee)
+        payload = cfg.to_dict()
+        payload['self_play']['referee'] = referee
+        payload['compatibility']['target_fingerprint'] = contract
+        for field in ('initial_replay_buckets', 'validation_buckets'):
+            del payload['extensions'][field]
+        cfg = EffectiveConfig.from_dict(payload)
+        monkeypatch.setattr(daoqi_referee, 'prepare_oracle', lambda komi: (tmp_path / 'oracle', referee))
     if offline:
         rows = []
         for g in (199, 200):
@@ -213,8 +234,10 @@ def test_two_generations_commit_replay_rollover_and_restart(parent,tmp_path,monk
     def fake_selfplay(model,**kwargs):
         assert not offline, 'offline must never call selfplay'
         assert kwargs.get('tree_reuse', False) is tree_reuse
+        assert kwargs.get('referee') == referee
         calls.append(kwargs['ids'])
-        records=[SimpleNamespace(to_dict=lambda:{}, payload=game(i,'train',model_hash(model))) for i in kwargs['ids']]
+        records = [SimpleNamespace(to_dict=lambda: {}, referee=referee, technical_termination=None,
+                    payload={**game(i, 'train', model_hash(model)), 'contract': contract}) for i in kwargs['ids']]
         return SimpleNamespace(records=records,telemetry={})
     monkeypatch.setattr(ordinary,'selfplay',fake_selfplay)
     monkeypatch.setattr(ordinary,'game_targets',lambda g:copy.deepcopy(g.payload))
@@ -256,7 +279,7 @@ def test_two_generations_commit_replay_rollover_and_restart(parent,tmp_path,monk
     validate_generation_commit(root=root,lineage_id=root.name,generation=199,reuse_committed_rolling_replay_identity=True)
     if check_pause:
         restored = torch.load(root / first.checkpoint.path, weights_only=False)
-        replay = ordinary.load_replay(restored["replay_buckets"], split="train")
+        replay = ordinary.load_replay(restored["replay_buckets"], split="train", contract=contract)
         uninterrupted = ordinary.OrdinaryTrainer(parent, learning_rate=cfg.training["learning_rate"],
             seed=cfg.execution["training_master_seed"], batch_size=cfg.training["batch_size"],
             gradient_clip=cfg.training.get("gradient_clip", 1.0))
@@ -287,14 +310,21 @@ def test_two_generations_commit_replay_rollover_and_restart(parent,tmp_path,monk
     saved=torch.load(root/second.checkpoint.path,weights_only=False)
     assert saved['ordinary_update']==4
     assert saved['metadata']['batch_size'] == 128
-    assert [b['generation'] for b in saved['replay_buckets']]==([0,1,2,3,4,200] if offline else [2,3,4,5,199,200])
+    if daoqi:
+        assert [b['generation'] for b in saved['replay_buckets']] == [199, 200]
+        assert saved['metadata']['referee'] == referee
+        assert [b['generation'] for b in saved['validation_buckets']] == [199]
+        with pytest.raises(ValueError, match='target contract'):
+            ordinary.load_replay(buckets, split='train', contract=contract)
+    else:
+        assert [b['generation'] for b in saved['replay_buckets']]==([0,1,2,3,4,200] if offline else [2,3,4,5,199,200])
     telemetry=json.loads((root/'training/iter-200.json').read_text())['performance']
     assert telemetry['processed_samples']==256
     if sampling == 'policy_surprise':
         assert telemetry['sampling']['sample_draws']==256
         assert telemetry['sampling']['cache']==cache
     assert telemetry['training_minutes'] > 0
-    train=ordinary.load_replay(saved['replay_buckets'],split='train')
+    train=ordinary.load_replay(saved['replay_buckets'],split='train', contract=contract)
     assert 'heldout' not in {g['game_id'] for g in train}
     assert len(calls)==(0 if offline else 2)
     from tools.arena_profiles import get_profile

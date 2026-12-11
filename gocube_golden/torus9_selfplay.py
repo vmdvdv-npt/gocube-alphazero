@@ -5,7 +5,7 @@ engine owns only execution; retired training paths are not used here.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 import math
 import time
 from typing import Any, Mapping, MutableMapping, Sequence
@@ -15,7 +15,7 @@ from .execution_reference import (
     assess_legion_torus9_selfplay_execution,
     compare_legion_torus9_selfplay_performance,
 )
-from .provenance import CodeIdentity, capture_code_identity, derive_seed
+from .provenance import CodeIdentity, capture_code_identity, derive_seed, sha256_fingerprint
 from .search import Evaluation
 from .inference import BatchedPolicyWDLInferenceOwner
 from .selfplay_engine import (
@@ -66,6 +66,8 @@ class Torus9SelfPlayWorkerContext:
     contract: _t9.Torus9SelfPlaySearchContract
     profile_id: str
     expected_model_hash: str
+    referee: dict[str, object] | None = None
+    daoqi_oracle: str | None = field(default=None, compare=False)
 
 
 def _write_torus9_shared_observation(payload: object, destination: Any) -> None:
@@ -105,6 +107,7 @@ class _Torus9CooperativeGame:
         self.positions: list[_t9.Torus9SelfPlayPosition] = []
         self.trace: list[int | str] = []
         self.formal: str | None = None
+        self.formal_area: tuple[int, ...] | None = None
         self.technical: str | None = None
         self.error: str | None = None
         self._session: SequentialPUCTSession | None = None
@@ -121,7 +124,8 @@ class _Torus9CooperativeGame:
             profile_id=self.context.profile_id,
             profile_fingerprint=self.context.profile_fingerprint,
             selfplay_contract_id=self.context.contract.contract_id,
-            selfplay_contract_fingerprint=self.context.contract.fingerprint,
+            selfplay_contract_fingerprint=self.context.contract.fingerprint if self.context.referee is None else
+                sha256_fingerprint({"search": self.context.contract.fingerprint, "referee": self.context.referee}),
             model_checkpoint_label=self.context.model_checkpoint_label,
             model_hash=self.context.expected_model_hash,
             checkpoint_artifact_hash=self.context.checkpoint_artifact_hash,
@@ -137,6 +141,8 @@ class _Torus9CooperativeGame:
             technical_termination=self.technical,
             error=self.error,
             nn_evaluations=self._nn_evaluations,
+            referee=self.context.referee,
+            formal_area=getattr(self, "formal_area", None),
         )
         record.validate()
         return record
@@ -154,10 +160,14 @@ class _Torus9CooperativeGame:
             seed=derive_seed(search_seed, "dirichlet"),
             alpha=self.context.contract.dirichlet_alpha,
         ) if self._search_mode != 'cheap' else None
+        adapter = _t9.GoldenSearchAdapter()
+        if self.context.daoqi_oracle is not None:
+            from tools.arena_profiles.daoqi_referee import DaoqiSearchAdapter
+            adapter = DaoqiSearchAdapter(self.context.daoqi_oracle)
         self._session = SequentialPUCTSession(
             self.state,
             replace(self.context.contract.settings, simulations=self._search_simulations),
-            adapter=_t9.GoldenSearchAdapter(),
+            adapter=adapter,
             seed=search_seed,
             evaluation_transform=self._root_noise.transform if self._root_noise is not None else None,
             tree=self._tree,
@@ -214,9 +224,17 @@ class _Torus9CooperativeGame:
                 self._session = None
                 self._root_noise = None
                 if self.state.is_terminal:
-                    self.formal = _t9.result_from_terminal(self.state).winner.value
+                    if self.context.daoqi_oracle is None:
+                        self.formal = _t9.result_from_terminal(self.state).winner.value
+                    else:
+                        from tools.arena_profiles.daoqi_referee import score_game
+                        exact = score_game(self.context.daoqi_oracle, self.state, self.trace)
+                        self.formal, self.formal_area = exact.winner, exact.ownership
                     return GameFinished(self._finish())
         except Exception as exc:
+            from tools.arena_profiles.daoqi_referee import DaoqiRefereeError
+            if isinstance(exc, DaoqiRefereeError):
+                raise
             self.technical = "ERROR_SEARCH"
             self.error = f"{type(exc).__name__}: {exc}"
             self._session = None
@@ -230,6 +248,9 @@ class _Torus9CooperativeGame:
         try:
             self._session.resume(evaluation)
         except Exception as exc:
+            from tools.arena_profiles.daoqi_referee import DaoqiRefereeError
+            if isinstance(exc, DaoqiRefereeError):
+                raise
             self.technical = "ERROR_SEARCH"
             self.error = f"{type(exc).__name__}: {exc}"
             self._session = None

@@ -38,6 +38,12 @@ CONTRACT = {
     'ownership': 'terminal-area-side-to-move', 'replay': 'fresh-only',
 }
 FINGERPRINT = sha256_fingerprint(CONTRACT)
+
+
+def target_fingerprint(referee):
+    return FINGERPRINT if referee is None else sha256_fingerprint({"targets": CONTRACT, "referee": referee})
+
+
 BOOTSTRAP_SHA = 'sha256:2face09ec5326f39f53faaae78cd4435518849d0a70ce29b3538189843f19b55'
 STAGES = ('collect', 'bridge', 'partial', 'full', 'stabilize')
 ENDS = (0, 160, 480, 1120, 2400)
@@ -94,11 +100,18 @@ def write_observation(payload, destination):
 
 
 class AdaptationSelfPlayAdapter(Torus9SelfPlayAdapter):
-    def __init__(self, model, *, run_id, checkpoint, seed, device, simulations=200, search_mode='fixed', pcr=None, tree_reuse=False):
+    def __init__(self, model, *, run_id, checkpoint, seed, device, simulations=200, search_mode='fixed', pcr=None, tree_reuse=False,
+                 referee=None, daoqi_oracle=None):
         caps = resolve_search_mode({'search_mode': search_mode, 'pcr': pcr})
         contract = (AdaptationSearchContract(simulations=simulations, komi=1.5, tree_reuse=tree_reuse) if caps is None
                     else PCRSearchContract(simulations=simulations, komi=1.5, pcr=caps, tree_reuse=tree_reuse))
         contract.validate()
+        if (referee is None) != (daoqi_oracle is None):
+            raise ValueError('Daoqi self-play requires both the pinned rules and a prepared oracle')
+        if referee is not None:
+            from tools.arena_profiles.daoqi_referee import referee_contract
+            if referee != referee_contract(contract.komi):
+                raise ValueError("Incompatible Daoqi self-play referee contract")
         assert_new_komi_training_model(model)
         self.model = model
         self.device = torch.device(device)
@@ -111,7 +124,8 @@ class AdaptationSelfPlayAdapter(Torus9SelfPlayAdapter):
             checkpoint_artifact_hash=file_sha256(checkpoint), master_seed=seed,
             profile_fingerprint=FINGERPRINT, code_identity=capture_code_identity(),
             contract=contract,
-            profile_id=core.TORUS9_CURRENT_PROFILE_ID, expected_model_hash=model_hash(model))
+            profile_id=core.TORUS9_CURRENT_PROFILE_ID, expected_model_hash=model_hash(model),
+            referee=referee, daoqi_oracle=daoqi_oracle)
         self.shared_memory = SharedMemorySpec(
             observation_shape=(5, 81), policy_size=82, wdl_size=3,
             write_input=write_observation, decode_output=_decode_torus9_shared_output)
@@ -145,12 +159,14 @@ class _GameUnpickler(pickle.Unpickler):
 
 def selfplay(model, *, checkpoint, run_id, ids, seed, device='cuda', workers=16,
              simulations=200, progress=None, search_mode='fixed', pcr=None, tree_reuse=False,
-             pause_signal=None, snapshot_factory=None, recovering=False, offset=0):
+             pause_signal=None, snapshot_factory=None, recovering=False, offset=0,
+             referee=None, daoqi_oracle=None):
     from gocube_golden.orchestrator_v2.execution_permit import require_engine_execution
     require_engine_execution('gocube_golden/torus9_adaptation.py:selfplay', action='selfplay', topology='torus9')
     adapter = AdaptationSelfPlayAdapter(model, run_id=run_id, checkpoint=checkpoint,
                                         seed=seed, device=device, simulations=simulations,
-                                        search_mode=search_mode, pcr=pcr, tree_reuse=tree_reuse)
+                                        search_mode=search_mode, pcr=pcr, tree_reuse=tree_reuse,
+                                        referee=referee, daoqi_oracle=daoqi_oracle)
     from .orchestrator_v2.pause import GenerationPaused
     completed, suspended = {}, {}
     options = {}
@@ -163,6 +179,8 @@ def selfplay(model, *, checkpoint, run_id, ids, seed, device='cuda', workers=16,
                     or any(game.context != context or game.game_id != key for key, game in suspended.items())
                     or any(record.game_id != key for key, record in completed.items())):
                 raise ValueError("saved self-play batch differs from generation request")
+            for game in suspended.values():
+                game.context = adapter.worker_context
         if pause_signal[0]:
             raise GenerationPaused({"stage": "selfplay", "completed_games": offset + len(completed),
                                     "saved_games": len(suspended),
@@ -208,8 +226,19 @@ def game_targets(game) -> dict | None:
     final = core.torus9_state_from_identity(game.start_state, expected_komi=1.5)
     for action in game.final_action_trace:
         final = core.apply_action(final, action).after
-    if not final.is_terminal or core.result_from_terminal(final).winner.value != game.formal_result:
+    if not final.is_terminal:
         raise ValueError('Terminal result/trace mismatch')
+    if game.referee is None:
+        if core.result_from_terminal(final).winner.value != game.formal_result:
+            raise ValueError('Terminal result/trace mismatch')
+        ownership = {color: core.torus9_ownership_target(final, color) for color in (core.BLACK, core.WHITE)}
+        score = {color: core.torus9_score_target(final, color) for color in (core.BLACK, core.WHITE)}
+    else:
+        from tools.arena_profiles.daoqi_referee import score_from_area
+        exact = score_from_area(final.komi, game.formal_area)
+        ownership = {color: tuple(2 if owner == 0 else int(owner != color) for owner in exact.ownership)
+                     for color in (core.BLACK, core.WHITE)}
+        score = {core.BLACK: exact.margin_black, core.WHITE: -exact.margin_black}
     fields = {k: [] for k in ('observation', 'pi', 'z', 'ownership', 'score', 'legal', 'visits')}
     for p in game.positions:
         if not p.training_eligible:
@@ -219,15 +248,15 @@ def game_targets(game) -> dict | None:
         fields['observation'].append(build_m137_five_channel_observation(state, legal_context=context))
         fields['pi'].append(p.pi)
         fields['z'].append(core.torus9_z_target(game.formal_result, state.side_to_move))
-        fields['ownership'].append(core.torus9_ownership_target(final, state.side_to_move))
-        fields['score'].append(core.torus9_score_target(final, state.side_to_move) / 81.5)
+        fields['ownership'].append(ownership[state.side_to_move])
+        fields['score'].append(score[state.side_to_move] / 81.5)
         fields['legal'].append(context.action_mask)
         fields['visits'].append(p.root_visits)
     if not fields['observation']:
         return None  # Entirely cheap games remain in raw storage only.
     return {
         'game_id': game.game_id, 'actor_hash': game.model_hash,
-        'actor_artifact': game.checkpoint_artifact_hash, 'contract': FINGERPRINT,
+        'actor_artifact': game.checkpoint_artifact_hash, 'contract': target_fingerprint(game.referee),
         'observation': torch.stack(fields['observation']),
         **{k: torch.tensor(v, dtype=(torch.long if k in ('ownership', 'visits') else
                                     torch.bool if k == 'legal' else torch.float32))
@@ -235,8 +264,8 @@ def game_targets(game) -> dict | None:
     }
 
 
-def validate_game(g):
-    if g.get('contract') != FINGERPRINT:
+def validate_game(g, *, contract=FINGERPRINT):
+    if g.get('contract') != contract:
         raise ValueError('Replay contract mismatch; parent history is forbidden')
     n = len(g['observation'])
     shapes = {'observation': (n, 5, 81), 'pi': (n, 82), 'z': (n, 3),

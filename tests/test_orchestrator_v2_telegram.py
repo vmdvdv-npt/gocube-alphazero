@@ -184,3 +184,18 @@ def test_production_experiment_entrypoint_wires_arena_runner(
         == "done"
     )
     assert captured[0] is arena_runner
+def test_training_started_uses_pinned_referee_next_to_komi():
+    from gocube_golden.notifications.dispatcher import operator_event
+    from gocube_golden.notifications.formatter import format_event
+    from tools.arena_profiles.daoqi_referee import referee_contract
+
+    for topology, self_play, label in (
+        ("torus9", {"komi": 1.5, "referee": referee_contract(1.5)}, "Дао-ци (Daoqi)"),
+        ("torus9", {"komi": 1.5}, "Golden GoCube"),
+        ("cube4", {"komi": 6.5}, "Golden GoCube"),
+    ):
+        event = operator_event("START", topology=topology, owner_type="lineage", owner_id="fixture",
+                               action_id="workflow-start", payload={"training": {}, "self_play": self_play})
+        text = format_event(event)
+        assert text.count("TRAINING STARTED") == 1
+        assert f"Komi: {self_play['komi']}\nСудья: {label}" in text

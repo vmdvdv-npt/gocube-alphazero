@@ -812,17 +812,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
-    if args.start_generation <= 0:
-        raise SystemExit("--start-generation must be positive")
-    result = run_experiment(
-        experiment_id=args.experiment_id,
-        start_lineage=args.start_lineage,
-        start_generation=args.start_generation,
-        experiment_spec=args.experiment_spec,
-    )
-    print(json.dumps(result, indent=2, sort_keys=True))
-    return 0
+    from gocube_golden.orchestrator_v2.version import reject_legacy_v1_entrypoint
+
+    reject_legacy_v1_entrypoint("tools/torus9_staged_sims_harness_impl.py")
 
 
 if __name__ == "__main__":
