@@ -188,6 +188,36 @@ JOB=configs/operator/torus9-offline-scratch-8x128.json
 "$PY" -m "$V2" job "$JOB" --runs-root "$REPO/runs" --check
 ```
 
+Две независимые диагностики для offline_scratch выводят JSON в stdout.
+После проверки job сохраните отчёты за пределами runs.
+
+```bash
+OMP_NUM_THREADS=1 "$PY" -m "$V2" dataset-audit "$JOB" --runs-root "$REPO/runs" > dataset.json
+OMP_NUM_THREADS=1 "$PY" -m "$V2" synthetic-benchmark "$JOB" > benchmark.json
+```
+
+dataset-audit читает каждый уникальный SHA learner-шарда, проверяет все
+примеры без оптимизатора и считает партии по game_id как при подготовке
+обучения. Повтор ID с другими данными является ошибкой. Технические записи,
+дубликаты и повреждения исключены из статистики. Ошибки примеров дают код 1
+и список в errors, нарушение целостности источника прерывает аудит.
+Статистика охватывает train, validation и test вместе, включая позиции с
+одинаковыми входами. repeat_observations считает повторы всех пяти плоскостей
+без учёта целей и без преобразований симметрии. excluded_before_replay
+показывает разницу между зарегистрированным числом исходных партий и
+записями learner. При отсутствии исходного счётчика это поле и excluded_total
+равны null. Победы считаются по партиям, сумма visits, Score в
+очках со стороны хода и энтропия Policy в натах по позициям. Ключ k в
+entropy_nats_tenths соответствует интервалу [k/10, (k+1)/10).
+
+synthetic-benchmark использует только синтетические данные и CUDA, создаёт
+временные сети и Adam в памяти. Запускайте на свободной GPU. Для 8×80,
+8×128 и 16×128 используется B128, для 12×128 B64, B128 и B256. После 10 прогревочных
+вызовов замеряются 100 шагов ScratchTrainer и отдельно 200 вызовов
+policy/value на GPU с тем же batch. Пики памяти относятся к аллокатору
+PyTorch при обучении. Прогноз на 100 000 шагов исключает подготовку,
+валидацию, сохранение и Arena. Обе команды не создают lineage.
+
 Проверьте `missing_generations`, список исходных lineage, бюджеты и reference.
 Только по разрешению на эксперимент повторите ту же команду без `--check`.
 Используйте `status`, `pause`, `resume` с теми же JOB и runs root. Отдельная
@@ -909,7 +939,7 @@ Policy Surprise weight. This provenance does not change either sampler or Adam.
 маркера ломают contract test и блокируют новый запуск. Старые job продолжают
 исполняться на своём прежнем commit; новую инструкцию читайте вместе с этим pin.
 
-<!-- reviewed-interface-sha256: 6d7e1703c703bf60c074b232a69998d69f26db2e5f692735b3b23aef136c3830 -->
+<!-- reviewed-interface-sha256: 6473c7237bb19ef824ebcbcae7e7d9020db37a98b3a1727a28303f785c5a3cec -->
 
 ## B64 bounded performance audit
 

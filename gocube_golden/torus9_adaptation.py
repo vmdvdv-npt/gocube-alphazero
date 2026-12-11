@@ -309,7 +309,16 @@ def validate_game(g, *, contract=None, board=TORUS9):
         raise ValueError("Replay contract differs from the selected board")
     if g.get('contract') != contract:
         raise ValueError('Replay contract mismatch; parent history is forbidden')
-    n = len(g['observation'])
+    dtypes = {'observation': torch.float32, 'pi': torch.float32, 'z': torch.float32,
+              'score': torch.float32, 'ownership': torch.long, 'visits': torch.long, 'legal': torch.bool}
+    for name, dtype in dtypes.items():
+        value = g.get(name)
+        if not isinstance(value, torch.Tensor) or value.dtype != dtype or value.layout != torch.strided:
+            raise ValueError('Replay tensor dtype: ' + name)
+    obs = g['observation']
+    if obs.ndim != 3:
+        raise ValueError('Replay tensor shape/nonfinite: observation')
+    n = len(obs)
     policy = (n, board.action_count)
     shapes = {'observation': (n, *board.observation_shape), 'pi': policy, 'z': (n, board.wdl_classes),
               'ownership': (n, board.point_count), 'score': (n,), 'legal': policy, 'visits': policy}
@@ -318,7 +327,7 @@ def validate_game(g, *, contract=None, board=TORUS9):
             raise ValueError('Replay tensor shape/nonfinite: ' + k)
     if n == 0 or (g['pi'] < 0).any() or (g['pi'][~g['legal']] != 0).any():
         raise ValueError('Invalid legal policy')
-    if not torch.allclose(g['pi'].sum(1), torch.ones(n), atol=1e-5):
+    if not torch.allclose(g['pi'].sum(1), g["pi"].new_ones(n), atol=1e-5):
         raise ValueError('Policy normalization')
     if (g['visits'] < 0).any() or (g['visits'][~g['legal']] != 0).any():
         raise ValueError('Invalid root visits')
@@ -329,6 +338,26 @@ def validate_game(g, *, contract=None, board=TORUS9):
         raise ValueError('WDL target invalid')
     if ((g['ownership'] < 0) | (g['ownership'] >= board.ownership_classes)).any():
         raise ValueError('Ownership target invalid')
+
+    own, opponent, side, passed, playable = obs.unbind(1)
+    if (any(not ((plane == 0) | (plane == 1)).all() for plane in (own, opponent, passed, playable))
+            or not (side.abs() == 1).all() or not (side == side[:, :1]).all()
+            or not (passed == passed[:, :1]).all() or (own + opponent + playable > 1).any()
+            or not torch.equal(playable.bool(), g['legal'][:, :-1]) or not g['legal'][:, -1].all()):
+        raise ValueError('Invalid five-channel observation or legal mask')
+
+    # Both referees use area. Counting the owned points enforces the exact
+    # [-points, points] lattice before komi, including legitimate |score| > 1.
+    area = (g['ownership'] == 0).sum(1) - (g['ownership'] == 1).sum(1)
+    color = side[:, 0].double()
+    margin = area.double() - color * board.komi
+    if not torch.equal(g['score'], (margin / board.score_scale).float()):
+        raise ValueError('Score differs from terminal area and komi')
+    if not torch.equal(g['z'][:, 0] - g['z'][:, 2], margin.sign()):
+        raise ValueError('Score and WDL disagree')
+    black_margin = color * margin
+    if not (black_margin == black_margin[0]).all():
+        raise ValueError('Inconsistent terminal score within game')
 
 
 def activation(name):

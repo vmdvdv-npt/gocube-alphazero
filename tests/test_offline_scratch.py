@@ -47,8 +47,9 @@ def register(root, name="historical", generation=250, komi=1.5, corrupt=False):
         games.append({"game_id": f"game-{index}", "actor_hash": actor, "actor_artifact": parent.sha256,
                       "contract": FINGERPRINT, "observation": torch.ones(n, 5, 81),
                       "pi": torch.full((n, 82), 1/82), "z": torch.tensor([[1., 0., 0.]] * n),
-                      "ownership": torch.zeros(n, 81, dtype=torch.long), "score": torch.zeros(n),
+                      "ownership": torch.zeros(n, 81, dtype=torch.long), "score": torch.full((n,), 79.5 / 81.5),
                       "legal": torch.ones(n, 82, dtype=torch.bool), "visits": torch.ones(n, 82, dtype=torch.long)})
+        games[-1]["observation"][:, :2] = 0
     if corrupt:
         games[4]["score"][0] = float("nan")
     shard = owner / "replay/games.pt"
@@ -56,7 +57,7 @@ def register(root, name="historical", generation=250, komi=1.5, corrupt=False):
                        "games": [*games, games[0], {"technical_termination": True}]})
     sha = file_sha256(shard)
     fresh = owner / "fresh.json"
-    atomic_write_json(fresh, {"generation": generation, "shards": [{"path": str(shard), "sha": sha}]})
+    atomic_write_json(fresh, {"generation": generation, "shards": [{"path": str(shard), "sha": sha, "games": 23}]})
     prov = owner / "provenance.json"
     atomic_write_json(prov, {"checkpoint": ref.to_dict(), "immediate_parent": parent.to_dict(),
                              "artifact_identities": {"checkpoint": dict(artifact(owner, checkpoint).to_dict(),
@@ -353,3 +354,37 @@ def test_scratch_to_ordinary_operator_and_named_adam(fixture, tmp_path):
     model = profile.load_parent_model(profile.load_identity(child), torch.device("cpu"))
     assert model_hash(model) == model_hash(online.model)
     assert file_sha256(path) == result["checkpoint"]["sha256"]
+
+
+def test_read_only_dataset_audit(fixture):
+    from gocube_golden.orchestrator_v2.scratch_audit import audit_dataset
+    from gocube_golden.orchestrator_v2.scratch_benchmark import synthetic_window
+
+    raw, resolver, _ = fixture
+    assert synthetic_window().positions == 1024
+    report = audit_dataset(raw, resolver)
+    assert report["generations"] == {"250": {"games": 20, "positions": 39}}
+    assert report["duplicates"] == report["technical_excluded"] == 1
+    assert report["excluded_total"] == 3 and report["excluded_before_replay"] == 1
+    assert report["unique_observations"] == 1 and report["repeat_observations"] == 38
+    assert report["invalid_games"] == 0
+    assert report["visits_per_position"] == {82: 39}
+    assert report["winners"] == {"black": 20}
+    assert report["score_points_to_move"] == {"79.5": 39}
+    assert report["entropy_nats_tenths"] == {44: 39}
+    assert not (resolver.runs_root / "torus9/active/scratch").exists()
+
+
+def test_dataset_audit_cli_reports_corruption(fixture, tmp_path, capsys):
+    import json
+
+    raw, resolver, _ = fixture
+    register(resolver.runs_root, name="nan", corrupt=True)
+    raw["offline_scratch"]["dataset"]["sources"][0]["lineage"] = "nan"
+    config = tmp_path / "audit.json"
+    config.write_text(json.dumps(raw))
+    status = production_entrypoint.main(["dataset-audit", str(config), "--runs-root", str(resolver.runs_root)])
+    report = json.loads(capsys.readouterr().out)
+    assert status == 1 and report["invalid_games"] == 1
+    assert report["errors"][0]["index"] == 4
+    assert report["games"] == 19 and report["positions"] == 37

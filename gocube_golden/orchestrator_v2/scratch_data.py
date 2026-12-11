@@ -34,11 +34,9 @@ def membership(ids, split):
     return {"train": ordered[:train], "validation": ordered[train:end], "test": ordered[end:]}
 
 
-def prepare(plan, resolver, root, mark):
-    games, origins, seen = {}, {}, set()
-    excluded = duplicates = 0
+def registered_shards(plan, resolver):
+    seen = set()
     sources = plan["sources"]
-    count = sum(len(s["shards"]) for s in sources)
     for source in sources:
         ref = source["checkpoint"]
         if source_record(resolver, ref["lineage_id"], ref["generation"]) != source:
@@ -53,27 +51,41 @@ def prepare(plan, resolver, root, mark):
             check_contract(raw)
             if raw["generation"] != ref["generation"]:
                 raise ValueError("historical generation or scoring mismatch")
-            for index, game in enumerate(raw["games"]):
-                if game.get("technical_termination") or game.get("technical"):
-                    excluded += 1
-                    continue
-                check_contract(game)
-                validate_game(game)
-                key = game["game_id"]
-                if (not isinstance(key, str) or not key or game["actor_hash"] != raw["actor_hash"]
-                        or game["actor_artifact"] != source["actor"]["sha256"]):
-                    raise ValueError("incompatible game provenance")
-                if key in games:
-                    previous = games[key]
-                    if (game["actor_artifact"] != previous["actor_artifact"]
-                            or any(not torch.equal(game[k], previous[k]) for k in
-                                   ("observation", "pi", "z", "ownership", "score", "legal", "visits"))):
-                        raise ValueError("conflicting duplicate game")
-                    duplicates += 1
-                    continue
-                games[key] = game
-                origins[key] = [sha, index, len(game["score"])]
-            mark("preparation", len(seen), count)
+            yield source, sha, raw
+
+
+def checked_id(game, raw, source):
+    check_contract(game)
+    validate_game(game)
+    key = game["game_id"]
+    if (not isinstance(key, str) or not key or game["actor_hash"] != raw["actor_hash"]
+            or game["actor_artifact"] != source["actor"]["sha256"]):
+        raise ValueError("incompatible game provenance")
+    return key
+
+
+def prepare(plan, resolver, root, mark):
+    games, origins = {}, {}
+    excluded = duplicates = 0
+    sources = plan["sources"]
+    count = sum(len(s["shards"]) for s in sources)
+    for done, (source, sha, raw) in enumerate(registered_shards(plan, resolver), 1):
+        for index, game in enumerate(raw["games"]):
+            if game.get("technical_termination") or game.get("technical"):
+                excluded += 1
+                continue
+            key = checked_id(game, raw, source)
+            if key in games:
+                previous = games[key]
+                if (game["actor_artifact"] != previous["actor_artifact"]
+                        or any(not torch.equal(game[k], previous[k]) for k in
+                               ("observation", "pi", "z", "ownership", "score", "legal", "visits"))):
+                    raise ValueError("conflicting duplicate game")
+                duplicates += 1
+                continue
+            games[key] = game
+            origins[key] = [sha, index, len(game["score"])]
+        mark("preparation", done, count)
     split = plan["offline_scratch"]["split"]
     groups = membership(games, split)
     windows = {k: OrdinaryReplayWindow.from_games(games[i] for i in ids) for k, ids in groups.items()}

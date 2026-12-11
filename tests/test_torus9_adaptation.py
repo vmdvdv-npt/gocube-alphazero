@@ -24,7 +24,7 @@ def data():
     return [{'game_id': 'synthetic-test', 'contract': FINGERPRINT,
         'observation': obs.unsqueeze(0).repeat(3, 1, 1),
         'pi': torch.full((3, 82), 1/82), 'z': torch.tensor([[1., 0., 0.]] * 3),
-        'ownership': torch.zeros(3, 81, dtype=torch.long), 'score': torch.zeros(3),
+        'ownership': torch.zeros(3, 81, dtype=torch.long), 'score': torch.full((3,), 79.5 / 81.5),
         'legal': torch.ones(3, 82, dtype=torch.bool), 'visits': torch.ones(3, 82, dtype=torch.long)}]
 
 

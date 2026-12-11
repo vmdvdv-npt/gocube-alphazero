@@ -1,0 +1,203 @@
+[
+  {
+    "cuda": "12.4",
+    "gpu": "NVIDIA GeForce RTX 3060 Laptop GPU",
+    "results": [
+      {
+        "batch_size": 128,
+        "blocks": 8,
+        "hidden": 80,
+        "hours_100k": 0.7017645547221542,
+        "inference_positions_per_second": 26829.873401424218,
+        "parameters": 177609,
+        "peak_allocated_bytes": 146756096,
+        "peak_reserved_bytes": 167772160,
+        "positions_per_second": 5066.593249303233,
+        "update_ms": 25.26352396999755
+      },
+      {
+        "batch_size": 128,
+        "blocks": 8,
+        "hidden": 128,
+        "hours_100k": 0.7521436344445142,
+        "inference_positions_per_second": 21747.82504016144,
+        "parameters": 450057,
+        "peak_allocated_bytes": 231637504,
+        "peak_reserved_bytes": 297795584,
+        "positions_per_second": 4727.229471511069,
+        "update_ms": 27.07717084000251
+      },
+      {
+        "batch_size": 64,
+        "blocks": 12,
+        "hidden": 128,
+        "hours_100k": 0.8049457700000554,
+        "inference_positions_per_second": 12835.577757112223,
+        "parameters": 649225,
+        "peak_allocated_bytes": 172529152,
+        "peak_reserved_bytes": 203423744,
+        "positions_per_second": 2208.5683831566134,
+        "update_ms": 28.978047720001996
+      },
+      {
+        "batch_size": 128,
+        "blocks": 12,
+        "hidden": 128,
+        "hours_100k": 0.9834680675001235,
+        "inference_positions_per_second": 14791.042528006974,
+        "parameters": 649225,
+        "peak_allocated_bytes": 319306240,
+        "peak_reserved_bytes": 415236096,
+        "positions_per_second": 3615.3238453317745,
+        "update_ms": 35.404850430004444
+      },
+      {
+        "batch_size": 256,
+        "blocks": 12,
+        "hidden": 128,
+        "hours_100k": 1.528759290277877,
+        "inference_positions_per_second": 16004.556512244655,
+        "parameters": 649225,
+        "peak_allocated_bytes": 612582400,
+        "peak_reserved_bytes": 761266176,
+        "positions_per_second": 4651.557087066696,
+        "update_ms": 55.035334450003575
+      }
+    ],
+    "torch": "2.4.1+cu124"
+  },
+  {
+    "cuda": "12.4",
+    "gpu": "NVIDIA GeForce RTX 3060 Laptop GPU",
+    "results": [
+      {
+        "batch_size": 128,
+        "blocks": 8,
+        "hidden": 80,
+        "hours_100k": 0.8014381152778091,
+        "inference_positions_per_second": 28081.787596476493,
+        "parameters": 177609,
+        "peak_allocated_bytes": 146756096,
+        "peak_reserved_bytes": 167772160,
+        "positions_per_second": 4436.469251681478,
+        "update_ms": 28.851772150001125
+      },
+      {
+        "batch_size": 128,
+        "blocks": 8,
+        "hidden": 128,
+        "hours_100k": 0.8585616852777397,
+        "inference_positions_per_second": 21861.023144725532,
+        "parameters": 450057,
+        "peak_allocated_bytes": 231637504,
+        "peak_reserved_bytes": 297795584,
+        "positions_per_second": 4141.293067842125,
+        "update_ms": 30.908220669998627
+      },
+      {
+        "batch_size": 64,
+        "blocks": 12,
+        "hidden": 128,
+        "hours_100k": 0.8377634338888937,
+        "inference_positions_per_second": 13224.897877125291,
+        "parameters": 649225,
+        "peak_allocated_bytes": 172529152,
+        "peak_reserved_bytes": 203423744,
+        "positions_per_second": 2122.0522475245098,
+        "update_ms": 30.159483620000174
+      },
+      {
+        "batch_size": 128,
+        "blocks": 12,
+        "hidden": 128,
+        "hours_100k": 1.0363965066666323,
+        "inference_positions_per_second": 15368.39576075623,
+        "parameters": 649225,
+        "peak_allocated_bytes": 319306240,
+        "peak_reserved_bytes": 415236096,
+        "positions_per_second": 3430.690409205747,
+        "update_ms": 37.31027423999876
+      },
+      {
+        "batch_size": 256,
+        "blocks": 12,
+        "hidden": 128,
+        "hours_100k": 1.532575557222218,
+        "inference_positions_per_second": 15849.696128033203,
+        "parameters": 649225,
+        "peak_allocated_bytes": 612582400,
+        "peak_reserved_bytes": 761266176,
+        "positions_per_second": 4639.974243096992,
+        "update_ms": 55.17272005999985
+      }
+    ],
+    "torch": "2.4.1+cu124"
+  },
+  {
+    "cuda": "12.4",
+    "gpu": "NVIDIA GeForce RTX 3060 Laptop GPU",
+    "results": [
+      {
+        "batch_size": 128,
+        "blocks": 8,
+        "hidden": 80,
+        "hours_100k": 0.76075489666664,
+        "inference_positions_per_second": 26974.581258843125,
+        "parameters": 177609,
+        "peak_allocated_bytes": 146756096,
+        "peak_reserved_bytes": 167772160,
+        "positions_per_second": 4673.720236484507,
+        "update_ms": 27.38717627999904
+      },
+      {
+        "batch_size": 128,
+        "blocks": 8,
+        "hidden": 128,
+        "hours_100k": 0.754993553611156,
+        "inference_positions_per_second": 21575.0131607746,
+        "parameters": 450057,
+        "peak_allocated_bytes": 231637504,
+        "peak_reserved_bytes": 297795584,
+        "positions_per_second": 4709.385316668242,
+        "update_ms": 27.179767930001617
+      },
+      {
+        "batch_size": 64,
+        "blocks": 12,
+        "hidden": 128,
+        "hours_100k": 0.7890180786113079,
+        "inference_positions_per_second": 12870.365479930177,
+        "parameters": 649225,
+        "peak_allocated_bytes": 172529152,
+        "peak_reserved_bytes": 203423744,
+        "positions_per_second": 2253.1521469149507,
+        "update_ms": 28.404650830007085
+      },
+      {
+        "batch_size": 128,
+        "blocks": 12,
+        "hidden": 128,
+        "hours_100k": 0.9564013883333347,
+        "inference_positions_per_second": 14876.790266112674,
+        "parameters": 649225,
+        "peak_allocated_bytes": 319306240,
+        "peak_reserved_bytes": 415236096,
+        "positions_per_second": 3717.6394753583704,
+        "update_ms": 34.43044998000005
+      },
+      {
+        "batch_size": 256,
+        "blocks": 12,
+        "hidden": 128,
+        "hours_100k": 1.5180321800001668,
+        "inference_positions_per_second": 15906.016814336015,
+        "parameters": 649225,
+        "peak_allocated_bytes": 612582400,
+        "peak_reserved_bytes": 761266176,
+        "positions_per_second": 4684.427118738899,
+        "update_ms": 54.64915848000601
+      }
+    ],
+    "torch": "2.4.1+cu124"
+  }
+]
