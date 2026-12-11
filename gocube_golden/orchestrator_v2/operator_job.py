@@ -680,7 +680,7 @@ def _arena_step(job, item, candidate, reference, previous, *, daoqi, execution_c
     profile = _arena_profile(arena, daoqi=use_daoqi)
     if isinstance(reference, DaoqiPlayer) and reference.topology == "torus16":
         from tools.arena_profiles.torus16 import M313
-        if (candidate.ref.artifact_sha256 != M313 or item["mcts_simulations"] != 64
+        if (candidate.ref.sha256 != M313 or item["mcts_simulations"] != 64
                 or reference.options.visits != 64 or reference.options.precision != "fp32"
                 or item.get("tree_reuse") or "startset" in item):
             raise ValueError("Torus16 requires M313, 64/64 FP32, generated starts and no reuse")
