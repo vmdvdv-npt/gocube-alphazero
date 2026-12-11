@@ -305,3 +305,51 @@ def test_intermediate_arena_recovery_and_checkpoint_integrity(fixture):
     (root / "checkpoints/S4.pt").write_bytes(b"corrupt")
     with pytest.raises(ValueError, match="SHA|sha256"):
         cpu(plan, resolver, sink)
+
+
+def test_scratch_to_ordinary_operator_and_named_adam(fixture, tmp_path):
+    from gocube_golden.torus9_five_channel_training import OrdinaryTrainer
+    from gocube_golden.torus9_adaptation import AdaptationSelfPlayAdapter
+
+    raw, resolver, _ = fixture
+    raw["offline_scratch"].update(blocks=12, hidden=128)
+    plan = compiled(raw, resolver)
+    root, result = cpu(plan, resolver, RecordingEventSink())
+    job = {"schema": operator_job.SCHEMA, "run_id": "online", "parent": "scratch/S0",
+           "training": {"iterations": 1, "learning_rate": .00002}}
+    with pytest.raises(ValueError, match="trained scratch"):
+        compiled(job, resolver)
+    label = result["checkpoint"]["checkpoint_id"]
+    job["parent"] = "scratch/" + label
+    cfg = compiled(job, resolver)["effective_config"]
+    assert cfg["extensions"]["training_driver"] == SCHEMA
+    assert "initial_replay_buckets" not in cfg["extensions"]
+    assert "referee" in cfg["self_play"]
+    seed = cfg["execution"]["training_master_seed"]
+    path = root / f"checkpoints/{label}.pt"
+    parent = torch.load(path, weights_only=True)
+    step = parent["metadata"]["optimizer_step"]
+    online = OrdinaryTrainer(path, learning_rate=.00002, seed=seed, batch_size=2)
+    assert (online.model.blocks_count, online.model.hidden) == (12, 128)
+    assert online.update == 0 and set(online.clock_origin.values()) == {step}
+    actor = AdaptationSelfPlayAdapter(online.model, run_id="test", checkpoint=path, seed=seed, device="cpu")
+    assert actor.worker_context.expected_model_hash == parent["metadata"]["model_hash"]
+    for group, saved in zip(online.optimizer.param_groups, parent["optimizer_state_dict"]["param_groups"]):
+        assert group["lr"] == .00002 and saved["name"] == group["name"]
+        state = online.optimizer.state[group["params"][0]]
+        for key, tensor in parent["optimizer_state_dict"]["state"][saved["params"][0]].items():
+            assert torch.equal(state[key], tensor)
+    game = torch.load(resolver.runs_root / "torus9/active/historical/replay/games.pt",
+                      weights_only=True)["games"][0]
+    with _test_authority():
+        online.step([game])
+    child = tmp_path / "online.pt"
+    online.save(child, config_hash="test", parent=result["checkpoint"], replay_buckets=[],
+                referee=cfg["self_play"]["referee"], validation_buckets=[])
+    resumed = OrdinaryTrainer(child, learning_rate=.00002, seed=seed)
+    assert resumed.update == 1 and set(resumed.clock_origin.values()) == {step}
+    assert model_hash(online.model) == model_hash(resumed.model)
+    profile = get_profile("torus9|komi=1.5|simulations=64|cpuct=1.25|fpu=0|watchdog=1000|5ch")
+    model = profile.load_parent_model(profile.load_identity(child), torch.device("cpu"))
+    assert model_hash(model) == model_hash(online.model)
+    assert file_sha256(path) == result["checkpoint"]["sha256"]

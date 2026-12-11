@@ -178,17 +178,20 @@ def _torus_identity_payload(topology_id: str, width: int, height: int) -> dict[s
     }
 
 
-def torus_9x9() -> GoldenTopology:
-    """Return the standalone Golden Torus 9×9 topology."""
-    adjacency = _torus_adjacency(9, 9)
-    fingerprint = _fingerprint(_torus_identity_payload(TORUS_9X9_TOPOLOGY_ID, 9, 9))
+def torus(width: int, height: int) -> GoldenTopology:
+    """Canonical row-major torus with ordered N/E/S/W neighbors."""
+    topology_id = f"torus-{width}x{height}-row-major-v1"
     return GoldenTopology(
-        topology_id=TORUS_9X9_TOPOLOGY_ID,
-        adjacency=adjacency,
-        fingerprint=fingerprint,
+        topology_id=topology_id,
+        adjacency=_torus_adjacency(width, height),
+        fingerprint=_fingerprint(_torus_identity_payload(topology_id, width, height)),
         kind="torus",
-        dimensions=(9, 9),
+        dimensions=(width, height),
     )
+
+
+def torus_9x9() -> GoldenTopology:
+    return torus(9, 9)
 
 
 def research_topology(

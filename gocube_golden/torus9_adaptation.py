@@ -9,6 +9,7 @@ from dataclasses import asdict, dataclass, fields
 import copy
 import os
 import pickle
+from functools import lru_cache, partial
 from pathlib import Path
 import random
 from typing import Any
@@ -17,13 +18,15 @@ import torch
 from torch.nn import functional as F
 
 from . import torus9_monolith as core
+from .board_spec import BoardSpec, TORUS9
 from .inference import BatchedPolicyWDLInferenceOwner
 from .neural import model_hash
+from .model_factory import model_metadata, restore_model
 from .provenance import capture_code_identity, file_sha256, sha256_fingerprint
 from .process_supervision import atomic_write_json
 from .selfplay_engine import (BatchSuspended, CooperativeSelfPlayResult, SharedMemorySpec,
     SelfPlayEngineConfig, run_cooperative_selfplay)
-from .torus9_m137_5ch import Torus9M137FiveChannelGraphNet, build_m137_five_channel_observation
+from .torus9_m137_5ch import Torus9M137FiveChannelGraphNet, build_five_channel_observation
 from .torus9_new_komi_guard import assert_new_komi_training_model
 from .torus9_pcr import PlayoutCapRandomization, resolve_search_mode
 from .search import search_implementation_fingerprint, search_semantics
@@ -31,17 +34,12 @@ from .torus9_run_owned import RunOwnedTorus9SelfPlaySearchContract
 from .torus9_selfplay import (Torus9SelfPlayAdapter, Torus9SelfPlayWorkerContext,
     _decode_torus9_shared_output)
 
-CONTRACT = {
-    'schema': 'torus9-komi15-adaptation-targets-v1', 'komi': 1.5,
-    'observation_shape': [5, 81], 'score_normalization': 81.5,
-    'policy': 'fresh-mcts-visits', 'wdl': 'terminal-side-to-move',
-    'ownership': 'terminal-area-side-to-move', 'replay': 'fresh-only',
-}
-FINGERPRINT = sha256_fingerprint(CONTRACT)
+CONTRACT = TORUS9.target_contract()
+FINGERPRINT = TORUS9.target_fingerprint()
 
 
-def target_fingerprint(referee):
-    return FINGERPRINT if referee is None else sha256_fingerprint({"targets": CONTRACT, "referee": referee})
+def target_fingerprint(referee, *, board=TORUS9):
+    return board.target_fingerprint(referee)
 
 
 BOOTSTRAP_SHA = 'sha256:2face09ec5326f39f53faaae78cd4435518849d0a70ce29b3538189843f19b55'
@@ -92,19 +90,46 @@ class PCRSearchContract(AdaptationSearchContract):
             raise ValueError('PCR search requires resolved playout caps')
 
 
-def write_observation(payload, destination):
+@dataclass(frozen=True)
+class BoardSearchContract(RunOwnedTorus9SelfPlaySearchContract):
+    board: BoardSpec = TORUS9
+    pcr: PlayoutCapRandomization | None = None
+
+    def validate(self):
+        if self.contract_id != core.search_id_for(self.board) or self.komi != self.board.komi:
+            raise ValueError("Self-play contract differs from selected board")
+        if self.pcr is not None and not isinstance(self.pcr, PlayoutCapRandomization):
+            raise ValueError("Invalid playout caps")
+        RunOwnedTorus9SelfPlaySearchContract(**{
+            f.name: getattr(self, f.name) for f in fields(RunOwnedTorus9SelfPlaySearchContract)
+            if f.name != "contract_id"
+        }).validate()
+
+    @property
+    def fingerprint(self):
+        return sha256_fingerprint({"target": self.board.target_fingerprint(), "search": asdict(self)})
+
+
+def write_observation(payload, destination, *, board=TORUS9):
     state, context = payload
-    if state.komi != 1.5:
+    if state.komi != board.komi:
         raise ValueError('Self-play referee komi drift')
-    destination.copy_(build_m137_five_channel_observation(state, legal_context=context))
+    destination.copy_(build_five_channel_observation(state, board, legal_context=context))
 
 
 class AdaptationSelfPlayAdapter(Torus9SelfPlayAdapter):
     def __init__(self, model, *, run_id, checkpoint, seed, device, simulations=200, search_mode='fixed', pcr=None, tree_reuse=False,
                  referee=None, daoqi_oracle=None):
         caps = resolve_search_mode({'search_mode': search_mode, 'pcr': pcr})
-        contract = (AdaptationSearchContract(simulations=simulations, komi=1.5, tree_reuse=tree_reuse) if caps is None
-                    else PCRSearchContract(simulations=simulations, komi=1.5, pcr=caps, tree_reuse=tree_reuse))
+        board = model.board
+        settings = dict(simulations=simulations, komi=board.komi, tree_reuse=tree_reuse)
+        if board == TORUS9:
+            contract = (AdaptationSearchContract(**settings) if caps is None
+                        else PCRSearchContract(**settings, pcr=caps))
+        else:
+            if referee is not None:
+                raise ValueError('Daoqi requires Torus9')
+            contract = BoardSearchContract(**settings, board=board, contract_id=core.search_id_for(board), pcr=caps)
         contract.validate()
         if (referee is None) != (daoqi_oracle is None):
             raise ValueError('Daoqi self-play requires both the pinned rules and a prepared oracle')
@@ -117,18 +142,19 @@ class AdaptationSelfPlayAdapter(Torus9SelfPlayAdapter):
         self.device = torch.device(device)
         model.to(device).eval()
         self.owner = BatchedPolicyWDLInferenceOwner(
-            model, device=self.device, expected_observation_shape=(5, 81),
-            expected_policy_size=82, wdl_size=3, forward_policy_wdl_logits=model)
+            model, device=self.device, expected_observation_shape=board.observation_shape,
+            expected_policy_size=board.action_count, wdl_size=board.wdl_classes, forward_policy_wdl_logits=model)
         self.worker_context = Torus9SelfPlayWorkerContext(
             run_id=run_id, model_checkpoint_label=Path(checkpoint).stem,
             checkpoint_artifact_hash=file_sha256(checkpoint), master_seed=seed,
-            profile_fingerprint=FINGERPRINT, code_identity=capture_code_identity(),
+            board=board, profile_fingerprint=board.target_fingerprint(), code_identity=capture_code_identity(),
             contract=contract,
-            profile_id=core.TORUS9_CURRENT_PROFILE_ID, expected_model_hash=model_hash(model),
+            profile_id=core.profile_id_for(board), expected_model_hash=model_hash(model),
             referee=referee, daoqi_oracle=daoqi_oracle)
         self.shared_memory = SharedMemorySpec(
-            observation_shape=(5, 81), policy_size=82, wdl_size=3,
-            write_input=write_observation, decode_output=_decode_torus9_shared_output)
+            observation_shape=board.observation_shape, policy_size=board.action_count, wdl_size=board.wdl_classes,
+            write_input=partial(write_observation, board=board),
+            decode_output=partial(_decode_torus9_shared_output, board=board))
 
 
 class _GameUnpickler(pickle.Unpickler):
@@ -139,7 +165,8 @@ class _GameUnpickler(pickle.Unpickler):
         "gocube_golden.provenance": {"CodeIdentity"},
         "gocube_golden.torus9_selfplay": {"Torus9SelfPlayWorkerContext", "_Torus9CooperativeGame"},
         "gocube_golden.torus9_monolith": {"Torus9SelfPlayGameRecord", "Torus9SelfPlayPosition"},
-        "gocube_golden.torus9_adaptation": {"PCRSearchContract", "AdaptationSearchContract"},
+        "gocube_golden.torus9_adaptation": {"PCRSearchContract", "AdaptationSearchContract", "BoardSearchContract"},
+        "gocube_golden.board_spec": {"BoardSpec"},
         "gocube_golden.torus9_pcr": {"PlayoutCapRandomization"},
         "gocube_golden.search": {"SearchTree", "_Node", "_Edge", "Evaluation"},
         "gocube_golden.rules": {"LegalActionContext"},
@@ -162,7 +189,8 @@ def selfplay(model, *, checkpoint, run_id, ids, seed, device='cuda', workers=16,
              pause_signal=None, snapshot_factory=None, recovering=False, offset=0,
              referee=None, daoqi_oracle=None):
     from gocube_golden.orchestrator_v2.execution_permit import require_engine_execution
-    require_engine_execution('gocube_golden/torus9_adaptation.py:selfplay', action='selfplay', topology='torus9')
+    require_engine_execution('gocube_golden/torus9_adaptation.py:selfplay', action='selfplay',
+                             topology=getattr(model, 'board', TORUS9).name)
     adapter = AdaptationSelfPlayAdapter(model, run_id=run_id, checkpoint=checkpoint,
                                         seed=seed, device=device, simulations=simulations,
                                         search_mode=search_mode, pcr=pcr, tree_reuse=tree_reuse,
@@ -218,12 +246,12 @@ def selfplay(model, *, checkpoint, run_id, ids, seed, device='cuda', workers=16,
     return result
 
 
-def game_targets(game) -> dict | None:
+def game_targets(game, *, board=TORUS9) -> dict | None:
     """Reconstruct formal trajectory; never accept inherited replay targets."""
-    game.validate()
+    game.validate(board=board)
     if game.technical_termination or not game.formal_result:
         raise ValueError('Technical game cannot enter adaptation replay')
-    final = core.torus9_state_from_identity(game.start_state, expected_komi=1.5)
+    final = core.torus9_state_from_identity(game.start_state, expected_komi=board.komi, board=board)
     for action in game.final_action_trace:
         final = core.apply_action(final, action).after
     if not final.is_terminal:
@@ -243,20 +271,20 @@ def game_targets(game) -> dict | None:
     for p in game.positions:
         if not p.training_eligible:
             continue
-        state = core.torus9_state_from_identity(p.state, expected_komi=1.5)
+        state = core.torus9_state_from_identity(p.state, expected_komi=board.komi, board=board)
         context = core.prepare_legal_actions(state)
-        fields['observation'].append(build_m137_five_channel_observation(state, legal_context=context))
+        fields['observation'].append(build_five_channel_observation(state, board, legal_context=context))
         fields['pi'].append(p.pi)
         fields['z'].append(core.torus9_z_target(game.formal_result, state.side_to_move))
         fields['ownership'].append(ownership[state.side_to_move])
-        fields['score'].append(score[state.side_to_move] / 81.5)
+        fields['score'].append(score[state.side_to_move] / board.score_scale)
         fields['legal'].append(context.action_mask)
         fields['visits'].append(p.root_visits)
     if not fields['observation']:
         return None  # Entirely cheap games remain in raw storage only.
     return {
         'game_id': game.game_id, 'actor_hash': game.model_hash,
-        'actor_artifact': game.checkpoint_artifact_hash, 'contract': target_fingerprint(game.referee),
+        'actor_artifact': game.checkpoint_artifact_hash, 'contract': board.target_fingerprint(game.referee),
         'observation': torch.stack(fields['observation']),
         **{k: torch.tensor(v, dtype=(torch.long if k in ('ownership', 'visits') else
                                     torch.bool if k == 'legal' else torch.float32))
@@ -264,12 +292,27 @@ def game_targets(game) -> dict | None:
     }
 
 
-def validate_game(g, *, contract=FINGERPRINT):
+@lru_cache(maxsize=32)
+def _replay_contracts(board):
+    golden = board.target_fingerprint()
+    if board != TORUS9:
+        return (golden,)
+    from tools.arena_profiles.daoqi_referee import referee_contract
+    return golden, board.target_fingerprint(referee_contract(board.komi))
+
+
+def validate_game(g, *, contract=None, board=TORUS9):
+    contracts = _replay_contracts(board)
+    if contract is None:
+        contract = contracts[0]
+    if contract not in contracts:
+        raise ValueError("Replay contract differs from the selected board")
     if g.get('contract') != contract:
         raise ValueError('Replay contract mismatch; parent history is forbidden')
     n = len(g['observation'])
-    shapes = {'observation': (n, 5, 81), 'pi': (n, 82), 'z': (n, 3),
-              'ownership': (n, 81), 'score': (n,), 'legal': (n, 82), 'visits': (n, 82)}
+    policy = (n, board.action_count)
+    shapes = {'observation': (n, *board.observation_shape), 'pi': policy, 'z': (n, board.wdl_classes),
+              'ownership': (n, board.point_count), 'score': (n,), 'legal': policy, 'visits': policy}
     for k, shape in shapes.items():
         if tuple(g[k].shape) != shape or not torch.isfinite(g[k]).all():
             raise ValueError('Replay tensor shape/nonfinite: ' + k)
@@ -284,7 +327,7 @@ def validate_game(g, *, contract=FINGERPRINT):
         raise ValueError('Policy does not match visits')
     if not ((g['z'] == 0) | (g['z'] == 1)).all() or not (g['z'].sum(1) == 1).all():
         raise ValueError('WDL target invalid')
-    if ((g['ownership'] < 0) | (g['ownership'] > 2)).any():
+    if ((g['ownership'] < 0) | (g['ownership'] >= board.ownership_classes)).any():
         raise ValueError('Ownership target invalid')
 
 
@@ -375,11 +418,11 @@ class AdaptationTrainer:
         losses = {
             'policy': measured('loss.policy', lambda: -(batch['pi'] * F.log_softmax(policy, 1)).sum(1).mean()),
             'wdl': measured('loss.wdl', lambda: -(batch['z'] * F.log_softmax(value, 1)).sum(1).mean()),
-            'ownership': measured('loss.ownership', lambda: F.cross_entropy(ownership.reshape(-1, 3), batch['ownership'].reshape(-1))),
+            'ownership': measured('loss.ownership', lambda: F.cross_entropy(ownership.reshape(-1, self.model.board.ownership_classes), batch['ownership'].reshape(-1))),
             'score': measured('loss.score', lambda: F.mse_loss(score, batch['score'])),
         }
         metrics = {'brier': measured('metric.brier', lambda: ((value.softmax(1) - batch['z']) ** 2).sum(1).mean()),
-                   'score_mae_points': measured('metric.score_mae_points', lambda: ((score - batch['score']).abs() * 81.5).mean()),
+                   'score_mae_points': measured('metric.score_mae_points', lambda: ((score - batch['score']).abs() * self.model.board.score_scale).mean()),
                    'policy_entropy': measured('metric.policy_entropy', lambda: -(policy.softmax(1) * policy.log_softmax(1)).sum(1).mean())}
         return losses, metrics
 
@@ -446,10 +489,7 @@ class AdaptationTrainer:
 
     def save(self, path, *, replay_ids, config_hash):
         self.validate_clocks()
-        meta = {'architecture_id': self.model.architecture_id,
-                'architecture_config': self.model.architecture_config, 'observation_shape': [5, 81],
-                'model_hash': model_hash(self.model), 'komi': 1.5, 'training_ready': True,
-                'target_fingerprint': FINGERPRINT, 'bootstrap_sha': BOOTSTRAP_SHA,
+        meta = {**model_metadata(self.model), 'bootstrap_sha': BOOTSTRAP_SHA,
                 'bias_reset': 'moments-and-local-step-zero', 'adaptation_update': self.update,
                 'config_hash': config_hash, 'replay_ids': replay_ids}
         save_torch(path, {'metadata': meta, 'model_state_dict': self.model.state_dict(),
@@ -466,12 +506,10 @@ class AdaptationTrainer:
         if (meta['config_hash'] != config_hash or meta['target_fingerprint'] != FINGERPRINT
                 or meta['replay_ids'] != replay_ids or meta['bootstrap_sha'] != BOOTSTRAP_SHA):
             raise ValueError('Checkpoint/config/replay identity mismatch')
-        self.model.load_state_dict(raw['model_state_dict'])
+        restore_model(self.model, raw)
         self.optimizer.load_state_dict(raw['optimizer_state_dict'])
         if [g['name'] for g in self.optimizer.param_groups] != list(dict(self.model.named_parameters())):
             raise ValueError('Optimizer named group order mismatch')
-        if model_hash(self.model) != meta['model_hash']:
-            raise ValueError('Checkpoint weights hash mismatch')
         self.update, self.seed = raw['update'], raw['seed']
         self.sp_coefficient = raw['sp_coefficient']
         self.lr_scale = float(raw.get('lr_scale', 1.0))

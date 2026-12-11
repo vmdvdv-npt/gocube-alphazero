@@ -300,25 +300,13 @@ class GoldenCheckpointLoader:
             raise CheckpointLoadFailed("5CH checkpoint is missing model_state_dict")
 
         try:
-            from gocube_golden.neural import model_hash
-            from gocube_golden.torus9_m137_5ch import (
-                Torus9M137FiveChannelEvaluator,
-                Torus9M137FiveChannelGraphNet,
-            )
+            from gocube_golden.board_spec import TORUS9
+            from gocube_golden.model_factory import load_model
+            from gocube_golden.torus9_m137_5ch import Torus9M137FiveChannelEvaluator
 
-            training_contract = architecture.get("training_contract")
-            if not isinstance(training_contract, str):
+            if not isinstance(architecture.get("training_contract"), str):
                 raise CheckpointMetadataInvalid("5CH checkpoint is missing training_contract")
-            network = Torus9M137FiveChannelGraphNet(
-                training_ready=sidecar.get("training_ready") is True,
-                training_contract=training_contract,
-            )
-            if dict(network.architecture_config) != dict(architecture):
-                raise CheckpointMetadataInvalid("5CH checkpoint architecture does not match the runtime network")
-            network.load_state_dict(state_dict, strict=True)
-            actual_model_hash = model_hash(network)
-            if actual_model_hash != sidecar.get("model_hash"):
-                raise CheckpointMetadataInvalid("5CH checkpoint model hash mismatch")
+            network = load_model(payload, metadata=sidecar, expected_board=TORUS9)
             evaluator = Torus9M137FiveChannelEvaluator(network, device=self.device)
         except (CheckpointMetadataInvalid, CheckpointLoadFailed):
             raise
