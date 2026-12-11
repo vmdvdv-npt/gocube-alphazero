@@ -147,7 +147,30 @@ def test_async_transport_routes_out_of_order_replies_and_times_out(tmp_path):
     asyncio.run(exercise())
 
 
-def test_cooperative_worker_records_an_illegal_daoqi_move_as_technical(monkeypatch):
+def test_cooperative_worker_records_an_illegal_daoqi_move_as_technical():
+    # Production workers start with a fresh CUDA context even when earlier
+    # tests in the parent process have already used the GPU.
+    import multiprocessing
+
+    process = multiprocessing.get_context("spawn").Process(target=_check_illegal_external_action)
+    process.start()
+    try:
+        process.join(timeout=45)
+        assert process.exitcode == 0
+    finally:
+        if process.is_alive():
+            process.terminate()
+            process.join()
+
+
+def _check_illegal_external_action():
+    from unittest.mock import patch
+
+    with patch("tools.arena_profiles.daoqi_referee.installed_oracle", return_value="unused"):
+        _run_illegal_external_action()
+
+
+def _run_illegal_external_action():
     from queue import Queue
     from threading import Event, Thread
 
@@ -160,8 +183,6 @@ def test_cooperative_worker_records_an_illegal_daoqi_move_as_technical(monkeypat
     from tools.arena_profiles.torus9 import Torus9ArenaProfile
 
     state = apply_action(initial_state(topology=TORUS_9X9, komi=1.5), 0).after
-    # An illegal external action ends the game before search or scoring.
-    monkeypatch.setattr("tools.arena_profiles.daoqi_referee.installed_oracle", lambda: "unused")
     tasks, requests, responses = Queue(), Queue(), Queue()
     tasks.put({
         "run_id": "run", "comparison": "comparison", "pair_id": "pair", "game_id": "game",
