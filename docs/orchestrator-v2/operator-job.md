@@ -401,3 +401,13 @@ Checkpoint `S<step>` содержит параметры сети и Adam, RNG, 
 lineage целиком через rename в archive (ARCHIVED). Перед возможным удалением
 обязательны проверка внешних зависимостей и запись DISCARDED с датой,
 причиной, полезными результатами и PR/commit в `docs/experiments/discarded/`.
+
+## Learning curve on frozen historical replay
+
+The exclusive opt-in `learning_curve` section routes through the same `job`
+command and durable workflow. It accepts parent/source checkpoint selectors,
+external output, two LR arms and update snapshots; no Arena/self-play/MCTS runs.
+See [learning-curve.md](learning-curve.md) and the tracked launch guide for the
+strict schema, inherited Adam, position-weighted objective, immutable snapshots,
+resume and whole-game exclusion interface. Example:
+`configs/diagnostics/h269-m270-learning-curve-20261011.json`.
