@@ -50,6 +50,7 @@ from gocube_golden.torus9_contract import (
 )
 from tools.arena_engine import ArenaExecutionConfig, CheckpointIdentity
 from tools.arena_inference import infer_policy_wdl_batch
+from tools.arena_profiles import daoqi_referee
 from tools.arena_worker import (
     CooperativeArenaCallbacks,
     run_cooperative_arena_worker,
@@ -93,10 +94,22 @@ def _candidate_turn(game: _WorkerGame) -> bool:
     )
 
 
-def _finish_game(game: _WorkerGame) -> dict[str, object]:
+def _finish_game(game: _WorkerGame, *, referee: str = "golden") -> dict[str, object]:
     task = game.task
     state = game.state
-    formal = game.formal
+    formal = game.formal if referee == "golden" else None
+    score = None
+    if referee == "daoqi" and game.technical is None:
+        actions = [*task["trace"], *(step["action"] for step in game.trace)]
+        try:
+            score = daoqi_referee.score_trace(Path(str(task["daoqi_oracle"])), state, actions)
+        except daoqi_referee.DaoqiRefereeError as exc:
+            game.technical = "ERROR_REFEREE"
+            game.error = str(exc)
+        else:
+            formal = score.winner
+    elif formal is not None:
+        score = score_terminal(state)
     candidate_black = bool(task["candidate_black"])
     row: dict[str, object] = {
         "run_id": str(task["run_id"]),
@@ -124,8 +137,9 @@ def _finish_game(game: _WorkerGame) -> dict[str, object]:
         "mapped_result": None,
         "wall_time_sec": time.perf_counter() - game.started_at,
     }
-    if formal is not None:
-        score = score_terminal(state)
+    if referee == "daoqi":
+        row["referee"] = task["referee"]
+    if score is not None:
         row.update(
             {
                 "black_area": score.black_area,
@@ -249,6 +263,7 @@ class Torus9ArenaProfile:
         watchdog: int = TORUS9_ARENA_MOVE_LIMIT,
         five_channel: bool = False,
         tree_reuse: bool = False,
+        referee: str = "golden",
     ) -> None:
         if not isinstance(komi, (int, float)) or isinstance(komi, bool) or float(komi) not in TORUS9_ALLOWED_KOMI:
             raise ValueError("Torus9 Arena komi must be one of 0.5, 1.5, 2.5, 3.5, or 4.5")
@@ -269,8 +284,15 @@ class Torus9ArenaProfile:
             raise ValueError("Torus9 Arena tree_reuse must be a boolean")
         self.tree_reuse = tree_reuse
         self.watchdog = int(watchdog)
+        self._configure_referee(referee)
         self._five_channel = bool(five_channel)
         self.observation_shape = (5 if self._five_channel else 6, TORUS9_POINT_COUNT)
+
+    def _configure_referee(self, referee: str) -> None:
+        if referee not in ("golden", "daoqi"):
+            raise ValueError(f"Unsupported Torus9 referee: {referee!r}")
+        self.referee = referee
+        self._daoqi_contract = daoqi_referee.referee_contract(self.komi) if referee == "daoqi" else None
 
     def matches_metadata(self, metadata: Mapping[str, object]) -> bool:
         architecture = metadata.get("architecture_config")
@@ -422,8 +444,15 @@ class Torus9ArenaProfile:
             selected = {str(value) for value in selected_game_ids}
         else:
             selected = None
+        referee_task: dict[str, object] = {}
+        if self.referee == "daoqi":
+            oracle, referee = daoqi_referee.prepare_oracle(self.komi)
+            referee_task = {"daoqi_oracle": str(oracle), "referee": referee}
         tasks: list[dict[str, object]] = []
         for row in starts:
+            if referee_task:
+                state = torus9_state_from_identity(row["state"], expected_komi=self.komi)
+                daoqi_referee.validate_start_history(state, row["trace"])
             pair_id = str(row.get("pair_id") or f"{comparison}--{row['start_id']}")
             for suffix, candidate_black in (("g1", True), ("g2", False)):
                 game_id = f"{pair_id}--{suffix}"
@@ -446,6 +475,7 @@ class Torus9ArenaProfile:
                         "komi": self.komi,
                         "game_seed": derive_seed(master_seed, pair_id, game_id),
                         "worker_id": len(tasks) % workers,
+                        **referee_task,
                     }
                 )
         return tasks, pairs
@@ -504,7 +534,8 @@ class Torus9ArenaProfile:
                 }
             )
             if next_state.is_terminal:
-                game.formal = result_from_terminal(next_state).winner.value
+                if self.referee == "golden":
+                    game.formal = result_from_terminal(next_state).winner.value
                 return True
             if game.ply >= self.watchdog:
                 game.technical = "TRUNCATED_MOVE_LIMIT"
@@ -546,7 +577,7 @@ class Torus9ArenaProfile:
             ),
             apply_search_result=apply_search_result,
             mark_search_error=mark_search_error,
-            finish_record=_finish_game,
+            finish_record=lambda game: _finish_game(game, referee=self.referee),
         )
         # SequentialPUCTSession is owned by this common cooperative path.
         run_cooperative_arena_worker(
@@ -607,12 +638,18 @@ class Torus9ArenaProfile:
         reference_label: str,
         pairs: int,
     ) -> dict[str, object]:
-        return summarize_torus9_arena(
+        summary = summarize_torus9_arena(
             records,
             candidate_label=candidate_label,
             reference_label=reference_label,
             pairs=pairs,
         )
+        if self.referee == "daoqi":
+            referee = records[0]["referee"]
+            if any(row.get("referee") != referee for row in records):
+                raise ValueError("Daoqi referee identity drift across Arena records")
+            summary.update(referee=referee, historical_golden_elo=False)
+        return summary
 
     def scientific_contract(
         self,
@@ -636,6 +673,7 @@ class Torus9ArenaProfile:
             **({"tree_reuse": True} if self.tree_reuse else {}),
             "input_channels": 5 if self._five_channel else 6,
             "komi_observation_channel": not self._five_channel,
+            **({"referee": self._daoqi_contract} if self._daoqi_contract else {}),
         }
 
 

@@ -125,6 +125,8 @@ class BudgetGraph:
 
 
 def arena_protocol(arena, rules_by_corpus):
+    if arena.get("historical_golden_elo") is False:
+        return None
     if arena["komi"] is None or not arena["simulations_per_move"]:
         return None
     key = (arena["startset_sha256"], arena["komi"])
@@ -143,7 +145,7 @@ def arena_protocol(arena, rules_by_corpus):
 def rating_edges(catalog):
     by_corpus = defaultdict(set)
     for arena in catalog["arenas"].values():
-        if arena["rules_sha256"]:
+        if arena.get("historical_golden_elo") is not False and arena["rules_sha256"]:
             by_corpus[(arena["startset_sha256"], arena["komi"])].add(arena["rules_sha256"])
     protocols = defaultdict(list)
     for arena in sorted(catalog["arenas"].values(), key=lambda record: record["id"]):

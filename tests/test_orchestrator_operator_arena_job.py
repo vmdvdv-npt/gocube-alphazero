@@ -141,6 +141,7 @@ def test_arena_only_job_resolves_every_checkpoint_before_runtime(monkeypatch):
         {"candidate": "../../M206"},
         {"reference": "lineage/../../M204"},
         {"master_seed": -1},
+        {"referee": "unknown"},
     ],
 )
 def test_bad_arena_job_parameters_fail_before_checkpoint_resolution(
@@ -205,3 +206,23 @@ def test_cross_lineage_arena_keeps_checkpoint_references_not_copies(monkeypatch)
     assert config["reference_checkpoint"]["lineage_id"] == "reference-line"
     assert config["master_seed"] == 12345
     assert "output_dir" not in config
+
+
+def test_standalone_daoqi_pins_evaluation_code_without_changing_other_arenas(monkeypatch):
+    from gocube_golden.orchestrator_v2.production_entrypoint import _torus_profile_with_search
+    from tools.arena_profiles import get_profile
+
+    raw = _ladder()
+    raw["arenas"][0]["referee"] = "daoqi"
+    normalized = job.parse_job(raw)
+    assert job.parse_job(normalized) == normalized
+    monkeypatch.setattr(job, "resolve_checkpoint",
+                        lambda selector, **_: _node("lineage", selector.split("/")[1], 206, "a"))
+    monkeypatch.setattr(job, "resolve_execution_commit", lambda *_: "a" * 40)
+    first, second, _ = job.compile_job(raw, resolver=SimpleNamespace())["workflow"]["steps"]
+    assert first["config"]["execution_code_commit"] == "a" * 40
+    profile = _torus_profile_with_search(first["config"]["profile"], {})
+    assert get_profile(profile).referee == "daoqi"
+    assert get_profile(profile).komi == 1.5
+    assert get_profile(second["config"]["profile"]).referee == "golden"
+    assert "execution_code_commit" not in second["config"]
