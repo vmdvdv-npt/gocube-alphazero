@@ -208,11 +208,11 @@ def installed_oracle() -> str:
     return str(path)
 
 
-def prepare_oracle(komi: float, topology=TORUS_9X9) -> tuple[Path, dict[str, object]]:
+def prepare_oracle(komi: float, topology=TORUS_9X9, source=None) -> tuple[Path, dict[str, object]]:
     contract = referee_contract(komi, topology.width)
     build = Path(__file__).resolve().parents[1] / "katago_reference" / "build_oracle.sh"
     try:
-        process = subprocess.run([str(build), "--daoqi"], capture_output=True,
+        process = subprocess.run([str(build), "--daoqi", *([str(source)] if source else [])], capture_output=True,
                                  text=True, timeout=180, check=True)
         oracle = Path(process.stdout.splitlines()[-1]).resolve(strict=True)
     except (OSError, subprocess.SubprocessError, IndexError) as exc:

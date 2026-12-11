@@ -480,7 +480,12 @@ class Torus9ArenaProfile:
             selected = None
         referee_task: dict[str, object] = {}
         if self.referee == "daoqi":
-            oracle, referee = daoqi_referee.prepare_oracle(self.komi, self.topology)
+            if self.topology == TORUS_9X9:
+                oracle, referee = daoqi_referee.prepare_oracle(self.komi)
+            else:
+                oracle, referee = daoqi_referee.prepare_oracle(
+                    self.komi, self.topology, reference.options.installation / "KataGo"
+                )
             referee_task = {"daoqi_oracle": str(oracle), "referee": referee}
         tasks: list[dict[str, object]] = []
         for row in starts:

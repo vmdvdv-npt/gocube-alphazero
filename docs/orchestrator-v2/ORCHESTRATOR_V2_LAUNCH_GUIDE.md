@@ -883,7 +883,7 @@ Policy Surprise weight. This provenance does not change either sampler or Adam.
 маркера ломают contract test и блокируют новый запуск. Старые job продолжают
 исполняться на своём прежнем commit; новую инструкцию читайте вместе с этим pin.
 
-<!-- reviewed-interface-sha256: 8a6fec7d2893130a980c5c4685987187c0fde37f583680f47d1a0e017e7839ce -->
+<!-- reviewed-interface-sha256: 7ddc625c6c8e914de26e717d858b378f41146331bc10fb806c931a3ec521b4fe -->
 
 ## B64 bounded performance audit
 
