@@ -37,6 +37,7 @@ INTERFACE_PATHS = (
     "gocube_golden/torus9_selfplay.py",
     "gocube_golden/orchestrator_v2/experiment_summary.py",
     "gocube_golden/orchestrator_v2/operator_job.py",
+    "gocube_golden/orchestrator_v2/policy_target_mixture.py",
     "gocube_golden/orchestrator_v2/continuous_training.py",
     "gocube_golden/orchestrator_v2/_continuous_training_core.py",
     "gocube_golden/orchestrator_v2/production_entrypoint.py",
