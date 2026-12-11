@@ -36,18 +36,19 @@ from alphazero.envs.gocube.core import Topology
 from gocube_reference_topology import rectangular_test_topology
 
 
+DAOQI_REFERENCE_COMMIT = "38e31dd05177a3fc6668c006eca74a4c9e983811"
 KATAGO_REFERENCE_COMMIT = "f6bc4b19a1686caa2d088b56251e8c11c8be6d51"
 ROOT = Path(__file__).resolve().parents[1]
 ORACLE_BUILD = ROOT / "tools" / "katago_reference" / "build_oracle.sh"
 
 
-def oracle_path() -> str:
-    configured = os.environ.get("GOCUBE_KATAGO_ORACLE")
+def oracle_path(*, daoqi: bool = False) -> str:
+    configured = os.environ.get("GOCUBE_DAOQI_ORACLE" if daoqi else "GOCUBE_KATAGO_ORACLE")
     if configured:
         path = Path(configured)
     else:
         result = subprocess.run(
-            [os.fspath(ORACLE_BUILD)],
+            [os.fspath(ORACLE_BUILD), *(["--daoqi"] if daoqi else [])],
             cwd=ROOT,
             check=True,
             capture_output=True,
@@ -60,11 +61,13 @@ def oracle_path() -> str:
 
 
 class KatagoOracleProcess:
-    def __init__(self, *, x_size: int, y_size: int, komi: float = 0.5):
-        if float(komi) != 0.5:
-            raise ValueError("KataGo reference adapter only permits komi=0.5")
+    def __init__(self, *, x_size: int, y_size: int, komi: float = 0.5, daoqi: bool = False):
+        required_komi = 1.5 if daoqi else 0.5
+        if float(komi) != required_komi:
+            raise ValueError(f"Pinned reference adapter requires komi={required_komi}")
+        self.commit = DAOQI_REFERENCE_COMMIT if daoqi else KATAGO_REFERENCE_COMMIT
         self.process = subprocess.Popen(
-            [oracle_path()],
+            [oracle_path(daoqi=daoqi)],
             cwd=ROOT,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -72,16 +75,16 @@ class KatagoOracleProcess:
             text=True,
             bufsize=1,
         )
-        response = self.request({"op": "new", "x_size": int(x_size), "y_size": int(y_size), "komi": 0.5})
+        response = self.request({"op": "new", "x_size": int(x_size), "y_size": int(y_size), "komi": required_komi})
         self._check_commit(response)
 
     def _check_commit(self, response: dict[str, Any]) -> None:
         actual = response.get("katago_commit")
         if actual is None and isinstance(response.get("snapshot"), dict):
             actual = response["snapshot"].get("katago_commit")
-        if actual != KATAGO_REFERENCE_COMMIT:
+        if actual != self.commit:
             raise AssertionError(
-                f"KataGo reference commit mismatch: expected {KATAGO_REFERENCE_COMMIT}, got {actual!r}"
+                f"KataGo reference commit mismatch: expected {self.commit}, got {actual!r}"
             )
 
     def request(self, command: dict[str, Any]) -> dict[str, Any]:

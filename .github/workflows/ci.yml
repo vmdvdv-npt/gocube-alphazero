@@ -45,6 +45,11 @@ jobs:
       - name: Run Golden regression suite
         run: python -m pytest -q -m "not katago_reference"
 
+      - name: Run the pinned Daoqi Torus9 rule differential
+        run: |
+          tools/katago_reference/build_oracle.sh --daoqi
+          python -m pytest -q tests/test_daoqi_rules.py
+
       - name: Verify current Golden entrypoints
         run: |
           python - <<'PY'

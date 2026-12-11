@@ -3,8 +3,21 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 SHA="f6bc4b19a1686caa2d088b56251e8c11c8be6d51"
-SOURCE="$("$ROOT/tools/katago_reference/ensure_pinned_source.sh")"
-BUILD="$ROOT/.cache/katago-reference/build-$SHA"
+DEFINES=()
+case "${1:-}" in
+  "")
+    SOURCE="$("$ROOT/tools/katago_reference/ensure_pinned_source.sh")"
+    BUILD="$ROOT/.cache/katago-reference/build-$SHA"
+    ;;
+  --daoqi)
+    SHA="38e31dd05177a3fc6668c006eca74a4c9e983811"
+    "$ROOT/tools/daoqi/install.sh" --source-only
+    SOURCE="$ROOT/external/daoqi/KataGo"
+    BUILD="$ROOT/external/daoqi/build/oracle-$SHA"
+    DEFINES+=("-DDAOQI_TORUS_REFERENCE")
+    ;;
+  *) echo "Usage: $0 [--daoqi]" >&2; exit 2;;
+esac
 ORACLE="$BUILD/katago-rule-oracle"
 
 if [[ -x "$ORACLE" && "$ORACLE" -nt "$ROOT/tools/katago_reference/oracle.cpp" && "$ORACLE" -nt "$0" ]]; then
@@ -18,7 +31,7 @@ mkdir -p "$BUILD"
 
 # Use only build tools and libraries already installed on the machine.  This
 # intentionally does not invoke sudo, apt, or any system package manager.
-if command -v make >/dev/null 2>&1 && [[ -f "$SOURCE/Makefile" ]]; then
+if [[ ${1:-} != --daoqi ]] && command -v make >/dev/null 2>&1 && [[ -f "$SOURCE/Makefile" ]]; then
   make -C "$SOURCE" -j2 kata 2>/dev/null || true
 fi
 
@@ -43,7 +56,7 @@ CORE_SOURCES=(
   "$SOURCE"/cpp/core/timer.cpp
 )
 
-g++ -std=c++17 -O2 -pthread -DNO_GIT_REVISION=1 \
+g++ -std=c++17 -O2 -pthread -DNO_GIT_REVISION=1 "${DEFINES[@]}" \
   -I"$SOURCE/cpp" -I"$SOURCE/cpp/external" \
   "$ROOT/tools/katago_reference/oracle.cpp" \
   "${CORE_SOURCES[@]}" \
@@ -52,7 +65,7 @@ g++ -std=c++17 -O2 -pthread -DNO_GIT_REVISION=1 \
   "$SOURCE"/cpp/game/boardhistory.cpp \
   -o "$ORACLE" \
   2>"$BUILD/build.log" || {
-    echo "Unable to build the pinned KataGo rule-only oracle with installed tools." >&2
+    echo "Unable to build the pinned rule-only oracle with installed tools." >&2
     echo "See $BUILD/build.log; no system dependency was installed." >&2
     exit 4
   }
