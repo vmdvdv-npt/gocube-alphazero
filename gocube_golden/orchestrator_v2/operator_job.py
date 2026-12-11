@@ -456,7 +456,7 @@ def _adaptation_replay(root, meta):
     }
 
 
-def _effective(base, training, arena, self_play=None, offline=None, *, daoqi=False):
+def _effective(base, training, arena, self_play=None, offline=None, *, daoqi):
     cfg = copy.deepcopy(base)
     # A new job defaults to fixed even when its parent used PCR.
     cfg['self_play'].pop('pcr', None)

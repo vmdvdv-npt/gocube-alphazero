@@ -5,13 +5,18 @@ import json
 from pathlib import Path
 from typing import Iterable
 
+from .torus9_monolith import Torus9SelfPlayGameRecord
+
 
 class _Torus9SelfPlayJSONEncoder(json.JSONEncoder):
     """Encode frozen self-play dataclasses without ``asdict`` deep copies."""
 
     def default(self, value: object) -> object:
         if is_dataclass(value) and not isinstance(value, type):
-            return {field.name: getattr(value, field.name) for field in fields(value)}
+            payload = {field.name: getattr(value, field.name) for field in fields(value)}
+            if isinstance(value, Torus9SelfPlayGameRecord) and value.referee is None:
+                del payload["referee"], payload["formal_area"]
+            return payload
         return super().default(value)
 
 
