@@ -13,9 +13,7 @@ using nlohmann::json;
 
 #ifdef DAOQI_TORUS_REFERENCE
 static constexpr const char* PINNED_COMMIT = "38e31dd05177a3fc6668c006eca74a4c9e983811";
-static constexpr float KOMI = 1.5f;
-static const Rules RULES(Rules::KO_POSITIONAL, Rules::SCORING_AREA, Rules::TAX_NONE,
-                         false, false, Rules::WHB_ZERO, false, KOMI);
+static constexpr const char* REFEREE_PROTOCOL = "daoqi-torus9-score-trace-v1";
 #else
 static constexpr const char* PINNED_COMMIT = "f6bc4b19a1686caa2d088b56251e8c11c8be6d51";
 static constexpr float KOMI = 0.5f;
@@ -33,14 +31,17 @@ struct OracleGame {
   OracleGame(int x, int y, float komi)
     : xSize(x), ySize(y), board(x, y),
 #ifdef DAOQI_TORUS_REFERENCE
-      history(board, P_BLACK, RULES, 0) {
+      history(board, P_BLACK, Rules(Rules::KO_POSITIONAL, Rules::SCORING_AREA, Rules::TAX_NONE,
+                                     false, false, Rules::WHB_ZERO, false, komi), 0) {
     if(x != 9 || y != 9)
       throw std::runtime_error("Daoqi rule oracle requires 9x9");
+    if(komi != 0.5f && komi != 1.5f && komi != 2.5f && komi != 3.5f && komi != 4.5f)
+      throw std::runtime_error("Unsupported Daoqi Torus9 komi");
 #else
       history(board, P_BLACK, RULES, 0, BoardHistoryModes()) {
-#endif
     if(komi != KOMI)
       throw std::runtime_error("Wrong komi for pinned rule oracle");
+#endif
   }
 
   Loc point(int x, int y) const {
@@ -177,6 +178,37 @@ struct OracleGame {
     return result;
   }
 
+#ifdef DAOQI_TORUS_REFERENCE
+  json scoreTrace(const json& actions) {
+    if(!actions.is_array())
+      throw std::runtime_error("Trace must be an array of point indices or PASS");
+    for(const auto& action : actions) {
+      if(history.isGameFinished || history.isNoResult)
+        throw std::runtime_error("Trace continues after terminal");
+      Loc loc;
+      if(action == "PASS")
+        loc = Board::PASS_LOC;
+      else if(action.is_number_integer() && action >= 0 && action < xSize*ySize) {
+        int index = action.get<int>();
+        loc = point(index % xSize, index / xSize);
+      }
+      else
+        throw std::runtime_error("Invalid trace action");
+      if(!history.isLegal(board, loc, nextPlayer))
+        throw std::runtime_error("Illegal trace move at ply " + std::to_string(history.moveHistory.size() + 1));
+      history.makeBoardMoveAssumeLegal(board, loc, nextPlayer, nullptr);
+      nextPlayer = getOpp(nextPlayer);
+    }
+    if(!history.isGameFinished || !history.isScored || history.isNoResult ||
+       history.consecutiveEndingPasses != 2)
+      throw std::runtime_error("Trace did not finish with two passes");
+    json result = snapshot();
+    result["protocol"] = REFEREE_PROTOCOL;
+    result["rules"] = history.rules.toJson();
+    return result;
+  }
+#endif
+
   json play(const json& move) {
     Loc loc = Board::PASS_LOC;
     if(move.is_array())
@@ -210,6 +242,11 @@ int main() {
           float komi = command.at("komi").get<float>();
           game = std::make_unique<OracleGame>(x, y, komi);
           std::cout << game->snapshot().dump() << std::endl;
+#ifdef DAOQI_TORUS_REFERENCE
+        } else if(op == "score_trace") {
+          OracleGame scoringGame(9, 9, command.at("komi").get<float>());
+          std::cout << scoringGame.scoreTrace(command.at("actions")).dump() << std::endl;
+#endif
         } else if(op == "setup") {
           if(!game)
             throw std::runtime_error("setup requires new first");

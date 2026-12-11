@@ -188,6 +188,10 @@ def arena_directory(path: Path | None, owner, index, evidence: dict | None = Non
         "reported_status": status, "issues": sorted(issues), "simulations_per_move": simulations_per_move,
         "komi": komi, "rules": rules_id, "rules_sha256": rules_sha,
         "search": search, "contract": contract_sha, "profile": profile, "pairs": pairs,
+        **({"historical_golden_elo": False} if (
+            summary.get("historical_golden_elo") is False or manifest.get("historical_golden_elo") is False
+            or profile and "referee=daoqi" in profile.split("|")
+        ) else {}),
         "declared_pairs": summary.get("pairs_declared"), "seed": first(identity.get("master_seed"), manifest.get("master_seed")),
         "startset": start_id, "startset_sha256": start, "execution_commit": commit,
         "metrics": budget, "sources": sorted(set(sources)),

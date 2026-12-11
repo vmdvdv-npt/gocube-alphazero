@@ -11,6 +11,9 @@ case "${1:-}" in
     ;;
   --daoqi)
     SHA="38e31dd05177a3fc6668c006eca74a4c9e983811"
+    mkdir -p "$ROOT/external/daoqi"
+    exec 9>"$ROOT/external/daoqi/oracle-build.lock"
+    flock 9
     "$ROOT/tools/daoqi/install.sh" --source-only
     SOURCE="$ROOT/external/daoqi/KataGo"
     BUILD="$ROOT/external/daoqi/build/oracle-$SHA"
@@ -56,6 +59,8 @@ CORE_SOURCES=(
   "$SOURCE"/cpp/core/timer.cpp
 )
 
+TEMP_ORACLE="$(mktemp "$BUILD/.katago-rule-oracle.XXXXXX")"
+trap 'rm -f "$TEMP_ORACLE"' EXIT
 g++ -std=c++17 -O2 -pthread -DNO_GIT_REVISION=1 "${DEFINES[@]}" \
   -I"$SOURCE/cpp" -I"$SOURCE/cpp/external" \
   "$ROOT/tools/katago_reference/oracle.cpp" \
@@ -63,10 +68,12 @@ g++ -std=c++17 -O2 -pthread -DNO_GIT_REVISION=1 "${DEFINES[@]}" \
   "$SOURCE"/cpp/game/board.cpp \
   "$SOURCE"/cpp/game/rules.cpp \
   "$SOURCE"/cpp/game/boardhistory.cpp \
-  -o "$ORACLE" \
+  -o "$TEMP_ORACLE" \
   2>"$BUILD/build.log" || {
     echo "Unable to build the pinned rule-only oracle with installed tools." >&2
     echo "See $BUILD/build.log; no system dependency was installed." >&2
     exit 4
   }
+chmod +x "$TEMP_ORACLE"
+mv "$TEMP_ORACLE" "$ORACLE"
 printf '%s\n' "$ORACLE"

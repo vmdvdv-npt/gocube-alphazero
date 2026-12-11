@@ -31,6 +31,7 @@ class _RunOwnedTorus9ProfileMixin(_RunOwnedExecutionMixin):
         watchdog: int = 500,
         five_channel: bool = False,
         tree_reuse: bool = False,
+        referee: str = "golden",
     ) -> None:
         if isinstance(komi, bool) or not isinstance(komi, (int, float)) or not math.isfinite(float(komi)):
             raise ValueError("Torus9 Arena komi must be a finite number")
@@ -51,6 +52,7 @@ class _RunOwnedTorus9ProfileMixin(_RunOwnedExecutionMixin):
         if type(tree_reuse) is not bool:
             raise ValueError("Torus9 Arena tree_reuse must be a boolean")
         self.tree_reuse = tree_reuse
+        self._configure_referee(referee)
         self.watchdog = int(watchdog)
         self._five_channel = bool(five_channel)
         self.observation_shape = (5 if self._five_channel else 6, TORUS9_POINT_COUNT)
@@ -66,6 +68,7 @@ def _torus_profile(
     five_channel: bool = False,
     tree_reuse: bool = False,
     profile_id: str = "torus9",
+    referee: str = "golden",
 ) -> ArenaProfile:
     from tools.arena_profiles.torus9 import Torus9ArenaProfile
 
@@ -81,6 +84,7 @@ def _torus_profile(
         watchdog=watchdog,
         five_channel=five_channel,
         tree_reuse=tree_reuse,
+        referee=referee,
     )
 
 
@@ -100,7 +104,7 @@ def _profiles() -> dict[str, ArenaProfile]:
     return {profile.profile_id: profile}
 
 
-def _parse_torus_fields(value: str) -> tuple[float, int, float, float, int, bool, bool]:
+def _parse_torus_fields(value: str) -> tuple[float, int, float, float, int, bool, bool, str]:
     fields = value.split("|")
     komi = 0.5
     simulations = 64
@@ -109,6 +113,7 @@ def _parse_torus_fields(value: str) -> tuple[float, int, float, float, int, bool
     watchdog = 500
     five_channel = False
     tree_reuse = False
+    referee = "golden"
     if value.startswith("torus9-komi-calibration|"):
         try:
             komi = float(fields[1])
@@ -134,19 +139,23 @@ def _parse_torus_fields(value: str) -> tuple[float, int, float, float, int, bool
                 if raw_reuse not in {"true", "false"}:
                     raise ValueError("tree_reuse must be true or false")
                 tree_reuse = raw_reuse == "true"
+            elif field == "referee=daoqi":
+                if referee != "golden":
+                    raise ValueError("duplicate referee field")
+                referee = "daoqi"
             elif field.startswith("watchdog=") or field.startswith("technical_move_limit="):
                 watchdog = int(field.split("=", 1)[1])
             elif field:
                 raise ValueError(f"unknown Torus9 profile field {field!r}")
     except ValueError as exc:
         raise ValueError(f"Malformed Torus9 profile {value!r}") from exc
-    return komi, simulations, cpuct, fpu, watchdog, five_channel, tree_reuse
+    return komi, simulations, cpuct, fpu, watchdog, five_channel, tree_reuse, referee
 
 
 def get_profile(profile_id: str) -> ArenaProfile:
     value = str(profile_id)
     if value.startswith("torus9-komi-calibration|") or value.startswith("torus9|"):
-        komi, simulations, cpuct, fpu, watchdog, five_channel, tree_reuse = _parse_torus_fields(value)
+        komi, simulations, cpuct, fpu, watchdog, five_channel, tree_reuse, referee = _parse_torus_fields(value)
         return _torus_profile(
             komi=komi,
             profile_id=value,
@@ -156,6 +165,7 @@ def get_profile(profile_id: str) -> ArenaProfile:
             watchdog=watchdog,
             five_channel=five_channel,
             tree_reuse=tree_reuse,
+            referee=referee,
         )
     if value.startswith("cube-v2|"):
         return _cube_profile(value)

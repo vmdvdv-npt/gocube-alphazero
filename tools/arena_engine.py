@@ -2073,6 +2073,7 @@ def run_arena(
         "summary": str(output_dir / "summary.json"),
         "games": str(output_dir / "games.jsonl"),
         "performance_status": telemetry["performance_status"],
+        **({"referee": summary["referee"], "historical_golden_elo": False} if "referee" in summary else {}),
     }
     _write_json(output_dir / "manifest.json", manifest)
 

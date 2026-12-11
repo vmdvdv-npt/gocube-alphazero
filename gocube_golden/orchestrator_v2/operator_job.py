@@ -19,6 +19,7 @@ from ..torus9_pcr import resolve_search_mode
 from ..torus9_five_channel_training import SCHEMA as DRIVER, validate_config
 from .continuous_training import ContinuousTrainingConfig
 from .experiment_plan import ExperimentConfig
+from .immutable_runtime import resolve_execution_commit
 from .workflow import WorkflowSpec
 
 SCHEMA = "gocube-operator-job-v1"
@@ -115,7 +116,7 @@ def _arena_runs(value, *, defaults):
         raise ValueError("arenas must be a list")
     normalized = []
     names = set()
-    allowed = {"id", "candidate", "reference", "games", "mcts_simulations", "master_seed", "tree_reuse"}
+    allowed = {"id", "candidate", "reference", "games", "mcts_simulations", "master_seed", "tree_reuse", "referee"}
     for index, raw_item in enumerate(value):
         item = _object(raw_item, allowed, f"arenas[{index}]")
         arena_id = _name(item.get("id"), f"arenas[{index}].id")
@@ -137,6 +138,9 @@ def _arena_runs(value, *, defaults):
             minimum=0,
         )
         reuse = _tree_reuse(item.get("tree_reuse", defaults.get("tree_reuse", False)), f"arenas[{index}].tree_reuse")
+        referee = item.get("referee", "golden")
+        if referee not in ("golden", "daoqi"):
+            raise ValueError(f"arenas[{index}].referee must be golden or daoqi")
         normalized.append(
             {
                 "id": arena_id,
@@ -145,6 +149,7 @@ def _arena_runs(value, *, defaults):
                 "games": games,
                 "mcts_simulations": simulations,
                 "master_seed": seed,
+                **({"referee": "daoqi"} if referee == "daoqi" else {}),
                 **({"tree_reuse": reuse} if "tree_reuse" in item or "tree_reuse" in defaults else {}),
             }
         )
@@ -548,11 +553,12 @@ def _arena_step(job, item, candidate, reference, previous):
         **({"tree_reuse": item["tree_reuse"]} if "tree_reuse" in item else {}),
     }
     step_id = "arena-" + item["id"]
+    profile = _arena_profile(arena)
     config = {
         "candidate_checkpoint": candidate.ref.to_dict(),
         "reference_checkpoint": reference.ref.to_dict(),
         "arena_config": _arena_execution(arena),
-        "profile": _arena_profile(arena),
+        "profile": profile,
         "master_seed": item["master_seed"],
         "candidate_label": candidate.ref.checkpoint_id,
         "reference_label": reference.ref.checkpoint_id,
@@ -566,6 +572,11 @@ def _arena_step(job, item, candidate, reference, previous):
             "arena_id": item["id"],
         },
     }
+    if item.get("referee") == "daoqi":
+        config["profile"] = profile + "|referee=daoqi"
+        # The new Arena implementation can use older checkpoints without moving
+        # either checkpoint owner's immutable execution pin.
+        config["execution_code_commit"] = resolve_execution_commit(Path(__file__).resolve().parents[2], "HEAD")
     return {
         "step_id": step_id,
         "action": "arena",

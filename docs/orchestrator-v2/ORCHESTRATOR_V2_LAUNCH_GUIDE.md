@@ -407,6 +407,55 @@ winner_selection заменяет parent, запрещает A/B и требуе
 `arenas` принимает id, candidate, reference, games, mcts_simulations, master_seed,
 tree_reuse; winner_selection — те же поля без id. Default master_seed=2026092902.
 
+### Судья Дао-ци для отдельной Torus9 Arena
+
+Добавьте `"referee": "daoqi"` в элемент `arenas`. Если поле опущено или имеет
+значение `"golden"`, используется обычное судейство Golden. Параметр доступен для
+отдельных сравнений. Поля `arena` и `winner_selection` используют Golden.
+
+```json
+{
+  "schema": "gocube-operator-job-v1",
+  "run_id": "torus9-daoqi-referee-example",
+  "arenas": [{
+    "id": "paired",
+    "candidate": "branch-a/M260",
+    "reference": "branch-b/M260",
+    "games": 64,
+    "mcts_simulations": 64,
+    "referee": "daoqi"
+  }]
+}
+```
+
+Сохраните JSON как `/tmp/daoqi-arena.json`, подставьте зарегистрированные
+чекпойнты Torus9 5CH и укажите фактический корень `runs`:
+
+```bash
+V2=gocube_golden.orchestrator_v2.production_entrypoint
+.venv/bin/python -m "$V2" job /tmp/daoqi-arena.json --runs-root "$RUNS_ROOT" --check
+.venv/bin/python -m "$V2" job /tmp/daoqi-arena.json --runs-root "$RUNS_ROOT"
+```
+
+Для этого сравнения фиксируется Git-ревизия команды `job`, которая поддерживает
+судью. Checkpoint-ссылки сохраняют исходные ревизии своих lineage. При первом
+запуске дочерняя Arena собирает model-free oracle из Daoqi KataGo
+`38e31dd05177a3fc6668c006eca74a4c9e983811` в `external/daoqi/` своего
+checkout. Нужны Git, `flock`, G++ и доступ к репозиторию исходников.
+
+GoCube строго проверяет историю и каждый ход. После двух пассов один общий
+судья Дао-ци пересчитывает полную историю, сверяет доску и назначает результат
+при коми 1.5. При сбое oracle партия получает технический статус
+`ERROR_REFEREE` без счёта. Лимит ходов тоже остаётся техническим завершением.
+Манифест, сводка и записи партий содержат имя **Дао-ци (Daoqi)**, версию и
+параметры судьи, исходный commit и SHA-256 oracle. Эти результаты исключены из
+исторического Golden Elo.
+
+Оба участника этого входа загружаются из зарегистрированных GoCube checkpoint.
+Эта настройка подключает судью. Подключение игрока Daoqi требует отдельного
+адаптера ходов. Внутренняя оценка терминальных узлов поиска GoCube по-прежнему
+использует Golden.
+
 ## Возобновление, мониторинг и остановка
 
 Для одиночного ordinary training job (конечного или непрерывного), созданного на
@@ -656,7 +705,7 @@ Telegram config сохраняется как стандартный `BLOCKED_CO
 маркера ломают contract test и блокируют новый запуск. Старые job продолжают
 исполняться на своём прежнем commit; новую инструкцию читайте вместе с этим pin.
 
-<!-- reviewed-interface-sha256: 21d465b261dfbcb1e18038cea4213cfe5f7f5ccf3319113ef351b8de5e6537af -->
+<!-- reviewed-interface-sha256: 7c976cc55f72308ed25581d35dc64a7d555a9fe2143e86883bfa3ad82494f594 -->
 
 ## B64 bounded performance audit
 
