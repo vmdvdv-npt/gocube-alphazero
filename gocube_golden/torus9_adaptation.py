@@ -348,7 +348,9 @@ def validate_game(g, *, contract=None, board=TORUS9):
 
     # Both referees use area. Counting the owned points enforces the exact
     # [-points, points] lattice before komi, including legitimate |score| > 1.
-    area = (g['ownership'] == 0).sum(1) - (g['ownership'] == 1).sum(1)
+    # Encode own/opponent/neutral as +1/-1/0 so changing color preserves neutral points.
+    ownership = (g['ownership'] == 0).float() - (g['ownership'] == 1).float()
+    area = ownership.sum(1)
     color = side[:, 0].double()
     margin = area.double() - color * board.komi
     if not torch.equal(g['score'], (margin / board.score_scale).float()):
@@ -358,6 +360,9 @@ def validate_game(g, *, contract=None, board=TORUS9):
     black_margin = color * margin
     if not (black_margin == black_margin[0]).all():
         raise ValueError('Inconsistent terminal score within game')
+    black_ownership = ownership * side
+    if not (black_ownership == black_ownership[0]).all():
+        raise ValueError('Inconsistent terminal ownership within game')
 
 
 def activation(name):

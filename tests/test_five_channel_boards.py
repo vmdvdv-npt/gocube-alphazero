@@ -265,3 +265,13 @@ def test_replay_corruption(size):
     draw = replace(board, komi=0.)
     validate_game(dict(game, contract=draw.target_fingerprint(), ownership=torch.full_like(game["ownership"], 2),
                        z=torch.tensor([[0., 1., 0.]] * 2), score=torch.zeros(2)), board=draw)
+
+    # Same final map from opposite perspectives, with all other points neutral.
+    ownership = torch.full_like(game["ownership"], 2)
+    ownership[:, :2] = torch.tensor([[0, 1], [1, 0]])
+    mixed = dict(game, ownership=ownership,
+                 score=torch.tensor([-board.komi, board.komi]) / board.score_scale)
+    validate_game(mixed, board=board)
+    ownership[1, :2] = ownership[1, :2].flip(0)  # preserves area, score and WDL
+    with pytest.raises(ValueError, match="Inconsistent terminal ownership"):
+        validate_game(mixed, board=board)
