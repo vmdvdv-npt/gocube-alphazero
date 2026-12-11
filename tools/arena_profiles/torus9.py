@@ -7,6 +7,7 @@ inference mechanics are shared with every Arena topology.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import partial
 import json
 import math
 import os
@@ -577,7 +578,9 @@ class Torus9ArenaProfile:
             ),
             apply_search_result=apply_search_result,
             mark_search_error=mark_search_error,
-            finish_record=lambda game: _finish_game(game, referee=self.referee),
+            finish_record=(
+                partial(_finish_game, referee="daoqi") if self.referee == "daoqi" else _finish_game
+            ),
         )
         # SequentialPUCTSession is owned by this common cooperative path.
         run_cooperative_arena_worker(
