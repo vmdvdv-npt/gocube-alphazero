@@ -1,5 +1,6 @@
 """Zero-shot M313 evaluation. Only the graph buffers depend on board size."""
 import random
+from statistics import mean
 
 import torch
 
@@ -34,6 +35,12 @@ class TransferredNet(Torus9M137FiveChannelGraphNet):
             raise ValueError("Zero-shot parameter mismatch")
         return model.eval().requires_grad_(False)
 
+    @property
+    def architecture_config(self):
+        return {**super().architecture_config, "point_count": 256,
+                "topology_fingerprint": TORUS_16X16.fingerprint,
+                "heads": {"policy": [257], "value": [3], "ownership": [256, 3], "score": [1]}}
+
     def project_input(self, observation):
         if observation.ndim == 2:
             observation = observation.unsqueeze(0)
@@ -55,8 +62,10 @@ class TransferredNet(Torus9M137FiveChannelGraphNet):
         return torch.cat((self.point_policy(nodes).squeeze(-1), self.pass_policy(pooled)), 1), self.value_head(pooled)
 
 
-def starts(master_seed, pairs, **kwargs):
+def starts(master_seed, pairs, *, komi=1.5, offset_pairs=0):
     """Interleave eight uniform legal non-pass strata, two through sixteen plies."""
+    if komi != 1.5 or offset_pairs:
+        raise ValueError("Torus16 requires komi 1.5 and the complete generated corpus")
     seen = set()
     indices = [0] * 8
     for pair in range(pairs):
@@ -89,6 +98,12 @@ class Torus16ArenaProfile(Torus9ArenaProfile):
         super().__init__(profile_id="torus16", komi=1.5, five_channel=True, watchdog=3160, referee="daoqi")
         self.observation_shape = (5, 256)
         self._daoqi_contract = daoqi_referee.referee_contract(1.5, 16)
+
+    def build_tasks(self, **kwargs):
+        workload = kwargs.get("workload") or {}
+        if any(key in workload for key in ("startset_path", "pair_indices", "game_ids")):
+            raise ValueError("Torus16 requires complete generated pairs")
+        return super().build_tasks(**kwargs)
 
     def load_identity(self, path):
         identity = super().load_identity(path)
@@ -123,4 +138,11 @@ class Torus16ArenaProfile(Torus9ArenaProfile):
         summary = super().summarize(records, **kwargs)
         summary["arena_contract_fingerprint"] = sha256_fingerprint(self.scientific_contract(
             ArenaExecutionConfig(games=len(records))))
+        valid = [row for row in records if row["technical_termination"] is None]
+        summary["mean_margin_m313"] = mean(
+            row["margin_black"] * (1 if row["candidate_black"] else -1) for row in valid
+        ) if valid else None
+        summary["golden_margin_disagreements"] = sum(
+            row["margin_black"] != row["golden_rescore_margin_black"] for row in valid
+        )
         return summary

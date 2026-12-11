@@ -625,6 +625,11 @@ class Torus9ArenaProfile:
             )
             game.error = f"{type(exc).__name__}: {exc}"
 
+        def apply_search_result(game, result):
+            # Fresh trees give one root edge visit per completed simulation.
+            completed = sum(result.root_visits) if self.profile_id == "torus16" else None
+            return apply_action_result(game, result.action, simulations=completed)
+
         callbacks = CooperativeArenaCallbacks(
             search_settings=SearchSettings(
                 simulations=self.simulations,
@@ -650,7 +655,7 @@ class Torus9ArenaProfile:
                 if self._five_channel
                 else self._build_six_channel_observation
             ),
-            apply_search_result=lambda game, result: apply_action_result(game, result.action, simulations=result.simulations),
+            apply_search_result=apply_search_result,
             external_history=external_history,
             apply_external_action=apply_action_result,
             mark_search_error=mark_search_error,

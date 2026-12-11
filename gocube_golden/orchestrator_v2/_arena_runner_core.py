@@ -108,8 +108,11 @@ class ArenaRunRequest:
         if not isinstance(self.reference, (ResolvedCheckpointNode, DaoqiPlayer)):
             raise TypeError("reference must be a resolved checkpoint or pinned external player")
         if self.profile == "torus16":
+            from tools.arena_profiles.torus16 import M313
             if (not isinstance(self.reference, DaoqiPlayer) or self.reference.topology != "torus16"
-                    or self.candidate.topology != "torus9"):
+                    or self.candidate.topology != "torus9" or self.candidate.ref.sha256 != M313
+                    or self.reference.options.visits != 64 or self.reference.options.precision != "fp32"
+                    or self.scientific_contract is not None):
                 raise ValueError("Torus16 requires a Torus9 source and Daoqi16")
         elif self.candidate.topology != self.reference.topology:
             raise ValueError("Arena players must share topology")
