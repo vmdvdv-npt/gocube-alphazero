@@ -104,16 +104,17 @@ def archived_lineage_dir(topology: str, lineage_id: str) -> Path:
     return lineage_dir(topology, lineage_id, state=ARCHIVE)
 
 
-def evaluation_dir(topology: str, evaluation_id: str) -> Path:
-    return topology_root(topology) / EVALUATIONS / _safe_component(
+def evaluation_dir(topology: str, evaluation_id: str, *, runs_root: Path | None = None) -> Path:
+    return evaluations_root(topology, runs_root=runs_root) / _safe_component(
         evaluation_id,
         label="evaluation id",
     )
 
 
-def evaluations_root(topology: str) -> Path:
+def evaluations_root(topology: str, *, runs_root: Path | None = None) -> Path:
     """Return the only parent under which evaluation outputs may be stored."""
-    return topology_root(topology) / EVALUATIONS
+    root = topology_root(topology) if runs_root is None else runs_root / _safe_component(topology, label="topology")
+    return root / EVALUATIONS
 
 
 def evaluation_id_for_comparison(

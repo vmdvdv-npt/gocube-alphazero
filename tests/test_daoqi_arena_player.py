@@ -145,3 +145,50 @@ def test_async_transport_routes_out_of_order_replies_and_times_out(tmp_path):
             await client._request("next", actions)
 
     asyncio.run(exercise())
+
+
+def test_cooperative_worker_records_an_illegal_daoqi_move_as_technical():
+    from queue import Queue
+    from threading import Event, Thread
+
+    import torch
+
+    from gocube_golden.rules import apply_action
+    from gocube_golden.state import initial_state
+    from gocube_golden.topology import TORUS_9X9
+    from gocube_golden.torus9 import torus9_state_identity
+    from tools.arena_profiles.torus9 import Torus9ArenaProfile
+
+    state = apply_action(initial_state(topology=TORUS_9X9, komi=1.5), 0).after
+    tasks, requests, responses = Queue(), Queue(), Queue()
+    tasks.put({
+        "run_id": "run", "comparison": "comparison", "pair_id": "pair", "game_id": "game",
+        "start_id": "start", "worker_id": 0, "state": torus9_state_identity(state), "trace": [0],
+        "candidate_black": True, "candidate_hash": "candidate", "reference_hash": "external",
+        "external_reference": True, "referee": {"id": "daoqi"}, "komi": 1.5, "game_seed": 42,
+    })
+    start = Event()
+    start.set()
+    profile = Torus9ArenaProfile(komi=1.5, referee="daoqi", five_channel=True)
+    worker = Thread(target=profile.worker_main, daemon=True, args=(
+        0, tasks, 1, 0.0, "candidate", "external",
+        torch.empty((1, 5, 81)), torch.empty((1, 82)), torch.empty((1, 3)),
+        requests, [responses], start,
+    ))
+    worker.start()
+
+    while (message := requests.get(timeout=10))["kind"] != "external_search":
+        assert message["kind"] in {"ready", "activity"}
+    assert message.pop("history") == [0]
+    responses.put({**message, "action": 0, "visits": 64})
+    while (message := requests.get(timeout=10))["kind"] != "done":
+        assert message["kind"] == "activity"
+    row, = message["records"]
+    assert row["technical_termination"] == "ERROR_ILLEGAL_PLAYER_ACTION"
+    assert row["mapped_result"] is None
+    assert row["action_trace"] == [{
+        "ply": 1, "side_to_move": "WHITE", "player": "reference",
+        "action": 0, "visits": 64, "legal": False, "error": row["error"],
+    }]
+    worker.join(timeout=2)
+    assert not worker.is_alive()

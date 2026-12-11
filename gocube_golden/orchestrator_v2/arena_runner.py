@@ -140,6 +140,9 @@ class ArenaRunner(_core.ArenaRunner):
         scientific = dict(request.scientific_contract or {})
         simulations = getattr(profile, "simulations", scientific.get("simulations"))
         komi = getattr(profile, "komi", scientific.get("komi"))
+        reference_path = (
+            request.reference.path if isinstance(request.reference, DaoqiPlayer) else request.reference.ref.path
+        )
         event = OperatorEvent.create(
             EventType.ARENA_STARTED,
             topology=request.candidate.topology,
@@ -163,7 +166,7 @@ class ArenaRunner(_core.ArenaRunner):
                 "batch_cap": int(request.config.inference_batch_rows),
                 "wait_ms": float(request.config.inference_batch_wait_ms),
             },
-            evidence_refs=[{"ref": str(request.candidate.ref.path), "kind": "candidate"}, {"ref": str(request.reference.path), "kind": "reference"}],
+            evidence_refs=[{"ref": str(request.candidate.ref.path), "kind": "candidate"}, {"ref": str(reference_path), "kind": "reference"}],
             producer_version="orchestrator-v2",
             execution_code_commit=request.execution_code_commit,
             identity={"evaluation_identity": self._identity(request).to_dict(), "phase": "started"},
@@ -186,6 +189,8 @@ class ArenaRunner(_core.ArenaRunner):
         }
         candidate = request.candidate_label or request.candidate.checkpoint_id
         reference = request.reference_name
+        report_name = "summary.json" if isinstance(request.reference, DaoqiPlayer) else "result.json"
+        report = result.output_dir / report_name
         event = OperatorEvent.create(
             EventType.ARENA_COMPLETED,
             topology=request.candidate.topology,
@@ -201,13 +206,13 @@ class ArenaRunner(_core.ArenaRunner):
                 "reference_lineage": request.reference_lineage,
                 "wld": list(result.wld),
                 "validity": result.validity,
-                "evaluation_report": str(result.output_dir / "result.json"),
+                "evaluation_report": str(report),
                 **safe_summary,
                 **({"simulations": result.identity.scientific_contract["simulations"],
                     **self._external_event_fields(request)} if isinstance(request.reference, DaoqiPlayer) else {}),
             },
             evidence_refs=[
-                {"ref": str(result.output_dir / "result.json"), "kind": "arena-result", "evaluation_fingerprint": result.evaluation_fingerprint},
+                {"ref": str(report), "kind": "arena-result", "evaluation_fingerprint": result.evaluation_fingerprint},
                 {"ref": str(result.output_dir / "provenance.json"), "kind": "provenance"},
             ],
             producer_version="orchestrator-v2",

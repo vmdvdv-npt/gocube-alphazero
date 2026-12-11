@@ -141,10 +141,13 @@ def _external_startset(value, *, seed, games):
     ):
         raise ValueError("external Arena startset.pair_indices must be unique nonnegative integers")
     raw = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, Mapping) or not isinstance(raw.get("fingerprint"), str):
+        raise ValueError("external Arena startset requires a declared fingerprint")
     starts = _load_frozen_starts(
         path, master_seed=seed, pair_indices=indices, expected_fingerprint=raw["fingerprint"], komi=1.5,
     )
-    if len(starts) != games // 2 or len({row["start_id"] for row in starts}) != len(starts):
+    if (len(starts) != games // 2 or len({row.get("start_id") for row in starts}) != len(starts)
+            or len({row.get("pair_id") or row.get("start_id") for row in starts}) != len(starts)):
         raise ValueError("external Arena startset must contain one distinct start per color-swapped pair")
     reference = {"id": "torus9-frozen-startset-v1", "fingerprint": raw["fingerprint"],
                  "artifact": {"path": path.name, "sha256": file_sha256(path)}}

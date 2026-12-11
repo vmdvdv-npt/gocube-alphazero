@@ -24,6 +24,7 @@ from typing import Any, Callable, Mapping, Protocol, Sequence
 
 import torch
 
+from gocube_golden.provenance import file_sha256, sha256_fingerprint
 from tools.arena_daoqi import DaoqiAnalysis, DaoqiPlayer
 
 _MODULE_IMPORT_STARTED_AT = time.perf_counter()
@@ -2024,9 +2025,21 @@ def run_arena(
         "healthy_minimum": mean_batch_policy["healthy_minimum"],
     }
 
+    startset_artifact = {}
     if external_player is not None:
         from tools.arena_profiles.daoqi_report import external_report
 
+        startset = {
+            "schema": "torus9-frozen-startset-v1",
+            "master_seed": master_seed,
+            "pairs": [
+                {"start_id": task["start_id"], "state": task["state"], "trace": task["trace"]}
+                for task in tasks if task["candidate_black"]
+            ],
+        }
+        startset_path = output_dir / "startset.json"
+        _write_json(startset_path, {**startset, "fingerprint": sha256_fingerprint(startset)})
+        startset_artifact = {"startset_artifact": {"path": str(startset_path), "sha256": file_sha256(startset_path)}}
         summary["external_player"] = external_player.to_dict()
         summary["external_comparison"] = external_report(
             records, wall_time=wall_time, simulations=profile.simulations,
@@ -2125,6 +2138,7 @@ def run_arena(
         "summary": str(output_dir / "summary.json"),
         "games": str(output_dir / "games.jsonl"),
         "performance_status": telemetry["performance_status"],
+        **startset_artifact,
         **({"referee": summary["referee"], "historical_golden_elo": False} if "referee" in summary else {}),
     }
     _write_json(output_dir / "manifest.json", manifest)

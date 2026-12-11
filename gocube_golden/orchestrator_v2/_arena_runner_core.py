@@ -18,6 +18,7 @@ import sys
 from typing import Callable, Mapping
 
 from ..arena_identity import (
+    EVALUATION_IDENTITY_HASH_PREFIX,
     evaluation_fingerprint,
     evaluation_id,
     load_reusable_evaluation,
@@ -28,6 +29,7 @@ from ..run_storage import evaluation_dir
 from .artifact_resolver import ResolvedCheckpointNode
 from .contracts import (
     ArtifactRef,
+    CheckpointRef,
     EvaluationIdentity,
     StartsetRef,
 )
@@ -131,7 +133,6 @@ class ArenaRunRequest:
                     "custom Arena output_dir must be inside the lineage arena directory"
                 ) from exc
 
-
     @property
     def reference_name(self) -> str:
         if self.reference_label:
@@ -143,7 +144,7 @@ class ArenaRunRequest:
         return self.reference.lineage_id if isinstance(self.reference, ResolvedCheckpointNode) else None
 
     @property
-    def reference_identity(self):
+    def reference_identity(self) -> CheckpointRef | Mapping[str, object]:
         return self.reference.to_dict() if isinstance(self.reference, DaoqiPlayer) else self.reference.ref
 
     @property
@@ -482,7 +483,7 @@ class ArenaRunner:
         if isinstance(request.reference, DaoqiPlayer):
             return (
                 f"{request.candidate.lineage_id}-M{request.candidate.generation:04d}"
-                f"-vs-daoqi-{fingerprint[:12]}"
+                f"-vs-daoqi-{fingerprint[:EVALUATION_IDENTITY_HASH_PREFIX]}"
             )
         return evaluation_id(
             candidate_lineage_id=request.candidate.lineage_id,
@@ -516,9 +517,10 @@ class ArenaRunner:
                 else requested_output / run_id
             )
         else:
-            output = ((self.runs_root / request.candidate.topology / "evaluations" / run_id)
-                      if self.runs_root is not None else
-                      evaluation_dir(request.candidate.topology, run_id)).resolve()
+            if self.runs_root is None:
+                output = evaluation_dir(request.candidate.topology, run_id).resolve()
+            else:
+                output = evaluation_dir(request.candidate.topology, run_id, runs_root=self.runs_root).resolve()
 
         reclaimed_output = False
         supervised_runtime = output / "runtime"
