@@ -15,7 +15,7 @@ from typing import ClassVar, Mapping, Sequence
 
 from gocube_golden.provenance import file_sha256
 from gocube_golden.state import PASS
-from tools.daoqi.positions import COLUMNS, RULES, colored, point, vertex
+from tools.daoqi.positions import RULES, colored
 from tools.daoqi.qualify import ANALYSIS_OPTIONS, COMMON_OPTIONS, CUDA_OPTIONS, MODEL_HASH, UPSTREAM
 
 
@@ -37,11 +37,12 @@ class DaoqiOptions:
     capacity: int = 64
     analysis_workers: int = 64
     timeout_seconds: float = DEFAULT_TIMEOUT
+    board_size: int = 9
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, object]) -> DaoqiOptions:
         allowed = {"engine", "installation", "visits", "precision", "capacity",
-                   "analysis_workers", "timeout_seconds"}
+                   "analysis_workers", "timeout_seconds", "board_size"}
         if set(raw) - allowed or raw.get("engine") != "daoqi":
             raise ValueError("external_player requires engine=daoqi and supported Daoqi options")
         location = raw.get("installation")
@@ -62,7 +63,10 @@ class DaoqiOptions:
             raise ValueError("Daoqi timeout_seconds must be in (0, 180]")
         if precision not in ("fp32", "fp16"):
             raise ValueError("Daoqi precision must be fp32 or fp16")
-        return cls(Path(location).resolve(), visits, precision, capacity, workers, float(timeout))
+        size = raw.get("board_size", 9)
+        if type(size) is not int or size not in (9, 16):
+            raise ValueError("Unsupported Daoqi board size")
+        return cls(Path(location).resolve(), visits, precision, capacity, workers, float(timeout), size)
 
     @property
     def weights(self) -> Path:
@@ -79,7 +83,7 @@ class DaoqiOptions:
     def settings(self, log_dir: Path) -> dict[str, object]:
         return {
             **COMMON_OPTIONS, **CUDA_OPTIONS, **ANALYSIS_OPTIONS,
-            "logDir": log_dir, "numAnalysisThreads": self.analysis_workers,
+            "maxBoardSizeForNNBuffer": self.board_size, "logDir": log_dir, "numAnalysisThreads": self.analysis_workers,
             "nnMaxBatchSize": self.capacity,
             "cudaUseFP16": "true" if self.precision == "fp16" else "false",
             "rootNoiseEnabled": "false", "chosenMoveTemperature": 0,
@@ -88,7 +92,8 @@ class DaoqiOptions:
         }
 
     def to_dict(self) -> dict[str, object]:
-        return {"engine": "daoqi", "installation": str(self.installation),
+        return {**({"board_size": self.board_size} if self.board_size != 9 else {}),
+                "engine": "daoqi", "installation": str(self.installation),
                 "visits": self.visits, "precision": self.precision, "capacity": self.capacity,
                 "analysis_workers": self.analysis_workers, "timeout_seconds": self.timeout_seconds}
 
@@ -108,7 +113,10 @@ class DaoqiPlayer:
     executable_sha256: str
     config_sha256: str
     version: str
-    topology: ClassVar[str] = "torus9"
+    @property
+    def topology(self):
+        return f"torus{self.options.board_size}"
+
     model_hash: ClassVar[str] = MODEL_HASH
     artifact_sha256: ClassVar[str] = MODEL_HASH
     name: ClassVar[str] = NAME
@@ -160,11 +168,22 @@ class DaoqiPlayer:
         return player
 
 
-def analysis_query(request_id: str, actions: Sequence[int | str], visits: int) -> dict[str, object]:
+COLUMNS = "ABCDEFGHJKLMNOPQ"
+
+
+def _vertex(action, size):
+    if action == PASS:
+        return "pass"
+    if type(action) is not int or not 0 <= action < size * size:
+        raise DaoqiPlayerError("Invalid point in Daoqi history")
+    return f"{COLUMNS[action % size]}{size - action // size}"
+
+
+def analysis_query(request_id: str, actions: Sequence[int | str], visits: int, size: int = 9) -> dict[str, object]:
     return {
         "id": request_id,
-        "moves": colored(vertex(81 if action == PASS else action) for action in actions),
-        "initialPlayer": "B", "boardXSize": 9, "boardYSize": 9,
+        "moves": colored(_vertex(action, size) for action in actions),
+        "initialPlayer": "B", "boardXSize": size, "boardYSize": size,
         "rules": RULES, "komi": KOMI, "maxVisits": visits,
         "analyzeTurns": [len(actions)],
     }
@@ -194,9 +213,11 @@ def selected_action(reply: object, query: Mapping[str, object]) -> tuple[int | s
     move = choices[0]
     if move == "pass":
         return PASS, visits
-    if not isinstance(move, str) or len(move) != 2 or move[0] not in COLUMNS or move[1] not in "123456789":
+    size = query["boardXSize"]
+    if (not isinstance(move, str) or not re.fullmatch(r"[A-HJ-Q][1-9][0-9]?", move)
+            or move[0] not in COLUMNS[:size] or int(move[1:]) > size):
         raise DaoqiPlayerError(f"Daoqi returned an invalid vertex: {move!r}")
-    return point(move), visits
+    return (size - int(move[1:])) * size + COLUMNS.index(move[0]), visits
 
 
 class DaoqiAnalysis:
@@ -259,7 +280,7 @@ class DaoqiAnalysis:
         if self.failure is not None:
             raise DaoqiPlayerError(self.failure)
         options = self.player.options
-        query = analysis_query(request_id, actions, options.visits)
+        query = analysis_query(request_id, actions, options.visits, options.board_size)
         pending = self.loop.create_future()
         self.pending[request_id] = pending
         async def exchange() -> object:

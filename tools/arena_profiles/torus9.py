@@ -24,6 +24,7 @@ from gocube_golden.result import result_from_terminal
 from gocube_golden.rules import IllegalMoveError, apply_action
 from gocube_golden.scoring import score_terminal
 from gocube_golden.search_adapter import GoldenSearchAdapter
+from gocube_golden.topology import TORUS_9X9
 from gocube_golden.state import BLACK, WHITE
 from gocube_golden.torus9 import (
     TORUS9_TOPOLOGY_FINGERPRINT,
@@ -77,10 +78,10 @@ class _WorkerGame:
     golden_margin_black: float | None = None
 
 
-def _make_game(task: Mapping[str, object]) -> _WorkerGame:
+def _make_game(task: Mapping[str, object], restore=None) -> _WorkerGame:
     return _WorkerGame(
         task=task,
-        state=torus9_state_from_identity(
+        state=restore(task) if restore else torus9_state_from_identity(
             task["state"], expected_komi=float(task["komi"])  # type: ignore[arg-type]
         ),
         trace=[],
@@ -126,7 +127,7 @@ def _finish_game(game: _WorkerGame, *, referee: str = "golden") -> dict[str, obj
         "candidate_model_hash": str(task["candidate_hash"]),
         "reference_model_hash": str(task["reference_hash"]),
         "komi": float(state.komi),
-        "topology_fingerprint": TORUS9_TOPOLOGY_FINGERPRINT,
+        "topology_fingerprint": state.topology.fingerprint,
         "start_state": task["state"],
         "start_trace": task["trace"],
         "action_trace": game.trace,
@@ -256,6 +257,9 @@ class Torus9ArenaProfile:
     run_id_prefix = "torus9-arena"
     worker_process_prefix = "arena-torus9-worker"
     observation_shape = (6, TORUS9_POINT_COUNT)
+    topology = TORUS_9X9
+    restore_start = None
+    select_starts = staticmethod(_select_starts)
     policy_size = TORUS9_ACTION_COUNT
     wdl_size = 3
     last_infer_timing: Mapping[str, float] = {}
@@ -462,7 +466,7 @@ class Torus9ArenaProfile:
                 komi=self.komi,
             )
         else:
-            starts = _select_starts(
+            starts = self.select_starts(
                 master_seed,
                 pairs,
                 komi=self.komi,
@@ -476,7 +480,7 @@ class Torus9ArenaProfile:
             selected = None
         referee_task: dict[str, object] = {}
         if self.referee == "daoqi":
-            oracle, referee = daoqi_referee.prepare_oracle(self.komi)
+            oracle, referee = daoqi_referee.prepare_oracle(self.komi, self.topology)
             referee_task = {"daoqi_oracle": str(oracle), "referee": referee}
         tasks: list[dict[str, object]] = []
         for row in starts:
@@ -529,11 +533,15 @@ class Torus9ArenaProfile:
         search_adapter = (daoqi_referee.DaoqiSearchAdapter(daoqi_referee.installed_oracle())
                           if self.referee == "daoqi" else GoldenSearchAdapter())
 
-        def apply_action_result(game: _WorkerGame, action: int | str, visits: int | None = None) -> bool:
+        def apply_action_result(game: _WorkerGame, action: int | str, visits: int | None = None, simulations=None) -> bool:
             state = game.state
             player_is_candidate = _candidate_turn(game)
             game.ply += 1
             search_stats = {"visits": visits} if visits is not None else {}
+            if simulations is not None:
+                search_stats["simulations"] = simulations
+                if simulations != self.simulations:
+                    raise ValueError("Incomplete GoCube search budget")
             try:
                 next_state = apply_action(state, action).after
             except IllegalMoveError as exc:
@@ -586,7 +594,7 @@ class Torus9ArenaProfile:
             return False
 
         def make_game(task: Mapping[str, object]) -> _WorkerGame:
-            game = _make_game(task)
+            game = _make_game(task, self.restore_start)
             if task.get("external_reference"):
                 try:
                     daoqi_referee.validate_start_history(game.state, task["trace"])
@@ -637,7 +645,7 @@ class Torus9ArenaProfile:
                 if self._five_channel
                 else self._build_six_channel_observation
             ),
-            apply_search_result=lambda game, result: apply_action_result(game, result.action),
+            apply_search_result=lambda game, result: apply_action_result(game, result.action, simulations=result.simulations),
             external_history=external_history,
             apply_external_action=apply_action_result,
             mark_search_error=mark_search_error,

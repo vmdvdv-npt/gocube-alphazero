@@ -466,7 +466,9 @@ class EvaluationIdentity:
             object.__setattr__(self, "reference", _freeze(self.reference, "reference"))
         else:
             reference_topology = self.reference.topology
-        if self.candidate.topology != reference_topology:
+        transfer = (isinstance(self.reference, Mapping) and self.candidate.topology == "torus9"
+                    and reference_topology == "torus16" and self.scientific_contract.get("profile") == "torus16")
+        if self.candidate.topology != reference_topology and not transfer:
             raise ValueError("Arena players must share topology")
         if isinstance(self.games, bool) or int(self.games) <= 0:
             raise ValueError("Arena games must be positive")

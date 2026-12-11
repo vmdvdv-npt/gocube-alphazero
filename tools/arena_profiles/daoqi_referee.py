@@ -16,7 +16,7 @@ from gocube_golden.result import DOUBLE_PASS, GoldenResult, Winner
 from gocube_golden.rules import apply_action
 from gocube_golden.search_adapter import GoldenSearchAdapter
 from gocube_golden.state import BLACK, PASS, GoldenState, initial_state
-from gocube_golden.topology import TORUS_9X9
+from gocube_golden.topology import TORUS_9X9, TORUS_16X16
 from gocube_golden.torus9_contract import TORUS9_ALLOWED_KOMI
 
 SOURCE_COMMIT = "38e31dd05177a3fc6668c006eca74a4c9e983811"
@@ -43,20 +43,20 @@ class DaoqiScore:
     ownership: tuple[int, ...]
 
 
-def referee_contract(komi: float) -> dict[str, object]:
+def referee_contract(komi: float, size=9) -> dict[str, object]:
     if komi not in TORUS9_ALLOWED_KOMI:
         raise ValueError("Unsupported komi for the model-free Daoqi referee")
     contract = {
-        "id": "daoqi", "name": NAME, "version": PROTOCOL, "source_commit": SOURCE_COMMIT,
-        "topology": "torus9", "board_x": 9, "board_y": 9, "wrap_x": True, "wrap_y": True,
+        "id": "daoqi", "name": NAME, "version": PROTOCOL.replace("torus9", f"torus{size}"), "source_commit": SOURCE_COMMIT,
+        "topology": f"torus{size}", "board_x": size, "board_y": size, "wrap_x": True, "wrap_y": True,
         "rules": {**_RULES, "komi": komi}, "ending": "DOUBLE_PASS", "benson_auto_ending": False,
-        "terminal_search_protocol": BOARD_PROTOCOL,
+        "terminal_search_protocol": BOARD_PROTOCOL.replace("torus9", f"torus{size}"),
     }
     return {**contract, "rules_fingerprint": sha256_fingerprint(contract)}
 
 
 def validate_start_history(state: GoldenState, trace: list[int | str]) -> None:
-    replay = initial_state(topology=TORUS_9X9, komi=state.komi)
+    replay = initial_state(topology=state.topology, komi=state.komi)
     for action in trace:
         replay = apply_action(replay, action).after
     if replay != state or replay.is_terminal:
@@ -75,8 +75,8 @@ def _trace_request(request, oracle):
     return result
 
 
-def score_from_area(komi, area) -> DaoqiScore:
-    if not isinstance(area, (tuple, list)) or len(area) != 81 or any(type(owner) is not int or not 0 <= owner <= 2 for owner in area):
+def score_from_area(komi, area, points=81) -> DaoqiScore:
+    if not isinstance(area, (tuple, list)) or len(area) != points or any(type(owner) is not int or not 0 <= owner <= 2 for owner in area):
         raise DaoqiRefereeError("Rule oracle returned invalid area")
     black, white = area.count(1), area.count(2)
     margin = black - white - komi
@@ -95,7 +95,7 @@ def _verified_result(result, board, komi, protocol, **extra) -> DaoqiScore:
     for key, value in expected.items():
         if result.get(key) != value:
             raise DaoqiRefereeError(f"Rule oracle returned incompatible {key}")
-    formal = score_from_area(komi, result.get("formal_area"))
+    formal = score_from_area(komi, result.get("formal_area"), len(board))
     score = result.get("final_score")  # Daoqi reports White minus Black.
     if type(score) not in (int, float) or score != -formal.margin_black or result.get("winner") != formal.winner.lower():
         raise DaoqiRefereeError("Rule oracle score, ownership and winner disagree")
@@ -103,8 +103,8 @@ def _verified_result(result, board, komi, protocol, **extra) -> DaoqiScore:
 
 
 def _require_terminal(state):
-    if state.topology != TORUS_9X9 or not state.is_terminal:
-        raise DaoqiRefereeError("Daoqi requires a Torus9 game finished by two passes")
+    if state.topology not in (TORUS_9X9, TORUS_16X16) or not state.is_terminal:
+        raise DaoqiRefereeError("Daoqi requires a toroidal game finished by two passes")
     if state.komi not in TORUS9_ALLOWED_KOMI:
         raise DaoqiRefereeError("Unsupported komi for the model-free Daoqi referee")
 
@@ -155,18 +155,19 @@ def _connection(pid, path):
 def score_trace(oracle: Path, state: GoldenState, actions: list[int | str], *, persistent=False) -> DaoqiScore:
     _require_terminal(state)
     if list(actions[-2:]) != [PASS, PASS]:
-        raise DaoqiRefereeError("Daoqi requires a Torus9 game finished by two passes")
-    request = {"op": "score_trace", "komi": state.komi, "actions": actions}
+        raise DaoqiRefereeError("Daoqi requires a toroidal game finished by two passes")
+    request = {"op": "score_trace", "size": state.topology.width, "komi": state.komi, "actions": actions}
     result = _connection(os.getpid(), str(oracle)).request(request) if persistent else _trace_request(request, oracle)
-    return _verified_result(result, state.board_key, state.komi, PROTOCOL, encore_phase=0,
+    return _verified_result(result, state.board_key, state.komi, referee_contract(state.komi, state.topology.width)["version"], encore_phase=0,
                             move_count=len(actions), consecutive_passes=2, is_game_finished=True,
                             is_no_result=False, next_player="B" if state.side_to_move == BLACK else "W")
 
 
 @lru_cache(maxsize=4096)
 def _board_score(pid, oracle, komi, board):
-    result = _connection(pid, oracle).request({"op": "score_board", "komi": komi, "board": board})
-    return _verified_result(result, board, komi, BOARD_PROTOCOL)
+    size = 16 if len(board) == 256 else 9
+    result = _connection(pid, oracle).request({"op": "score_board", "size": size, "komi": komi, "board": board})
+    return _verified_result(result, board, komi, referee_contract(komi, size)["terminal_search_protocol"])
 
 
 def score_board(oracle: Path | str, state: GoldenState) -> DaoqiScore:
@@ -188,7 +189,7 @@ class DaoqiSearchAdapter(GoldenSearchAdapter):
     def terminal_result(self, state: GoldenState) -> GoldenResult:
         result = score_board(self.oracle, state)
         return GoldenResult(Winner(result.winner), result.black_area, result.white_area, state.komi,
-                            result.margin_black, DOUBLE_PASS, referee_contract(state.komi)["rules_fingerprint"],
+                            result.margin_black, DOUBLE_PASS, referee_contract(state.komi, state.topology.width)["rules_fingerprint"],
                             state.topology.fingerprint)
 
     def terminal_utility(self, state: GoldenState) -> float:
@@ -207,8 +208,8 @@ def installed_oracle() -> str:
     return str(path)
 
 
-def prepare_oracle(komi: float) -> tuple[Path, dict[str, object]]:
-    contract = referee_contract(komi)
+def prepare_oracle(komi: float, topology=TORUS_9X9) -> tuple[Path, dict[str, object]]:
+    contract = referee_contract(komi, topology.width)
     build = Path(__file__).resolve().parents[1] / "katago_reference" / "build_oracle.sh"
     try:
         process = subprocess.run([str(build), "--daoqi"], capture_output=True,
@@ -218,8 +219,8 @@ def prepare_oracle(komi: float) -> tuple[Path, dict[str, object]]:
         detail = exc.stderr.strip() if isinstance(exc, subprocess.CalledProcessError) else str(exc)
         raise DaoqiRefereeError(f"Cannot prepare the pinned Daoqi rule oracle: {detail}") from exc
     # Fail in startup if this executable has the wrong protocol or komi.
-    start = initial_state(topology=TORUS_9X9, komi=komi)
+    start = initial_state(topology=topology, komi=komi)
     final = apply_action(apply_action(start, PASS).after, PASS).after
-    if score_game(oracle, final, [PASS, PASS]) != DaoqiScore(0, 0, -komi, "WHITE", (0,) * 81):
+    if score_game(oracle, final, [PASS, PASS]) != DaoqiScore(0, 0, -komi, "WHITE", (0,) * topology.point_count):
         raise DaoqiRefereeError("Daoqi failed the empty-board score check")
     return oracle, {**contract, "oracle_sha256": file_sha256(oracle)}

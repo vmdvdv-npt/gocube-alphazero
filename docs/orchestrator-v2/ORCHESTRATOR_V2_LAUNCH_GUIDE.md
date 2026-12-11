@@ -883,7 +883,7 @@ Policy Surprise weight. This provenance does not change either sampler or Adam.
 маркера ломают contract test и блокируют новый запуск. Старые job продолжают
 исполняться на своём прежнем commit; новую инструкцию читайте вместе с этим pin.
 
-<!-- reviewed-interface-sha256: 9549a8181aa018295b8ded383082821515172fd9babbae9113e8d8b651c1255f -->
+<!-- reviewed-interface-sha256: 537dcda5cf0b5fb064ab39f7c84c2e47588ef5036c4a498b72044b230f7ea343 -->
 
 ## B64 bounded performance audit
 
@@ -1194,3 +1194,18 @@ panel; a separate `heldout-fresh` panel evaluates them. Both control/candidate
 must share this exclusion set and start from the pre-fresh parent. Never label
 existing models that trained on these games as holdout models. Freeze the
 confirmation split and short budget before running that second job.
+
+### Zero-shot M313 на Torus16
+
+Для отдельной Arena с исходным M313 используйте последовательно
+`configs/operator/torus16-m313-vs-daoqi-diagnostic.json` и
+`configs/operator/torus16-m313-vs-daoqi-main.json`. Как в примере Daoqi,
+сначала выполните `job --check` для каждого запуска. После диагностики
+проверьте отсутствие технических результатов, бюджеты и FP32.
+Поле `external_player.board_size` по умолчанию равно 9. Значение 16
+выбирает только исследовательскую Arena M313, без обучения, tree reuse
+и внешнего startset. Контракт фиксирует 64/64, коми 1,5, предел 3160
+ходов с префиксом, судью Daoqi и пересчёт Golden. Селектор и разрешение
+на чтение checkpoint относятся к Torus9. Партии и результаты находятся
+в `runs/torus16/evaluations/<evaluation-id>/`. Страты стартов содержат
+2, 4, …, 16 случайных легальных ходов без пасов, цвета меняются в паре.

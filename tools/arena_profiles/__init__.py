@@ -154,6 +154,9 @@ def _parse_torus_fields(value: str) -> tuple[float, int, float, float, int, bool
 
 def get_profile(profile_id: str) -> ArenaProfile:
     value = str(profile_id)
+    if value == "torus16":
+        from .torus16 import Torus16ArenaProfile
+        return Torus16ArenaProfile()
     if value.startswith("torus9-komi-calibration|") or value.startswith("torus9|"):
         komi, simulations, cpuct, fpu, watchdog, five_channel, tree_reuse, referee = _parse_torus_fields(value)
         return _torus_profile(
