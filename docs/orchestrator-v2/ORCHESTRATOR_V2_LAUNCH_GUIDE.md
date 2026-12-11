@@ -704,7 +704,7 @@ runner. Изменение кода действующего run требует 
 
 Для обычного continuous runner SIGINT/SIGTERM контроллеру преобразуются в durable
 soft stop: активное поколение или арена завершается, затем lineage становится
-SOFT_STOPPED. При возобновлении тем же job запрос потребляется. Обработчики
+SOFT_STOPPED. Workflow сохраняет шаг обучения в состоянии SOFT_STOPPED. При возобновлении тем же job этот шаг выполняется повторно и запрос потребляется. Обработчики
 восстанавливаются после выхода. Эта процедура относится к continuous runner;
 не переносите её автоматически на offline experiment или отдельный arena worker.
 Подробности: [continuous-training.md](continuous-training.md). Сигнал посылается

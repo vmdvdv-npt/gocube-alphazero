@@ -31,8 +31,8 @@ WORKFLOW_STATE_SCHEMA = "gocube-orchestrator-v2-workflow-state-v1"
 WORKFLOW_ACTIONS = frozenset(
     {"arena", "calibration", "continuous_training", "experiment", "adaptation_phase", "select", "stop"}
 )
-WORKFLOW_STATUSES = frozenset({"PENDING", "RUNNING", "COMPLETED", "FAILED", "SKIPPED", "PAUSED"})
-WORKFLOW_STATES = frozenset({"RUNNING", "COMPLETED", "FAILED", "STOPPED", "PAUSED"})
+WORKFLOW_STATUSES = frozenset({"PENDING", "RUNNING", "COMPLETED", "FAILED", "SKIPPED", "PAUSED", "SOFT_STOPPED"})
+WORKFLOW_STATES = frozenset({"RUNNING", "COMPLETED", "FAILED", "STOPPED", "PAUSED", "SOFT_STOPPED"})
 CONTROLLER_SCHEMA = "gocube-orchestrator-v2-controller-v1"
 _COMPONENT_RE = re.compile(r"^[^/\\]+$")
 _REF_RE = re.compile(r"^\$\{([^}]+)\}$")
@@ -814,8 +814,8 @@ class WorkflowRunner:
                                 result = handler(dict(resolved_config))
                         record["outputs"] = _jsonable(result)
                         if (step.action == "continuous_training" and isinstance(result, Mapping)
-                                and result.get("state") == "PAUSED"):
-                            record["status"] = state["state"] = "PAUSED"
+                                and result.get("state") in ("PAUSED", "SOFT_STOPPED")):
+                            record["status"] = state["state"] = result["state"]
                             self._persist(state)
                             return state
                         record["status"] = "COMPLETED"
@@ -850,7 +850,7 @@ class WorkflowRunner:
                     except (KeyboardInterrupt, SystemExit):
                         raise
                     except Exception as exc:
-                        if state["state"] == "PAUSED":
+                        if state["state"] in ("PAUSED", "SOFT_STOPPED"):
                             # An interrupted state write can be reconciled
                             # from the independently persisted training state.
                             raise
