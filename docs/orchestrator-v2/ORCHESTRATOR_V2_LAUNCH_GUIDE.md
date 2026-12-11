@@ -671,6 +671,26 @@ Durable state/lease защищают от дублирования; existing exe
 Для новых параметров нужен новый run_id. Не меняйте зарегистрированные parameters,
 resolved, checkpoint или replay вручную и не обходите immutable code pin.
 
+### Восстановление Git runtime после перезапуска хоста
+
+Если временный runtime worktree исчез, а Git сохранил его регистрацию,
+контроллер может завершиться с `RuntimeIntegrityError` и сообщением
+`is a missing but already registered worktree`. Для одиночного ordinary job
+на прерванном поколении проверьте, что прежние процессы завершились, затем
+запустите из чистого worktree ревизии с поддержкой восстановления:
+
+```bash
+.venv/bin/python -m "$V2" job "$PARAMETERS" --runs-root "$RUNS_ROOT" --check
+.venv/bin/python -m "$V2" job "$PARAMETERS" --runs-root "$RUNS_ROOT" --recover-runtime
+```
+
+Команда проверяет workflow и supervisor, восстанавливает worktree контроллера
+и дочернего процесса для исходного pin и при указанной ошибке переоткрывает
+существующий шаг с записью в историю. Supervisor сохраняет свою историю
+попыток, обычный runner продолжает с долговременного checkpoint и повторно
+использует зафиксированные self-play шарды. Для остальных ошибок действует
+обычная диагностика workflow и supervisor.
+
 Параметры находятся в `torus9/orchestration/jobs/<run_id>/`; workflow state и
 controller.log — в `torus9/orchestration/workflows/<run_id>/`. Branch checkpoints,
 training metrics, heartbeat и manifests — в соответствующей `active/<lineage>/`;

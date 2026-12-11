@@ -118,6 +118,21 @@ class ImmutableRuntimeManager:
         self.runtime_root.mkdir(parents=True, exist_ok=True)
         self._lock_path = self.runtime_root / ".lock"
 
+    def _remove_missing_registration(self, path: Path, commit: str) -> None:
+        if path.is_symlink():
+            raise RuntimeIntegrityError(f"missing runtime worktree is a symlink: {path}")
+        listing = _run_git(self.repo_root, "worktree", "list", "--porcelain", "-z")
+        for record in listing.split("\0\0"):
+            fields = record.split("\0")
+            if fields[0] != f"worktree {path}":
+                continue
+            if (f"HEAD {commit}" not in fields
+                    or any(field.startswith("locked") for field in fields)
+                    or "prunable gitdir file points to non-existent location" not in fields):
+                raise RuntimeIntegrityError(f"unexpected registration for missing runtime worktree: {path}")
+            _run_git(self.repo_root, "worktree", "remove", str(path))
+            return
+
     def ensure(self, value: object) -> ImmutableRuntime:
         commit = resolve_execution_commit(self.repo_root, value)
         tree = _tree_sha(self.repo_root, commit)
@@ -126,6 +141,7 @@ class ImmutableRuntimeManager:
             fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
             try:
                 if not path.exists():
+                    self._remove_missing_registration(path, commit)
                     subprocess.run(
                         ["git", "worktree", "add", "--detach", str(path), commit],
                         cwd=self.repo_root,
