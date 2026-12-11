@@ -359,3 +359,30 @@ def test_selected_komi_is_applied_to_real_effective_config() -> None:
     assert config.effective_config.self_play["komi"] == 2.5
     assert config.effective_config.arena["komi"] == 2.5
     assert config.effective_config.compatibility["rules"]["komi"] == 2.5
+
+
+def test_soft_stopped_training_resumes_before_dependent_steps(tmp_path):
+    spec = WorkflowSpec.from_dict({
+        "workflow_id": "pause-resume", "topology": "torus9",
+        "steps": [
+            {"step_id": "train", "action": "continuous_training", "config": {}},
+            {"step_id": "evaluate", "action": "arena", "dependencies": ["train"], "config": {}},
+        ],
+    })
+    attempts = []
+
+    def train(*, resume, **kwargs):
+        attempts.append(resume)
+        return {"state": "COMPLETED" if resume else "SOFT_STOPPED"}
+
+    def run():
+        return WorkflowRunner(spec, root=tmp_path, handlers={
+            "continuous_training": train, "arena": lambda **kwargs: {},
+        }).run()
+
+    paused = run()
+    assert paused["state"] == "SOFT_STOPPED"
+    assert paused["steps"]["evaluate"]["status"] == "PENDING"
+    assert run()["state"] == "COMPLETED"
+    assert run()["state"] == "COMPLETED"
+    assert attempts == [False, True]

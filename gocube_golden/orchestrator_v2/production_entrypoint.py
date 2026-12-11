@@ -951,11 +951,17 @@ def _workflow_training_result(result: object) -> dict[str, object]:
             }
         )
     checkpoint = _workflow_checkpoint_ref(final_checkpoint)
+    snapshots = {}
+    if (getattr(result, "state", None) == "COMPLETED"
+            and effective_config.extensions.get("replay_budget")):
+        path = Path(result.lineage_root) / 'training' / 'replay-budget-snapshots.json'
+        snapshots = json.loads(path.read_text())
     return {
         "schema": "gocube-orchestrator-v2-training-result-v1",
         "state": str(getattr(result, "state", "UNKNOWN")),
         "checkpoint": checkpoint,
         "final_checkpoint": checkpoint,
+        **({"snapshots": snapshots} if snapshots else {}),
         "effective_config": effective_config.to_dict(),
         "lineage_root": str(getattr(result, "lineage_root", "")),
         "soft_stop_requested": bool(getattr(result, "soft_stop_requested", False)),
@@ -1261,7 +1267,8 @@ def _require_committed_job_code() -> None:
 
 
 def launch_operator_job(payload: Mapping[str, object], *, runs_root: str | Path | None = None,
-                        check_only: bool = False, resume_only: bool = False) -> dict[str, object]:
+                        check_only: bool = False, resume_only: bool = False,
+                        recover_runtime: bool = False) -> dict[str, object]:
     """Accept parameters only; compile and delegate to the standard V2 controller."""
     from .operator_job import compile_job, parse_job
     from .operator_rollover import require_completed_rollover
@@ -1273,13 +1280,21 @@ def launch_operator_job(payload: Mapping[str, object], *, runs_root: str | Path 
     guide = announce_guide()
     normalized = parse_job(payload)
     root = Path(runs_root or RUNS_ROOT).resolve()
-    resolved = compile_job(payload, runs_root=root)
+    plan_root = root / normalized["topology"] / "orchestration" / "jobs" / normalized["run_id"]
+    pin_path = plan_root / "execution-commit.json"
+    saved_plan = plan_root / "resolved.json"
+    registered = load_v2_config(saved_plan) if saved_plan.is_file() else None
+    if registered is not None and "referee_default" in registered and registered["referee_default"] != "daoqi":
+        raise ValueError("Unsupported referee contract in the registered job")
+    default_daoqi = registered is None or registered.get("referee_default") == "daoqi"
+    if not default_daoqi:
+        normalized = parse_job(payload, legacy_referee=True)
+    pin = str(load_v2_config(pin_path)["commit"]) if pin_path.is_file() else None
+    resolved = compile_job(payload, runs_root=root, default_daoqi=default_daoqi, execution_commit=pin)
     configured = load_config() is not None
     if check_only:
         return {"state": "VALIDATED", "operator_guide": guide, "telegram_configured": configured,
                 "parameters": normalized, "resolved": resolved}
-    plan_root = root / normalized["topology"] / "orchestration" / "jobs" / normalized["run_id"]
-    pin_path = plan_root / "execution-commit.json"
     pause_paths = PausePaths(root / normalized["topology"] / ACTIVE / normalized["run_id"])
     if not configured and not (pin_path.is_file() and (resume_only or pause_paths.request.is_file())):
         raise ValueError("Telegram is not configured. Configure the standard telegram.env before launching; "
@@ -1289,6 +1304,8 @@ def launch_operator_job(payload: Mapping[str, object], *, runs_root: str | Path 
     # Serialize registration so simultaneous invocations cannot mix two plans.
     if resume_only and not pin_path.is_file():
         raise ValueError("resume requires an existing registered job")
+    if recover_runtime and not pin_path.is_file():
+        raise ValueError("runtime recovery requires an existing registered job")
     plan_root.mkdir(parents=True, exist_ok=True)
     with (plan_root / ".registration.lock").open("a") as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
@@ -1297,6 +1314,8 @@ def launch_operator_job(payload: Mapping[str, object], *, runs_root: str | Path 
         for name, value in (("parameters.json", normalized), ("resolved.json", resolved)):
             path = plan_root / name
             text = canonical_json(value) + "\n"
+            if recover_runtime and not path.is_file():
+                raise ValueError("runtime recovery requires the original registered plan")
             if path.exists() and path.read_text(encoding="utf-8") != text:
                 raise ValueError(f"Operator job {normalized['run_id']!r} already has different parameters; use a new run_id")
         commit = _entrypoint_code_identity()
@@ -1315,7 +1334,13 @@ def launch_operator_job(payload: Mapping[str, object], *, runs_root: str | Path 
                 raise ValueError("operator pause is pending or confirmed; use resume")
             # Recover the existing request after controller loss. The request
             # remains in place while the supervisor reconciles its owned child.
-        runtime = ImmutableRuntimeManager(_repo_root()).ensure(commit)
+        resolved_spec = _workflow_spec_from_payload(resolved)
+        if recover_runtime:
+            from .operator_recovery import recover_generation_runtime
+
+            runtime = recover_generation_runtime(spec=resolved_spec, runs_root=root, repo_root=_repo_root(), commit=commit)
+        else:
+            runtime = ImmutableRuntimeManager(_repo_root()).ensure(commit)
         for name, value in (("parameters.json", normalized), ("resolved.json", resolved),
                             ("execution-commit.json", {"commit": commit})):
             path = plan_root / name
@@ -1323,7 +1348,6 @@ def launch_operator_job(payload: Mapping[str, object], *, runs_root: str | Path 
                 atomic_write_text(path, canonical_json(value) + "\n")
         if new_registration:
             atomic_write_text(plan_root / "operator-guide.json", canonical_json(guide) + "\n")
-        resolved_spec = _workflow_spec_from_payload(resolved)
         with _authority(
             mode="workflow",
             topology=resolved_spec.topology,
@@ -1348,7 +1372,8 @@ def _publish_pause_confirmation(paths, workflow, plan):
         progress = persist_shutdown_ready(paths, workflow)
         if progress is None:
             return
-        reason = (f"M{progress['generation']}, {progress['stage']}. "
+        label = f"Optimizer step {progress['generation']}" if progress.get("offline_scratch") else f"M{progress['generation']}"
+        reason = (f"{label}, {progress['stage']}. "
                   f"Completed games: {progress['completed_games']}. "
                   f"Saved unfinished games: {progress['saved_games']}. "
                   f"Pause took {progress['elapsed_seconds']:.1f} s. Safe to shut down.")
@@ -1407,9 +1432,12 @@ def run_workflow_from_config(
         if key in runner_kwargs
     }
 
-    def arena_action(*, config, **_):
+    def arena_action(*, config, scratch=False, **_):
+        options = dict(arena_kwargs)
+        if scratch and "arena_runner" not in options:
+            options["arena_runner"] = ArenaRunnerV2(runs_root=workflow_resolver.runs_root)
         result = run_arena_from_config(
-            {"arena": action_config(config)}, runs_root=runs_root, **arena_kwargs
+            {"arena": action_config(config)}, runs_root=runs_root, **options
         )
         return _workflow_arena_result(result, resolver=workflow_resolver)
 
@@ -1419,6 +1447,12 @@ def run_workflow_from_config(
         )
 
     def training_action(*, config, **_):
+        if "offline_scratch" in config:
+            from .scratch_run import run
+            with _authority(mode="continuous", topology="torus9", run_id=config["lineage_id"]):
+                return run(config, workflow_resolver,
+                           sink_factory=lambda owner: TelegramNotifier(_notification_paths(owner)),
+                           arena_action=lambda **kw: arena_action(scratch=True, **kw))
         result = run_continuous_from_config(
             {"continuous": action_config(config)}, runs_root=runs_root, **runner_kwargs
         )
@@ -1429,6 +1463,11 @@ def run_workflow_from_config(
         return run_workflow_phase(config, runs_root=runs_root or RUNS_ROOT)
 
     handlers.setdefault("adaptation_phase", adaptation_action)
+    def learning_curve_action(*, config, **_):
+        from .learning_curve import run_supervised
+        return run_supervised(config)
+
+    handlers.setdefault("learning_curve", learning_curve_action)
     # These adapters intentionally call the already-existing entrypoints.  A
     # workflow is not a second implementation of Arena/training/calibration.
     handlers.setdefault("arena", arena_action)
@@ -1441,6 +1480,17 @@ def run_workflow_from_config(
         ),
     )
 
+    def policy_target_mixture_action(*, config, **_):
+        from .policy_target_mixture import run
+        run_id = str(config["run_id"])
+        with _authority(mode="performance-tuning", topology="torus9", run_id=run_id):
+            with _child_execution_permit(
+                action_type="training", topology="torus9", run_id=run_id,
+                code_identity=_entrypoint_code_identity(),
+            ):
+                return run(config, runs_root=runs_root or RUNS_ROOT)
+
+    handlers.setdefault("policy_target_mixture", policy_target_mixture_action)
     try:
         with _authority(mode="workflow", topology=spec.topology, run_id=spec.workflow_id):
             state = WorkflowRunner(spec, root=root, handlers=handlers).run(on_acquired=on_acquired)
@@ -1518,13 +1568,19 @@ def main(argv: list[str] | None = None) -> int:
     command.add_argument("config", type=Path)
     command.add_argument("--runs-root", type=Path, default=RUNS_ROOT)
     command.set_defaults(kind="run")
+    diagnostic = subparsers.add_parser("register-diagnostic-checkpoint", help="register a pinned diagnostic snapshot for Arena only")
+    diagnostic.add_argument("config", type=Path)
+    diagnostic.add_argument("--runs-root", type=Path, default=RUNS_ROOT)
+    diagnostic.add_argument("--check", action="store_true")
+    diagnostic.set_defaults(kind="register-diagnostic-checkpoint")
     job = subparsers.add_parser("job", help="launch a strict, simple operator parameter file")
     job.add_argument("config", type=Path)
     job.add_argument("--runs-root", type=Path, default=RUNS_ROOT)
     job.add_argument("--check", action="store_true", help="validate and show the resolved plan without writes or computation")
+    job.add_argument("--recover-runtime", action="store_true", help="repair the pinned Git runtime of an interrupted generation")
     job.set_defaults(kind="job")
-    for name in ("pause", "resume", "status"):
-        control = subparsers.add_parser(name, help=f"{name} a registered ordinary training job")
+    for name in ("pause", "resume", "status", "stop"):
+        control = subparsers.add_parser(name, help=f"{name} a registered training job")
         control.add_argument("config", type=Path)
         control.add_argument("--runs-root", type=Path, default=RUNS_ROOT)
         control.set_defaults(kind=name)
@@ -1543,6 +1599,13 @@ def main(argv: list[str] | None = None) -> int:
     audit = subparsers.add_parser("b64-perf-audit", help="bounded in-memory B64 diagnostic; no artifact publication")
     audit.add_argument("config", type=Path)
     audit.set_defaults(kind="b64-perf-audit")
+    pilot = subparsers.add_parser(
+        "d270-policy-target-pilot",
+        help="bounded offline reanalysis and policy-target transfer diagnostic",
+    )
+    pilot.add_argument("config", type=Path)
+    pilot.add_argument("--check", action="store_true", help="verify provenance, target alignment, and frozen sample plan without writing, search, or training")
+    pilot.set_defaults(kind="d270-policy-target-pilot")
     for name in ("continuous", "performance-tuning", "experiment", "komi-calibration", "workflow"):
         command = subparsers.add_parser(name, help=f"legacy-compatible V2 {name} JSON plan")
         command.add_argument("config", type=Path)
@@ -1558,6 +1621,14 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.kind != "job":
         announce_guide()
+    if args.kind == "register-diagnostic-checkpoint":
+        from .diagnostic_checkpoint import register_diagnostic_checkpoint
+        if not args.check:
+            _require_committed_job_code()
+        result = register_diagnostic_checkpoint(
+            json.loads(args.config.read_text()), runs_root=args.runs_root, check_only=args.check)
+        print(json.dumps(result, indent=2))
+        return 0
     if args.kind == "telegram":
         try:
             telegram_test()
@@ -1585,16 +1656,31 @@ def main(argv: list[str] | None = None) -> int:
         if not args.check:
             _require_committed_job_code()
         result = publish_experiment_summary(payload, runs_root=args.runs_root, check_only=args.check)
+    elif args.kind == "d270-policy-target-pilot":
+        from ..offline_policy_target_pilot import check as check_policy_target_pilot
+        if args.check:
+            result = check_policy_target_pilot(payload)
+        else:
+            _require_committed_job_code()
+            with _authority(mode="performance-tuning", topology="torus9", run_id="d270-policy-target-pilot"):
+                with _child_execution_permit(action_type="training", topology="torus9",
+                                             run_id="d270-policy-target-pilot", code_identity=_entrypoint_code_identity()):
+                    subprocess.run([sys.executable, "-m", "gocube_golden.offline_policy_target_pilot",
+                                    str(args.config.resolve())], check=True)
+            result = {"output": payload["output"]}
     elif args.kind == "b64-perf-audit":
         with _authority(mode="performance-tuning", topology="torus9", run_id="b64-perf-audit"):
             with _child_execution_permit(action_type="training", topology="torus9",
                                          run_id="b64-perf-audit", code_identity=_entrypoint_code_identity()):
                 subprocess.run([sys.executable, "-m", "gocube_golden.b64_perf_audit", str(args.config.resolve())], check=True)
         result = {"output": payload["output"]}
-    elif args.kind in {"pause", "status"}:
+    elif args.kind in {"pause", "status", "stop"}:
         from .operator_pause import RegisteredTraining
         control = RegisteredTraining(payload, args.runs_root)
-        result = control.pause(_publish_pause_confirmation) if args.kind == "pause" else control.status()
+        if args.kind == "stop":
+            result = control.stop()
+        else:
+            result = control.pause(_publish_pause_confirmation) if args.kind == "pause" else control.status()
     elif args.kind == "resume":
         launch_operator_job(payload, runs_root=args.runs_root, check_only=True)
         result = launch_operator_job(payload, runs_root=args.runs_root, resume_only=True)
@@ -1623,7 +1709,8 @@ def main(argv: list[str] | None = None) -> int:
                                           repo_root=repo_root, commit=commit, launch_worker=launch_worker,
                                           repeat_capture=args.repeat_capture)
     elif args.kind == "job":
-        result = launch_operator_job(payload, runs_root=args.runs_root, check_only=args.check)
+        result = launch_operator_job(payload, runs_root=args.runs_root, check_only=args.check,
+                                     recover_runtime=args.recover_runtime)
     elif args.kind == "run":
         result = run_spec(payload, runs_root=args.runs_root)
     elif args.kind == "continuous":

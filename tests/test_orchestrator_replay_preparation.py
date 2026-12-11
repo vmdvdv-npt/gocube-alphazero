@@ -22,7 +22,7 @@ def test_supervised_preparation_signs_child_and_reuses_verified_result(tmp_path,
     root = tmp_path / 'experiment'
     runtime = SimpleNamespace(path=tmp_path / 'runtime', commit='test-commit', environment=lambda env: dict(env))
     adapter = SimpleNamespace(repo_root=tmp_path, python_executable='python',
-        launch_replay_preparation=lambda **kw: generation.ProductionTrainOne.launch_replay_preparation(None, **kw),
+        launch_replay_preparation=generation.ProductionTrainOne(resolver=None, repo_root=tmp_path).launch_replay_preparation,
         supervisor_policy=None, runtime_manager=SimpleNamespace(ensure=lambda commit: runtime))
     monkeypatch.setattr(prep, 'resolve_execution_commit', lambda *a: 'test-commit')
     calls = []

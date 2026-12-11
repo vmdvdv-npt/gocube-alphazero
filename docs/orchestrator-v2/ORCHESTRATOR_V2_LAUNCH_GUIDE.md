@@ -39,7 +39,7 @@ job**, проверьте реальные артефакты и выполни�
 Не отправляйте тестовое сообщение без запроса.
 
 Публичный JSON имеет `schema: "gocube-operator-job-v1"`. Сейчас поддерживается
-**Torus9 5CH, komi 1.5**, совместимая обученная модель с Adam state, включая
+**Torus9 5CH, komi 1.5**. Для продолжения нужна совместимая обученная модель с Adam state, включая
 завершённую адаптацию M137. Старые 6CH/adaptation checkpoints не являются
 допустимым родителем ordinary training. Checkpoint задаётся селектором
 `lineage/checkpoint_id`, а не путём, скриптом или командой. Resolver ищет единственный
@@ -54,8 +54,11 @@ job**, проверьте реальные артефакты и выполни�
 | Непрерывное training | `training.iterations: null` | Да | Durable run без заданного последнего поколения |
 | Training, затем A/B | Конечное training и `ab_tests` | Да | Все тесты стартуют от общего результата основной части job |
 | Только обычный A/B | `training.iterations: 0`, `ab_tests` с `A`/`B` | Да, в каждой ветке | Две независимые ветки и итоговая арена |
+| Offline с нуля | `offline_scratch`, без `parent` | **Нет** | Одна новая lineage, фиксированный датасет, выбор по validation, опциональная Arena |
 | Offline A/B | `training.iterations: 0`, `offline_replay`, `A`/`B` | **Нет** | Обучение на историческом replay, арена финалов либо каждого финала против reference |
 | Offline A/B/C и больше | То же, `arms` с ≥2 именами | **Нет** | Все ветки и round-robin каждой пары либо арены против reference |
+| Policy-target mixture diagnostic | `training.iterations: 0`, `policy_target_mix` | **Нет** | Фиксированная смесь 56/8, два paired arms, test только на endpoint; без Arena |
+| Диагностическая learning curve | Отдельная секция `learning_curve`, без training/A/B/arena | **Нет** | Две непрерывные траектории, snapshots и оценка loss; без игр и поиска |
 | Только арены | `arenas`; training и ab_tests отсутствуют либо iterations=0 | **Нет** | Сравнение уже зарегистрированных checkpoint |
 | Выбор победителя → training | `winner_selection`, без `parent`/A/B; iterations>0 либо null | После выбора — да | Арена выбирает родителя новой lineage |
 | Явные дополнительные арены | `arenas` вместе с конечным training/A/B | По основному режиму | Дополнительные арены известных checkpoint после основных действий |
@@ -68,7 +71,7 @@ job**, проверьте реальные артефакты и выполни�
 ## Параметры и наследование
 
 Верхний уровень: `schema`, `run_id`, `topology`, `parent`, `training`, `arena`,
-`execution`, `ab_tests`, `arenas`, `self_play`, `winner_selection`. Неизвестные поля
+`execution`, `ab_tests`, `arenas`, `self_play`, `winner_selection`, `offline_scratch`, `replay_budget`, `final_arena`, `policy_target_mix`, `learning_curve`. Неизвестные поля
 отвергаются. `run_id`, id теста/арены и имена arms: буквы, цифры, `_`, `-`, `.`,
 первый символ — буква или цифра. Один run_id нельзя перепрофилировать изменением JSON.
 `topology` по умолчанию `torus9`; остальные значения этим публичным job не поддерживаются.
@@ -169,9 +172,46 @@ A/B принимают поля training **кроме iterations**, наслед
 Каждая обычная ветка генерирует свои игры; этот режим нельзя использовать при
 запрете нового self-play. Именованные `arms` доступны только offline.
 
+## Offline training from scratch
+
+Пример [torus9-offline-scratch-8x128.json](../../configs/operator/torus9-offline-scratch-8x128.json)
+задаёт одну новую сеть 8×128 и фиксированный набор M250–M313. Это шаблон
+эксперимента. Бюджет, LR и выбор судьи требуют научного решения до запуска.
+Проверка доступна отдельно.
+
+```bash
+REPO=/home/codex/projects/gocube-alphazero
+PY="$REPO/.venv/bin/python"
+V2=gocube_golden.orchestrator_v2.production_entrypoint
+JOB=configs/operator/torus9-offline-scratch-8x128.json
+"$PY" -m "$V2" job "$JOB" --runs-root "$REPO/runs" --check
+```
+
+Проверьте `missing_generations`, список исходных lineage, бюджеты и reference.
+Только по разрешению на эксперимент повторите ту же команду без `--check`.
+Используйте `status`, `pause`, `resume` с теми же JOB и runs root. Отдельная
+команда `stop` для работающего `offline_scratch` запрашивает окончание на
+границе шага без дальнейшего обучения. Дождитесь STOPPED через status.
+Для временной остановки используйте pause и дождитесь подтверждения готовности
+к выключению. Загрузка данных, validation и начатая Arena могут увеличить ожидание.
+При resume данные заново проверяются, продолжается сохранённый шаг той же lineage.
+
+Вместе с `offline_scratch` разрешены только schema, run_id, topology. Внутри
+задаются архитектура, оба seed, источники, split, параметры Adam, schedule,
+бюджеты, интервалы и необязательная arena. Подробная
+[спецификация параметров и восстановления](operator-job.md#offline_scratch).
+Источник должен владеть fresh self-play. Для Offline A/B найдите исходную
+lineage по provenance. Self-play выключен, вход 5×81 без коми, выборка uniform.
+Подготовка читает все выбранные learner shards и держит их в оперативной
+памяти. Учитывайте объём RAM и место для checkpoints. Production использует CUDA.
+Валидация проходит по всей validation, по минимуму суммы четырёх потерь
+выбирается checkpoint. Test оценивается только для выбранной модели по окончании.
+В примере единственная Arena сравнивает её с M313, 768 партий, 64 simulations,
+paired starts и color swap, судья Golden, коми 1.5, шум выключен, promotion нет.
+
 ## Offline A/B/C: готовый replay без единой self-play игры
 
-Offline — опция **только эксперимента**, не обычного обучения. Основная часть
+`offline_replay` — опция **только эксперимента**, не обычного обучения. Основная часть
 обязана иметь `training.iterations: 0`. `offline_replay` содержит ровно один
 зарегистрированный source checkpoint на iteration. Цепочка должна последовательно
 продолжать parent; разные поколения могут принадлежать разным lineage.
@@ -291,6 +331,49 @@ semantics inherit normally. No setting changes the existing uniform RNG path;
 weight zero also uses that exact path. Validation stays on its fixed sampler.
 There is no importance correction or per-sample loss scaling.
 
+### Fixed-mixture policy-target transfer diagnostic
+
+`policy_target_mix` is a bounded, no-Arena diagnostic for transferring an
+already saved set of changed policy targets. It is a standalone
+`gocube-operator-job-v1` action; do not combine it with ordinary training,
+`ab_tests`, `arenas`, or winner selection. A concrete job uses
+`training.iterations: 0`, `learning_rate: 0.000025`, `batch_size: 64`,
+`updates_per_iteration: 640`, `gradient_clip: 8`, and `replay_generations: 5`.
+The parent is an ordinary compatible 5CH checkpoint with full Adam state. The
+registered D270 selector describes replay inputs only and may come from a
+different lineage than the parent.
+
+The input object contains only `offline_replay` (one registered D270 selector),
+`pilot_root` (the existing immutable pilot artifact directory), and
+`pilot_manifest_sha256`. The preflight verifies the pilot manifest and all
+target files, the exact D266–D270 rolling manifests and shard hashes, panel
+identity and original target alignment, and that every r2 validation/test game
+is absent from the filtered training replay. It removes the 512 selected r2
+train rows from the main replay. The training sampler draws 56 positions
+uniformly from the remaining replay and 8 uniformly from the 512-row panel in
+each batch. Both arms use the same game/row order hash; A uses original policy
+targets and B uses the saved new policy targets. All other targets and the
+inherited Adam/loss setup match.
+
+Snapshots are fixed at 0, 128, 256, and 640 updates. Train, validation, and a
+fixed 512-row filtered-replay panel are evaluated at those snapshots. The
+replay panel is training data, not an independent holdout. Test positions are
+evaluated only for the parent and both arms after update 640; test outcomes
+cannot select a snapshot. Reports include row metrics and paired 5,000-repeat
+game-cluster intervals. A confidence interval that crosses zero does not show
+non-inferiority or absence of harm. The output and diagnostic snapshots live
+under `torus9/diagnostics/<run_id>` and are not registered or promoted as
+production checkpoints. No self-play, search, or Arena runs in this mode.
+
+Before launch, run the normal operator preflight and inspect its resolved split,
+source hashes, mixture, and budgets:
+
+```sh
+.venv/bin/python -m gocube_golden.orchestrator_v2.production_entrypoint job \
+  configs/operator/az23-r2-policy-target-mixture-20261012-v1.json \
+  --runs-root /absolute/path/runs --check
+```
+
 The compiler resolves each training row's actor model hash and exact actor
 checkpoint SHA through the canonical historical parent graph. Missing or
 ambiguous actors fail closed. The experiment launches a supervised training-adapter worker to build one derived, content-addressed
@@ -392,6 +475,25 @@ schedule as the first Policy Surprise comparison:
 разрешаемые до запуска; нельзя ссылаться этим списком на ещё не созданный candidate.
 Для будущих финалов используйте встроенные training/A/B арены.
 
+Для небольшого диагностического матча явно задайте в `arenas[]`
+`"small_diagnostic": true` и чётное число партий от 2. Такой job допускает
+только Arena без training, A/B и winner_selection. Используются те же GPU,
+16 workers и правила, но `strict_production` выключен: результат не является
+production Arena; малая выборка даёт лишь ограниченный игровой сигнал.
+
+Экспериментальный model-only Torus9 GraphNet 8×120 можно зарегистрировать только
+для Arena отдельным новым lineage, не изменяя исходный checkpoint:
+
+```bash
+.venv/bin/python -m tools.import_weightspace_arena --checkpoint /absolute/checkpoint.pt \
+  --runs-root /absolute/path/runs --lineage experiment-eval
+```
+
+Команда проверяет sidecar, SHA, тензоры и топологию; селектор для `arenas` —
+`experiment-eval/v001`. Для другого имени задайте `--checkpoint-id` явно. Это genesis без replay и optimizer, его нельзя использовать
+как training parent или в winner_selection. Для Arena обязателен обычный `job --check`.
+
+
 ```json
 {
   "schema": "gocube-operator-job-v1",
@@ -407,11 +509,15 @@ winner_selection заменяет parent, запрещает A/B и требуе
 `arenas` принимает id, candidate, reference, games, mcts_simulations, master_seed,
 tree_reuse; winner_selection — те же поля без id. Default master_seed=2026092902.
 
-### Судья Дао-ци для отдельной Torus9 Arena
+### Судья Дао-ци (Daoqi) в Torus9
 
-Добавьте `"referee": "daoqi"` в элемент `arenas`. Если поле опущено или имеет
-значение `"golden"`, используется обычное судейство Golden. Параметр доступен для
-отдельных сравнений. Поля `arena` и `winner_selection` используют Golden.
+Новые operator jobs Torus9 5CH используют Дао-ци по умолчанию в self-play,
+периодической Arena, online A/B и выборе победителя. Отдельная Arena тоже
+использует Дао-ци по умолчанию. Для отдельного исторического сравнения можно
+явно указать `"referee": "golden"` внутри элемента `arenas`. Offline A/B по
+историческому Golden replay сохраняет Golden, как и ранее зарегистрированные
+Golden jobs. Cube сохраняет правила Golden GoCube. Бот использует ту же команду
+`job`. Строка «Судья» входит в существующее сообщение TRAINING STARTED.
 
 ```json
 {
@@ -428,33 +534,26 @@ tree_reuse; winner_selection — те же поля без id. Default master_se
 }
 ```
 
-Сохраните JSON как `/tmp/daoqi-arena.json`, подставьте зарегистрированные
-чекпойнты Torus9 5CH и укажите фактический корень `runs`:
+Workflow и effective config фиксируют протокол, правила и исходный commit
+Daoqi `38e31dd05177a3fc6668c006eca74a4c9e983811`. Код исполнения готовит
+model-free oracle в `external/daoqi/` своего checkout. Нужны Git, `flock`,
+G++ и доступ к исходникам. Отсутствующий, зависший или несовместимый scorer
+останавливает вычисление либо даёт технический исход Arena. Лимит ходов
+остаётся техническим завершением.
 
-```bash
-V2=gocube_golden.orchestrator_v2.production_entrypoint
-.venv/bin/python -m "$V2" job /tmp/daoqi-arena.json --runs-root "$RUNS_ROOT" --check
-.venv/bin/python -m "$V2" job /tmp/daoqi-arena.json --runs-root "$RUNS_ROOT"
-```
+GoCube проверяет каждый ход и superko. Для терминальных узлов поиска
+переиспользуется один JSONL oracle на процесс, с ограниченным кешем по доске
+и коми. После двух пасов он сверяет доску с полной историей ходов и фиксирует тот же
+результат и карту владения для WDL, score, ownership и Arena. Серия Daoqi
+имеет отдельную идентичность и исключена из исторического Golden Elo.
 
-Для этого сравнения фиксируется Git-ревизия команды `job`, которая поддерживает
-судью. Checkpoint-ссылки сохраняют исходные ревизии своих lineage. При первом
-запуске дочерняя Arena собирает model-free oracle из Daoqi KataGo
-`38e31dd05177a3fc6668c006eca74a4c9e983811` в `external/daoqi/` своего
-checkout. Нужны Git, `flock`, G++ и доступ к репозиторию исходников.
-
-GoCube строго проверяет историю и каждый ход. После двух пассов один общий
-судья Дао-ци пересчитывает полную историю, сверяет доску и назначает результат
-при коми 1.5. При сбое oracle партия получает технический статус
-`ERROR_REFEREE` без счёта. Лимит ходов тоже остаётся техническим завершением.
-Манифест, сводка и записи партий содержат имя **Дао-ци (Daoqi)**, версию и
-параметры судьи, исходный commit и SHA-256 oracle. Эти результаты исключены из
-исторического Golden Elo.
-
-Оба участника этого входа загружаются из зарегистрированных GoCube checkpoint.
-Эта настройка подключает судью. Подключение игрока Daoqi требует отдельного
-адаптера ходов. Внутренняя оценка терминальных узлов поиска GoCube по-прежнему
-использует Golden.
+При продолжении старого job используйте его исходный JSON, run_id и execution
+pin. Для перехода с Golden создайте новый run_id и выберите исходный checkpoint
+как parent. Веса, Adam и его счётчики продолжаются, новый replay набирается под
+Дао-ци. Первые подходящие игры первого шарда выделяются целиком в фиксированную
+валидацию и хранятся по ссылке в checkpoint. Совместимые checkpoints Daoqi
+могут продолжать свой replay и валидацию. Offline replay с родителем Daoqi
+пока не поддерживается.
 
 ### Отдельная Arena GoCube против оригинального Daoqi
 
@@ -633,6 +732,26 @@ Durable state/lease защищают от дублирования; existing exe
 Для новых параметров нужен новый run_id. Не меняйте зарегистрированные parameters,
 resolved, checkpoint или replay вручную и не обходите immutable code pin.
 
+### Восстановление Git runtime после перезапуска хоста
+
+Если временный runtime worktree исчез, а Git сохранил его регистрацию,
+контроллер может завершиться с `RuntimeIntegrityError` и сообщением
+`is a missing but already registered worktree`. Для одиночного ordinary job
+на прерванном поколении проверьте, что прежние процессы завершились, затем
+запустите из чистого worktree ревизии с поддержкой восстановления:
+
+```bash
+.venv/bin/python -m "$V2" job "$PARAMETERS" --runs-root "$RUNS_ROOT" --check
+.venv/bin/python -m "$V2" job "$PARAMETERS" --runs-root "$RUNS_ROOT" --recover-runtime
+```
+
+Команда проверяет workflow и supervisor, восстанавливает worktree контроллера
+и дочернего процесса для исходного pin и при указанной ошибке переоткрывает
+существующий шаг с записью в историю. Supervisor сохраняет свою историю
+попыток, обычный runner продолжает с долговременного checkpoint и повторно
+использует зафиксированные self-play шарды. Для остальных ошибок действует
+обычная диагностика workflow и supervisor.
+
 Параметры находятся в `torus9/orchestration/jobs/<run_id>/`; workflow state и
 controller.log — в `torus9/orchestration/workflows/<run_id>/`. Branch checkpoints,
 training metrics, heartbeat и manifests — в соответствующей `active/<lineage>/`;
@@ -642,14 +761,14 @@ experiment state/report/arenas — в `experiments/<run_id>-ab-<test_id>/`.
 [training efficiency monitor](../diagnostics/training-efficiency-monitor.md);
 outputs пишите вне live run. Не профилируйте конкурентной GPU нагрузкой измеряемый job.
 
-В публичном parser нет команд `stop`, `restart`, `migrate`, `set-code-pin` или
+Для обычного training нет команд `stop`, `restart`, `migrate`, `set-code-pin` или
 `resume --force`. Не придумывайте их. Остановку/миграцию выполняйте только по
 явному запросу пользователя и существующей документированной процедуре конкретного
 runner. Изменение кода действующего run требует отдельного разрешения и worktree.
 
 Для обычного continuous runner SIGINT/SIGTERM контроллеру преобразуются в durable
 soft stop: активное поколение или арена завершается, затем lineage становится
-SOFT_STOPPED. При возобновлении тем же job запрос потребляется. Обработчики
+SOFT_STOPPED. Workflow сохраняет шаг обучения в состоянии SOFT_STOPPED. При возобновлении тем же job этот шаг выполняется повторно и запрос потребляется. Обработчики
 восстанавливаются после выхода. Эта процедура относится к continuous runner;
 не переносите её автоматически на offline experiment или отдельный arena worker.
 Подробности: [continuous-training.md](continuous-training.md). Сигнал посылается
@@ -659,7 +778,7 @@ SOFT_STOPPED. При возобновлении тем же job запрос п�
 
 RunMode перечисляет continuous, performance_tuning, arena, evaluation, experiment,
 calibration, workflow, scenario. Workflow actions: continuous_training, experiment,
-arena, calibration, adaptation_phase, select, stop. Эти runner/action interfaces
+arena, calibration, adaptation_phase, learning_curve, policy_target_mixture, select, stop. Эти runner/action interfaces
 существуют в движке, но **не являются альтернативной публичной границей запуска**.
 
 | Внутренний режим / интерфейс | Доступность оператору |
@@ -737,6 +856,16 @@ Telegram config сохраняется как стандартный `BLOCKED_CO
 возвращает delivery state и last_error_code. Применяются прежние правила
 `DELIVERY_UNCERTAIN` и `notifications-drain`, без обхода политики повторов.
 
+## Online startup provenance
+
+Ordinary training reports `ONLINE TRAINING STARTED`, the full parent selector
+and SHA256, inherited parent training seed, next generation, self-play tree reuse,
+learner budget, replay window/sampling, Arena cadence and stop condition.
+The durable startup event retains the parent's sampling mode and experiment arm.
+When continuing an offline Policy Surprise arm, both the startup report and
+Telegram explicitly distinguish uniform online replay from the parent's offline
+Policy Surprise weight. This provenance does not change either sampler or Adam.
+
 ## Как обновлять руководство
 
 Изменяя поддерживаемые параметры, ограничения, defaults, маршрутизацию или режимы,
@@ -754,7 +883,7 @@ Telegram config сохраняется как стандартный `BLOCKED_CO
 маркера ломают contract test и блокируют новый запуск. Старые job продолжают
 исполняться на своём прежнем commit; новую инструкцию читайте вместе с этим pin.
 
-<!-- reviewed-interface-sha256: b6e6e1b79a5ac4772ce60a47585e00d2481e40fb4b392bb32faccd8f7c17ecba -->
+<!-- reviewed-interface-sha256: 9549a8181aa018295b8ded383082821515172fd9babbae9113e8d8b651c1255f -->
 
 ## B64 bounded performance audit
 
@@ -831,3 +960,237 @@ PyTorch functional Adam path. Named singleton groups, order, options, unequal
 CPU clocks and serialized state remain intact. Unsupported execution options,
 heterogeneous groups and aliased parameters retain ordinary Adam dispatch.
 `configs/diagnostics/b64-next-speedup-nsys-20261007.json` selects its short trace.
+
+## One fresh self-play package: replay-budget snapshots
+
+Replay-budget jobs keep Golden rules for training and both snapshot Arenas. They require a Golden parent with historical validation data. Ordinary new online jobs use Daoqi by default.
+
+`job.replay_budget` is an opt-in one-generation experiment with exactly these fields:
+
+```json
+{"snapshots": [2560, 5120], "holdout_fraction": 0.1,
+ "split_seed": 2026101211, "arena_seed": 2026101212}
+```
+
+Use `training.iterations: 1`, `updates_per_iteration: 5120` and explicit ordinary
+self-play parameters. Exactly two positive increasing snapshots are required;
+the last must equal updates_per_iteration. No ab_tests, arenas or winner_selection
+may be supplied. Set `arena.every_iterations > 1` to disable the ordinary
+periodic arena for this one-generation job. `arena.games`, simulations and tree
+reuse apply to both snapshot arenas. The compiler appends two standard Arena
+actions referencing the saved training outputs and the original registered parent.
+Both use the explicit arena_seed, paired starts/color swap and standard outbox.
+No winner is automatically promoted. The job ends after the second Arena.
+
+Before generating games the adapter freezes ceil(fraction * games) whole game IDs
+using split_seed. Those games are saved with split=validation in the newly created
+shards; they are excluded from training in this generation AND from inherited
+training replay. No existing shard is edited. The holdout is a selection/diagnostic
+panel, not a fresh independent test after model selection. Actual eligible game and
+position counts are recorded (games with no eligible targets cannot enter a panel).
+
+One Adam trajectory trains on the same rolling window throughout. Each snapshot
+has full optimizer/counter state, metadata, hashes, accumulated step metrics and
+fixed evaluation panels (32 batches each: fresh holdout, old validation, training
+window). The metadata records actual processed updates; snapshot effective config
+retains the full planned generation budget. Snapshot labels are M<generation>-u<N>.
+They are sibling candidates sharing the actual parent and new generation replay;
+they are not additional self-play generations. Normal later training drops the
+one-shot replay_budget extension when inheriting a parent.
+
+Completed snapshots are atomically published and immutable. An interrupted
+unfinished generation can reuse completed self-play shards and continue from its
+last sealed snapshot; a completed generation is reused by the standard generation
+runner. Snapshot reload verifies model and full Adam tensors. Registration of
+snapshot graph nodes completes before the generation commit fence. Runtime remains
+under the standard generation worker permits, heartbeat, supervisor and controller.
+The standard terminal FAILED/STOPPED policy is unchanged; this is not a force-restart
+interface. For this mode training wall time includes snapshot evaluation/save and,
+after interruption, covers only the current attempt; see replay_budget timing note.
+
+Concrete job: `configs/operator/az29-fresh-replay-budget-20261012-v1.json`.
+Predeclared interpretation: compare both candidates against the original parent,
+apply Holm correction to the two paired sign-tests, require complete valid arenas
+and >50% candidate score for a positive claim. A larger numerical win rate alone
+does not establish superiority of 5120 over 2560. Analysis is performed from saved
+Arena evidence after completion; the job never changes its plan based on results.
+
+
+## Final ordinary-training Arena against an explicit reference
+
+Optional top-level `final_arena` accepts `reference` (registered selector), `games`,
+`mcts_simulations`, `master_seed`, and `tree_reuse`. It requires positive finite
+ordinary training, no A/B, winner_selection or replay_budget. The compiler pins the
+reference before launch and appends one standard Arena action using the actual
+final checkpoint from training outputs. Normal paired starts, notifications and
+supervision apply. It does not select/promote a model or extend training.
+Periodic Arena settings remain independent: set `arena.every_iterations` above the
+number of training iterations when only this final comparison is wanted.
+Concrete two-generation continuation: configs/operator/az30-online-two-generations-20261013-v1.json.
+
+
+## Diagnostic checkpoints for Arena
+
+Permanent public registration interface (Torus9 5CH):
+
+```bash
+.venv/bin/python -m gocube_golden.orchestrator_v2.production_entrypoint register-diagnostic-checkpoint CONFIG --runs-root ROOT --check
+.venv/bin/python -m gocube_golden.orchestrator_v2.production_entrypoint register-diagnostic-checkpoint CONFIG --runs-root ROOT
+```
+
+CONFIG has exactly `schema: "gocube-diagnostic-checkpoint-registration-v1"`,
+`lineage_id`, `parent` (registered selector), `report` (`path` absolute and
+`sha256` prefixed digest), `arm` and nonnegative integer `updates`.
+The completed report must contain its exact registered `parent` reference and
+`snapshots[arm][str(updates)]` with `path`, `sha256`, `model_hash`. The snapshot
+must reside inside the report directory, contain `diagnostic_only: true`,
+matching `parent`, `arm`, `updates_from_parent`, `model_hash`, and
+`model_state_dict` compatible with the parent's current 5CH adaptation model.
+This contract supports future diagnostic producers using the same report/payload
+fields; arbitrary checkpoint formats are rejected. CPU tensor loading, shape,
+finiteness and model hash checks run before publication; there is no inference.
+
+Registration copies checkpoint bytes unchanged into a new archived evaluation-only
+owner. It generates minimal Arena metadata from the verified parent architecture,
+records source report/snapshot SHA and actual source parent in provenance, and
+publishes the prepared directory atomically. No source artifact is edited.
+Its graph node is an evaluation root, without invented fresh replay. Repeating
+identical registration is idempotent; conflicting lineage IDs are rejected.
+`--check` writes nothing. Registration is not a training/game lifecycle event.
+
+Use the returned `lineage_id/arm-uUPDATE` selector in ordinary `job.arenas`
+(candidate or reference), then run `job --check` and `job` as usual. Arena retains
+standard notifications, pinned runtime, integrity checks, paired starts and
+supervision. Registration does not promote a model: ordinary training, A/B parent
+and winner-selection continuation reject these evaluation-only checkpoints.
+A future training promotion requires an explicit replay/optimizer continuation
+contract. Existing production checkpoint handling is unchanged.
+
+## D270 policy-target transfer pilot
+
+The reanalysis/transfer diagnostic is available only through
+`production_entrypoint d270-policy-target-pilot CONFIG`. Read this section and
+run the same command with `--check` before execution. The check verifies the
+AZ23 B/M269 checkpoint and complete Adam state, confirms D270 is absent from
+the parent's replay, verifies D270 shard/raw-game SHA identities and actor
+hashes, freezes the split and selected positions, and validates the selected
+raw full states against saved observations, legal masks, and original targets.
+It does not write output or run search/training. The configured output must be a new directory outside
+`runs_root`.
+
+The pilot splits whole D270 games into train/validation/test at 70/15/15 with
+seed `2026101207`, then selects 512/128/128 eligible positions, at most one per
+game and balanced across four ply phases (plies 1–8, 9–24, 25–64, 65+) and both
+colors. It records the full selection before search. A 16-train-position,
+1,600-simulation timing pilot is included in the frozen train sample. Compute
+is uncapped; the timing estimate does not reduce or otherwise change the
+sample.
+
+Each selected position is reconstructed from its saved full state, including
+positional-superko history, and checked against the saved observation and legal
+mask. Search uses fixed AZ23 B/M269, a fresh tree, root noise off, and 1,600
+simulations. It saves prior, visits, Q, final policy, actual visit budget, and
+the original policy/WDL/ownership/score targets. No new complete games are
+played.
+
+Both learner branches start from the same M269 model and full Adam state, use
+the same seed and sample order, and run exactly 128 updates at LR `2.5e-5`,
+batch 64, clip 8. A trains on the stored policy; B trains on the reanalyzed
+policy. WDL, ownership, and score targets remain the original D270 values.
+Test metrics are read only after both branches finish their fixed 128 updates.
+Diagnostic checkpoints and targets are written outside the production
+lineage. There is no Arena, self-play, or automatic promotion.
+
+The report compares parent/A/B policy CE and KL to original and new targets on
+the same positions, plus WDL CE/Brier, ownership CE, score MSE/MAE, and policy
+change from the parent. Its primary B−A test KL to new targets uses 5,000
+paired game-cluster bootstrap draws with a fixed seed. This measures target
+transfer, not target quality or playing strength. The teacher model, search
+budget, root noise, and tree state all differ from historical targets; D270
+has prior investigative exposure and is not fully independent. Other-head
+deltas are reported as paired B−A game-cluster intervals; only a clear test
+deterioration in those heads blocks the separate-usefulness candidate rule.
+
+The command does not resume an existing output directory. If interrupted,
+preserve that partial directory and use a new empty output path for a fresh
+run. Example configuration:
+`configs/diagnostics/d270-policy-target-pilot-20261012.json`.
+
+```bash
+.venv/bin/python -m gocube_golden.orchestrator_v2.production_entrypoint \
+  d270-policy-target-pilot configs/diagnostics/d270-policy-target-pilot-20261012.json --check
+.venv/bin/python -m gocube_golden.orchestrator_v2.production_entrypoint \
+  d270-policy-target-pilot configs/diagnostics/d270-policy-target-pilot-20261012.json
+```
+
+## Frozen replay learning curve (opt-in diagnostic)
+
+`gocube-operator-job-v1` accepts an exclusive `learning_curve` section, with
+`parent`, `run_id` and optional `topology: torus9`. Do not combine it with
+training, execution, self_play, arena, arenas, ab_tests or winner_selection.
+It runs through `production_entrypoint job CONFIG --runs-root ROOT --check`
+and then the same command without `--check`, using the normal immutable runtime,
+durable workflow controller/lease and standard lifecycle outbox. No self-play,
+Arena or MCTS occurs. No production checkpoint/lineage/winner is registered.
+The controller launches a signed training worker through the existing SupervisorV2
+with its default policy; model inference and optimizer steps stay in that worker.
+The internal worker command is not a public launch interface. Its runtime HEAD,
+training permit, run ID and code identity must match the sealed request.
+
+See `configs/diagnostics/h269-m270-learning-curve-20261011.json` and
+[learning-curve.md](learning-curve.md). `source` is the consecutive registered
+checkpoint describing the historical full rolling replay after `parent`.
+Resolver verifies the source/parent graph, manifests, every shard SHA, compatible
+5CH targets and the complete inherited Adam/model/clocks. The historical **train
+split** is used, exactly as the ordinary learner; historical validation rows do
+not become training rows. No replay window is synthesized.
+
+Required diagnostic fields: `source` (lineage/checkpoint selector), `output`
+(absolute exclusive directory outside and not containing runs_root).
+Defaults: `batch_size:64` (only 64 supported), `gradient_clip:8`,
+`arms:{A:0.0001,B:0.000025}`, `snapshots:[0,64,256,640,1280,2560]`,
+`evaluation_seed:2026101101`, `full_positions:16384`, `fresh_positions:8192`,
+`old_positions:4096`. Exactly A/B with finite positive LR below 1; clip finite
+positive; snapshots unique increasing integers starting at zero, at least two,
+ending at at most 2560. Panel counts integers 1–65536; seed nonnegative integer.
+Each branch loads the same parent Adam once and continues its own trajectory.
+There is no warmup and no automatic optimizer reset. Ordered sampled game/row
+hashes are collected on actual ordinary steps and must match between branches.
+
+All evaluations use fixed uniform position samples without replacement and
+**equal position weights**. The full panel estimates the learner distribution;
+separate fresh/old panels are never averaged to replace it. Persisted panels
+identify shard SHA/game/row, generation sizes and seed. Raw training logits and
+original targets/reductions define policy CE/KL, WDL CE, ownership CE, normalized
+score MSE, original total loss, Brier and score MAE in points. Row metrics and
+paired game-cluster bootstrap intervals are saved; these training-data curves
+are not holdout or strength measurements.
+
+Each update records parameter step norm, relative norm, clip factor and gradient
+norms. Before steps 1 and each interior snapshot+1, plus the final step, the
+full fixed-panel gradient is compared to the actual Adam parameter displacement;
+`fixed_gradient_at_update` identifies the pre-step location. A negative dot
+means a locally descending direction. The last comparison uses theta at
+max_updates-1 and the last step, with no extra update. Diagnostics preserve
+model mode, gradients and RNG; Adam moments/clocks are untouched. Snapshots
+record parameter change from parent by trunk/head and retain the complete Adam.
+
+Snapshots use sealed exclusive directories and atomic publication. Re-entry
+with the exact same config/code pin verifies every saved snapshot and panel,
+then continues from the last complete snapshot. Interrupted, unpublished work
+may be recomputed; sealed evidence is never overwritten. Completed re-entry
+performs no updates. Do not edit registered parameters, sources or snapshots.
+Outputs include config.json, panels.json, A/B/update-NNNN/{checkpoint.pt,
+metrics.json,row-metrics.pt,steps.json,seal.json}, report.json, runtime heartbeats
+and standard notifications. Passive throughput/GPU measurement uses the external
+training efficiency monitor, with its output outside this diagnostic directory.
+
+For a **separate** confirmation job only, `exclude_games:{path:ABSOLUTE,
+sha256:"sha256:..."}` selects a frozen manifest containing exactly
+`schema:"gocube-learning-curve-exclusions-v1"` and nonempty unique `game_ids`.
+All excluded games must be fresh training games of the source generation.
+Their whole games are removed from every training bucket and training evaluation
+panel; a separate `heldout-fresh` panel evaluates them. Both control/candidate
+must share this exclusion set and start from the pre-fresh parent. Never label
+existing models that trained on these games as holdout models. Freeze the
+confirmation split and short budget before running that second job.

@@ -48,7 +48,7 @@ jobs:
       - name: Run the pinned Daoqi Torus9 rule differential
         run: |
           tools/katago_reference/build_oracle.sh --daoqi
-          python -m pytest -q tests/test_daoqi_rules.py tests/test_daoqi_arena_referee.py -m katago_reference
+          python -m pytest -q tests/test_daoqi_rules.py tests/test_daoqi_arena_referee.py tests/test_operator_pause_selfplay.py -m katago_reference
 
       - name: Verify current Golden entrypoints
         run: |

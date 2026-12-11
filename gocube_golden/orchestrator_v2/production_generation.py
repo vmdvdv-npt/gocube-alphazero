@@ -145,9 +145,12 @@ class ProductionTrainOne:
         self.runtime_manager = ImmutableRuntimeManager(self.repo_root)
 
     def launch_replay_preparation(self, *, command, runtime, experiment_id, attempt):
+        return self.launch_training_worker(command=command, runtime=runtime, run_id=experiment_id, attempt=attempt)
+
+    def launch_training_worker(self, *, command, runtime, run_id, attempt):
         env = runtime.environment(os.environ)
         with _child_execution_permit(action_type="generation", topology="torus9",
-                                     run_id=experiment_id, code_identity=runtime.commit,
+                                     run_id=run_id, code_identity=runtime.commit,
                                      attempt=attempt) as permit:
             env["AZ_V2_EXECUTION_PERMIT"] = canonical_json(dict(permit))
             env["AZ_V2_EXECUTION_PERMIT_KEY"] = os.environ["AZ_V2_EXECUTION_PERMIT_KEY"]
@@ -300,6 +303,10 @@ class ProductionTrainOne:
 
 def run_generation_worker(request_path: str | Path, result_path: str | Path) -> None:
     payload = _read_json(Path(request_path).resolve())
+    if payload.get("schema") == "gocube-torus9-offline-scratch-v1":
+        from .scratch_worker import run_worker
+        run_worker(payload, Path(result_path))
+        return
     if payload.get("schema") != TRAIN_ONE_REQUEST_SCHEMA:
         raise ValueError("unsupported train_one request schema")
     execution_commit = payload.get("execution_code_commit")
@@ -364,3 +371,16 @@ def run_generation_worker(request_path: str | Path, result_path: str | Path) -> 
 
 
 __all__ = ["ProductionTrainOne", "TRAIN_ONE_REQUEST_SCHEMA", "TRAIN_ONE_RESULT_SCHEMA", "run_generation_worker"]
+
+
+def launch_learning_curve_worker(*, command, runtime, output, run_id, attempt):
+    import subprocess
+    from ..process_supervision import start_owned_child
+
+    with _child_execution_permit(action_type='training', topology='torus9', run_id=run_id,
+                                 code_identity=runtime.commit, attempt=attempt):
+        env = runtime.environment(os.environ)
+        with (output / 'worker.log').open('ab') as log:
+            def popen(*args, **kwargs):
+                return subprocess.Popen(*args, stdout=log, stderr=subprocess.STDOUT, **kwargs)
+            return start_owned_child(command, cwd=runtime.path, env=env, popen=popen)

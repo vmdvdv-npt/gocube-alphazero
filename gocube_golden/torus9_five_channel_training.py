@@ -30,7 +30,7 @@ from .process_supervision import atomic_write_json, atomic_write_text
 from .provenance import file_sha256
 from .torus9_adaptation import (
     AdaptationModel, AdaptationTrainer, FINGERPRINT, activation,
-    game_targets, save_torch, selfplay, validate_game,
+    game_targets, save_torch, selfplay, target_fingerprint, validate_game,
 )
 from .torus9_pcr import position_telemetry, resolve_search_mode, search_description
 from .torus9_new_komi_guard import assert_new_komi_training_checkpoint_metadata
@@ -48,7 +48,8 @@ class OrdinaryTrainer(AdaptationTrainer):
         raw = torch.load(checkpoint, map_location='cpu', weights_only=False)
         meta = raw['metadata']
         assert_new_komi_training_checkpoint_metadata(meta)
-        if meta.get('target_fingerprint') != FINGERPRINT or meta.get('komi') != 1.5:
+        from tools.arena_profiles.daoqi_referee import referee_contract
+        if meta.get('target_fingerprint') not in (FINGERPRINT, target_fingerprint(referee_contract(1.5))) or meta.get('komi') != 1.5:
             raise ValueError('Ordinary 5CH target/komi mismatch')
         self.model = AdaptationModel().to(device)
         self.model.load_state_dict(raw['model_state_dict'], strict=True)
@@ -222,18 +223,21 @@ class OrdinaryTrainer(AdaptationTrainer):
                     'gradient_clip': self.gradient_clip, 'batch_size': self.batch_size,
                     'l2_sp_coefficient': 0.}
 
-    def save(self, path, *, config_hash, parent, replay_buckets):
+    def save(self, path, *, config_hash, parent, replay_buckets, referee=None, validation_buckets=None):
         self.validate_clocks()
         meta = {'architecture_id': self.model.architecture_id,
                 'architecture_config': self.model.architecture_config, 'observation_shape': [5,81],
                 'model_hash': model_hash(self.model), 'komi': 1.5, 'training_ready': True,
-                'target_fingerprint': FINGERPRINT, 'ordinary_schema': SCHEMA,
+                'target_fingerprint': target_fingerprint(referee), 'ordinary_schema': SCHEMA,
                 'ordinary_update': self.update, 'config_hash': config_hash,
                 'parent_checkpoint': parent, 'learning_rate': self.learning_rate,
                 'gradient_clip': self.gradient_clip, 'batch_size': self.batch_size}
+        if referee is not None:
+            meta['referee'] = referee
         save_torch(path, {'metadata': meta, 'model_state_dict': self.model.state_dict(),
             'optimizer_state_dict': self.optimizer.state_dict(), 'ordinary_update': self.update,
-            'clock_origin': self.clock_origin, 'seed': self.seed, 'replay_buckets': replay_buckets})
+            'clock_origin': self.clock_origin, 'seed': self.seed, 'replay_buckets': replay_buckets,
+            **({'validation_buckets': validation_buckets} if referee is not None else {})})
         atomic_write_json(path.with_suffix('.metadata.json'), {**meta, 'artifact_sha256': file_sha256(path)})
 
 
@@ -309,20 +313,25 @@ class OrdinaryReplayWindow(Sequence):
         return self
 
 
-def load_replay(buckets, *, split):
+def read_replay_shard(path, sha, *, contract=FINGERPRINT):
+    path = Path(path)
+    if file_sha256(path) != sha:
+        raise ValueError('Replay SHA mismatch')
+    raw = torch.load(path, map_location='cpu', weights_only=False)
+    if raw['contract'] != contract:
+        raise ValueError('Replay target contract mismatch')
+    return raw
+
+
+def load_replay(buckets, *, split, contract=FINGERPRINT):
     games, seen = [], set()
     for bucket in buckets:
         for ref in bucket['shards']:
-            path = Path(ref['path'])
-            if file_sha256(path) != ref['sha']:
-                raise ValueError('Replay SHA mismatch')
-            raw = torch.load(path, map_location='cpu', weights_only=False)
-            if raw['contract'] != FINGERPRINT:
-                raise ValueError('Replay target contract mismatch')
+            raw = read_replay_shard(ref['path'], ref['sha'], contract=contract)
             for game in raw['games']:
                 if game.get('split') != split:
                     continue
-                validate_game(game)
+                validate_game(game, contract=contract)
                 if game['actor_hash'] != raw['actor_hash']:
                     raise ValueError('Replay actor mismatch')
                 if game['game_id'] in seen:
@@ -354,6 +363,14 @@ def validate_config(config):
         raise ValueError('Unsupported ordinary training contract')
     if config.self_play.get('komi') != 1.5 or config.replay.get('cap') is not None:
         raise ValueError('Ordinary training requires komi=1.5 and uncapped replay')
+    if 'referee' in config.self_play:
+        from tools.arena_profiles.daoqi_referee import referee_contract
+        referee = referee_contract(1.5)
+        if (config.topology != 'torus9' or config.to_dict()['self_play']['referee'] != referee
+                or config.compatibility.get('target_fingerprint') != target_fingerprint(referee)):
+            raise ValueError('Ordinary training requires the pinned Torus9 Daoqi referee contract')
+        if config.extensions.get('offline_ab_replay') or config.self_play['games_per_iteration'] < 2:
+            raise ValueError('Daoqi ordinary training requires online play and at least two games')
     if int(config.replay['generations']) <= 0:
         raise ValueError('Replay window must be positive')
     caps = resolve_search_mode(config.self_play)
@@ -385,9 +402,13 @@ def validate_config(config):
 
 
 def publish_selfplay_shard(path, result, model, cfg, caps, *, expected, generation,
-                           offset, number, games_count, mark):
+                           offset, number, games_count, mark, heldout_ids=(), new_validation=False):
     """Publish one production shard, including its raw games and durable identity."""
     identity_path = path.with_suffix('.identity.json')
+    referee = cfg.to_dict()['self_play'].get('referee') if 'referee' in cfg.self_play else None
+    contract = target_fingerprint(referee)
+    if any(getattr(record, 'referee', None) != referee for record in result.records):
+        raise ValueError('Mixed referee contracts in self-play results')
     raw_path = path.with_suffix('.games.jsonl.gz')
     raw_path.parent.mkdir(parents=True, exist_ok=True)
     temporary = raw_path.with_suffix('.tmp')
@@ -401,15 +422,22 @@ def publish_selfplay_shard(path, result, model, cfg, caps, *, expected, generati
     games = []
     for i, record in enumerate(result.records):
         mark('target-build', offset+i,games_count)
+        if referee is not None and record.technical_termination == 'TRUNCATED_MOVE_LIMIT':
+            continue
         game = game_targets(record)
         if game is None:
             continue
-        game['split'] = 'train'
-        validate_game(game)
+        game['split'] = 'validation' if game['game_id'] in heldout_ids else 'train'
+        validate_game(game, contract=contract)
         games.append(game)
+    if new_validation:
+        if len(games) < 2:
+            raise ValueError('First Daoqi shard needs at least two games with learner targets')
+        for game in games[:max(1, min(8, len(games) // 8))]:
+            game['split'] = 'validation'
     if len(result.records) != number:
         raise ValueError('Incomplete self-play batch')
-    save_torch(path, {'contract': FINGERPRINT, 'actor_hash': model_hash(model),
+    save_torch(path, {'contract': contract, 'actor_hash': model_hash(model),
         'games': games, 'raw_games_sha': file_sha256(raw_path), 'generation': generation,
         'selfplay_simulations': None if caps else cfg.self_play['mcts_simulations'],
         **({'search_mode': 'pcr', 'pcr': dict(cfg.self_play['pcr'])} if caps else {})})
@@ -417,8 +445,14 @@ def publish_selfplay_shard(path, result, model, cfg, caps, *, expected, generati
     telemetry = dict(result.telemetry)
     pcr_telemetry = position_telemetry(result.records, caps) if caps else {}
     if caps:
-        if pcr_telemetry['training_positions'] != sum(len(g['score']) for g in games):
+        excluded = sum(p.training_eligible for record in result.records
+                       if referee is not None and record.technical_termination is not None for p in record.positions)
+        if pcr_telemetry['training_positions'] - excluded != sum(len(g['score']) for g in games):
             raise ValueError('PCR learner position count drift')
+        if referee is not None or heldout_ids:
+            heldout = sum(len(g['score']) for g in games if g['split'] == 'validation')
+            pcr_telemetry['validation_positions'] = heldout
+            pcr_telemetry['training_positions'] -= excluded + heldout
     telemetry.update(pcr_telemetry)
     atomic_write_json(path.with_suffix('.telemetry.json'), telemetry)
     atomic_write_json(identity_path, {'request': expected, 'shard': shard,
@@ -433,9 +467,22 @@ def run_generation(resolved):
     require_engine_execution(__name__, action='training', topology='torus9')
     cfg = resolved.effective_config.config
     validate_config(cfg)
+    budget = cfg.to_dict()['extensions'].get('replay_budget')
+    if budget:
+        from .orchestrator_v2.replay_budget import parameters, frozen_split, read_snapshot, save_snapshot, publish_snapshots
+        budget = parameters(dict(budget), cfg.training['optimizer_steps_per_iteration'])
     if resolved.execution_overrides:
         raise ValueError('5CH execution overrides are not supported')
     caps = resolve_search_mode(cfg.self_play)
+    referee = cfg.to_dict()['self_play'].get('referee') if 'referee' in cfg.self_play else None
+    contract = target_fingerprint(referee)
+    referee_options = {}
+    if referee is not None:
+        from tools.arena_profiles.daoqi_referee import prepare_oracle
+        oracle, actual = prepare_oracle(cfg.self_play['komi'])
+        if any(actual.get(key) != value for key, value in referee.items()):
+            raise ValueError('Prepared Daoqi referee differs from the pinned training contract')
+        referee_options = {'referee': referee, 'daoqi_oracle': str(oracle)}
     from .orchestrator_v2.offline_replay import iteration_input
     offline = iteration_input(cfg, resolved.generation)
     root, generation = resolved.output_lineage.root, resolved.generation
@@ -457,7 +504,16 @@ def run_generation(resolved):
                                seed=seed, device=device, replay_sampling=cfg.replay.get("sampling"),
                                allow_seed_change=allow_seed_change)
     raw_parent = torch.load(parent.path, map_location='cpu', weights_only=False)
-    if raw_parent['metadata'].get('ordinary_schema') == SCHEMA:
+    parent_contract = raw_parent['metadata']['target_fingerprint']
+    if referee is not None:
+        compatible = parent_contract == contract and raw_parent['metadata'].get('referee') == referee
+        if not compatible and (parent.ref.lineage_id == root.name or parent_contract != FINGERPRINT):
+            raise ValueError('Incompatible Daoqi parent replay contract')
+        buckets = raw_parent['replay_buckets'] if compatible else []
+        validation_buckets = raw_parent['validation_buckets'] if compatible else []
+    elif parent_contract != FINGERPRINT:
+        raise ValueError('Golden training cannot consume Daoqi replay')
+    elif raw_parent['metadata'].get('ordinary_schema') == SCHEMA:
         buckets = raw_parent['replay_buckets']
     else:
         if parent.ref.to_dict() != cfg.extensions['adaptation_parent']:
@@ -465,13 +521,18 @@ def run_generation(resolved):
         buckets = cfg.to_dict()['extensions']['initial_replay_buckets']
         if {s['sha'] for b in buckets for s in b['shards']} != set(raw_parent['metadata']['replay_ids']):
             raise ValueError('Adaptation replay differs from parent checkpoint')
-    validation = load_replay(cfg.extensions['validation_buckets'], split='validation')
+    if referee is None:
+        validation_buckets = cfg.extensions['validation_buckets']
+    new_validation = not validation_buckets
+    validation = None if new_validation else load_replay(validation_buckets, split='validation', contract=contract)
     # Validate inherited data before allocating self-play workers.
-    inherited = load_replay(buckets, split='train')
-    if {g['game_id'] for g in inherited} & {g['game_id'] for g in validation}:
-        raise ValueError('Validation leaked into replay')
-    del inherited, raw_parent
-    baseline = trainer.evaluate(validation)
+    if buckets:
+        inherited = load_replay(buckets, split='train', contract=contract)
+        if validation is not None and {g['game_id'] for g in inherited} & {g['game_id'] for g in validation}:
+            raise ValueError('Validation leaked into replay')
+        del inherited
+    del raw_parent
+    baseline = None if new_validation else trainer.evaluate(validation)
     heartbeat = Path(os.environ.get('AZ_DRIVER_HEARTBEAT_PATH', root / 'runtime' / 'heartbeats' / f'generation-{generation:04d}.json'))
     heartbeat_writer = TrainingHeartbeat(heartbeat, generation)
     mark = heartbeat_writer.mark
@@ -486,6 +547,11 @@ def run_generation(resolved):
         fresh_shards = []
         shard_telemetry = []
         games_count = int(cfg.self_play['games_per_iteration'])
+        heldout_ids = set()
+        if budget:
+            if offline is not None:
+                raise ValueError('replay_budget requires fresh self-play')
+            heldout_ids = frozen_split(root, generation, games_count, budget)
         if offline is None:
             for offset in range(0, games_count, 128):
                 number = min(128, games_count-offset)
@@ -513,10 +579,12 @@ def run_generation(resolved):
                     workers=int(cfg.execution['workers']), simulations=caps.full_simulations if caps else int(cfg.self_play['mcts_simulations']),
                     **({'search_mode': 'pcr', 'pcr': dict(cfg.self_play['pcr'])} if caps else {}),
                     **({'tree_reuse': True} if cfg.self_play.get('tree_reuse', False) else {}),
+                    **referee_options,
                     progress=lambda d,n: mark('selfplay',offset+d,games_count))
                 shard, pcr_telemetry = publish_selfplay_shard(
                     path, result, trainer.model, cfg, caps, expected=expected, generation=generation,
-                    offset=offset, number=number, games_count=games_count, mark=mark)
+                    offset=offset, number=number, games_count=games_count, mark=mark,
+                    heldout_ids=heldout_ids, new_validation=new_validation and offset == 0)
                 fresh_shards.append(shard)
                 if caps:
                     shard_telemetry.append(pcr_telemetry)
@@ -528,10 +596,14 @@ def run_generation(resolved):
             games_count = 0
         fresh_path = root / 'replay' / f'iter-{generation:02d}-fresh.json'
         fresh_bucket = {'generation': generation, 'shards': fresh_shards}
+        if new_validation:
+            validation_buckets = [{'generation': generation, 'shards': fresh_shards[:1]}]
+            validation = load_replay(validation_buckets, split='validation', contract=contract)
+            baseline = trainer.evaluate(validation)
         atomic_write_json(fresh_path, fresh_bucket)
         buckets = (offline['buckets'] if offline is not None else
                    (list(buckets)+[fresh_bucket])[-int(cfg.replay['generations']):])
-        games = load_replay(buckets,split='train')
+        games = load_replay(buckets, split='train', contract=contract)
         if {g['game_id'] for g in games} & {g['game_id'] for g in validation}:
             raise ValueError('Validation leaked into training')
         rolling_path = root / 'replay' / f'rolling-after-{generation:02d}.jsonl'
@@ -545,6 +617,40 @@ def run_generation(resolved):
             trainer.sampling_telemetry = SamplingTelemetry(games, evidence, cache_ref, spec['weight'], trainer.replay_sampling['mode'])
         updates = int(cfg.training['optimizer_steps_per_iteration'])
         metrics = []
+        start_update = 0
+        evaluations = {}
+        origin_update = trainer.update
+        if budget:
+            holdout = load_replay([fresh_bucket], split='validation')
+            actual_heldout = {g['game_id'] for g in holdout}
+            if not actual_heldout <= heldout_ids or actual_heldout & {g['game_id'] for g in games}:
+                raise ValueError('Whole-game holdout leaked or changed')
+            present = [u for u in budget['snapshots'] if (root/'snapshots'/f'u{u}').exists()]
+            if present != budget['snapshots'][:len(present)]:
+                raise ValueError('Replay-budget snapshots contain a gap')
+            for update in budget['snapshots']:
+                path = root/'snapshots'/f'u{update}'
+                if not path.exists():
+                    break
+                evidence = read_snapshot(path)
+                if (evidence['parent'] != parent.ref.to_dict() or evidence['config'] != cfg.fingerprint
+                        or evidence['update'] != update or evidence['ordinary_update'] != origin_update + update):
+                    raise ValueError('Snapshot resume identity mismatch')
+                trainer = OrdinaryTrainer(path/'checkpoint.pt', learning_rate=cfg.training['learning_rate'],
+                    gradient_clip=cfg.training.get('gradient_clip', 1.0), batch_size=cfg.training['batch_size'],
+                    seed=seed, device=device)
+                if trainer.update != origin_update + update:
+                    raise ValueError('Snapshot resume Adam clock mismatch')
+                start_update, metrics, evaluations = update, evidence['metrics'], evidence['evaluations']
+            if not start_update:
+                evaluations['0'] = {'heldout_fresh': trainer.evaluate(holdout),
+                                     'historical_validation': baseline, 'train_window': trainer.evaluate(games)}
+            atomic_write_json(root/'training'/'replay-budget-data.json', {
+                'planned_holdout_games': len(heldout_ids), 'actual_holdout_games': len(actual_heldout),
+                'holdout_positions': holdout.positions, 'training_positions': games.positions,
+                'fresh_generation': generation, 'holdout_game_ids': sorted(actual_heldout),
+                'sampling': 'uniform-over-positions', 'validation_sampling': '32 fixed batches per panel'})
+
         if device.startswith('cuda'):
             torch.cuda.synchronize()
             torch.cuda.reset_peak_memory_stats()
@@ -559,7 +665,7 @@ def run_generation(resolved):
             saved = training_snapshot().load(lambda stream: torch.load(stream, map_location="cpu", weights_only=True))
             if saved is not None:
                 metrics, elapsed = saved["metrics"], saved["elapsed"]
-                if saved["update"] != trainer.update + len(metrics) or len(metrics) > updates:
+                if saved["update"] != origin_update + len(metrics) or not start_update <= len(metrics) <= updates:
                     raise ValueError("pause snapshot optimizer clock mismatch")
                 trainer.model.load_state_dict(saved["model"], strict=True)
                 trainer.optimizer.load_state_dict(saved["optimizer"])
@@ -579,13 +685,29 @@ def run_generation(resolved):
                                         "saved_games": 0, "updates": i, "snapshot": snapshot.reference()})
             metrics.append(trainer.step(games))
             mark('training',i+1,updates)
+            if budget and i+1 in budget['snapshots']:
+                evaluations[str(i+1)] = {'heldout_fresh': trainer.evaluate(holdout),
+                    'historical_validation': trainer.evaluate(validation), 'train_window': trainer.evaluate(games)}
+                saved = save_snapshot(trainer, root, i+1, cfg, parent, buckets, metrics, evaluations)
+                checked = OrdinaryTrainer(saved/'checkpoint.pt', learning_rate=cfg.training['learning_rate'],
+                    gradient_clip=cfg.training.get('gradient_clip', 1.0), batch_size=cfg.training['batch_size'],
+                    seed=seed, device='cpu')
+                if model_hash(checked.model) != model_hash(trainer.model):
+                    raise ValueError('Budget snapshot reload changed model')
+                for name, parameter in trainer.model.named_parameters():
+                    restored = dict(checked.model.named_parameters())[name]
+                    for key in ('step', 'exp_avg', 'exp_avg_sq'):
+                        if not torch.equal(trainer.optimizer.state[parameter][key].cpu(), checked.optimizer.state[restored][key].cpu()):
+                            raise ValueError('Budget snapshot reload changed Adam')
+                del checked
+
         if device.startswith('cuda'):
             torch.cuda.synchronize()
         training_wall = elapsed + time.perf_counter() - training_started
         performance = {'training_wall_time_sec': training_wall,
                        'training_minutes': training_wall / 60,
-                       'optimizer_updates_per_sec': updates / training_wall,
-                       'samples_per_sec': updates * trainer.batch_size / training_wall,
+                       'optimizer_updates_per_sec': (updates-start_update) / training_wall,
+                       'samples_per_sec': (updates-start_update) * trainer.batch_size / training_wall,
                        'processed_samples': updates * trainer.batch_size,
                        'peak_allocated_vram_bytes': torch.cuda.max_memory_allocated() if device.startswith('cuda') else None,
                        'peak_reserved_vram_bytes': torch.cuda.max_memory_reserved() if device.startswith('cuda') else None}
@@ -593,8 +715,8 @@ def run_generation(resolved):
         if not all(math.isfinite(v) for v in result_validation.values()):
             raise FloatingPointError('Nonfinite validation')
         checkpoint_path = root / 'checkpoints' / f'M{generation}.pt'
-        trainer.save(checkpoint_path, config_hash=cfg.fingerprint,
-                     parent=parent.ref.to_dict(), replay_buckets=buckets)
+        trainer.save(checkpoint_path, config_hash=cfg.fingerprint, parent=parent.ref.to_dict(),
+                     replay_buckets=buckets, referee=referee, validation_buckets=validation_buckets)
         reloaded = OrdinaryTrainer(checkpoint_path, learning_rate=cfg.training['learning_rate'],
                                    gradient_clip=cfg.training.get('gradient_clip', 1.0),
                                    batch_size=cfg.training['batch_size'],
@@ -613,6 +735,10 @@ def run_generation(resolved):
             if trainer.sampling_telemetry.draws != updates * trainer.batch_size:
                 raise ValueError('Replay sampling draw budget drift')
             performance['sampling'] = trainer.sampling_telemetry.report()
+        if budget:
+            performance['replay_budget'] = {'evaluations': evaluations, 'snapshots': budget['snapshots'],
+                'resumed_at_update': start_update, 'updates_this_attempt': updates-start_update,
+                'timing_note': 'This attempt includes snapshot evaluation/save; not isolated optimizer time.'}
         performance['mean_losses'] = mean_losses
         performance['mean_total_loss'] = sum(mean_losses.values())
         atomic_write_json(training_path, {'updates': metrics,'baseline_validation': baseline,'validation': result_validation, 'performance': performance})
@@ -651,6 +777,8 @@ def run_generation(resolved):
         publish_checkpoint_graph(root=root,parent=parent.ref,checkpoint=checkpoint_ref,fresh_replay=fresh_ref,
             effective_config=resolved.effective_config.ref,generation_commit=marker_ref,
             artifact_identities=identities,checkpoint_reload_verified=True)
+        if budget:
+            publish_snapshots(root, generation, parent, resolved.effective_config.ref, fresh_ref, budget)
         atomic_write_text(marker_path,marker_text)
         mark('committed',updates,updates)
         return GenerationExecutionResult(generation,True,checkpoint_ref,marker_ref,fresh_ref)

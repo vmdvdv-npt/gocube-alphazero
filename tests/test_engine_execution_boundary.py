@@ -114,3 +114,11 @@ def test_standalone_decision_cannot_wake_legacy_training(monkeypatch, tmp_path):
         with pytest.raises(RuntimeError, match='execution permit'):
             write_decision(tmp_path, action, 'unused')
     assert not (tmp_path / 'decision.json').exists()
+
+
+def test_policy_target_mixture_requires_authority_before_accessing_inputs(tmp_path):
+    from gocube_golden.orchestrator_v2.policy_target_mixture import run
+
+    with pytest.raises(RuntimeError, match="Orchestrator V2"):
+        run({}, runs_root=tmp_path)
+    assert not list(tmp_path.iterdir())

@@ -35,7 +35,7 @@ from gocube_golden.torus9 import (
     torus9_state_from_identity,
 )
 from gocube_golden.torus9_m137_5ch import (
-    M137_FIVE_CHANNEL_ARCHITECTURE_ID,
+    M137_FIVE_CHANNEL_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_ID, ScratchGraphNet,
     Torus9M137FiveChannelGraphNet,
     build_m137_five_channel_observation,
 )
@@ -105,7 +105,7 @@ def _finish_game(game: _WorkerGame, *, referee: str = "golden") -> dict[str, obj
     if referee == "daoqi" and game.technical is None:
         actions = [*task["trace"], *(step["action"] for step in game.trace)]
         try:
-            score = daoqi_referee.score_trace(Path(str(task["daoqi_oracle"])), state, actions)
+            score = daoqi_referee.score_game(str(task["daoqi_oracle"]), state, actions)
         except daoqi_referee.DaoqiRefereeError as exc:
             game.technical = "ERROR_REFEREE"
             game.error = str(exc)
@@ -142,6 +142,8 @@ def _finish_game(game: _WorkerGame, *, referee: str = "golden") -> dict[str, obj
     }
     if referee == "daoqi":
         row["referee"] = task["referee"]
+        if score is not None:
+            row["formal_area"] = list(score.ownership)
     if task.get("external_reference"):
         row["golden_rescore"] = game.golden_result
         row["golden_rescore_margin_black"] = game.golden_margin_black
@@ -314,11 +316,14 @@ class Torus9ArenaProfile:
             and topology_fingerprint == TORUS9_TOPOLOGY_FINGERPRINT
         )
         five_channel = (
-            metadata.get("architecture_id") == M137_FIVE_CHANNEL_ARCHITECTURE_ID
+            metadata.get("architecture_id") in (M137_FIVE_CHANNEL_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_ID)
             and topology_fingerprint == TORUS9_TOPOLOGY_FINGERPRINT
             and metadata.get("observation_shape") == [5, TORUS9_POINT_COUNT]
         )
-        return legacy or five_channel
+        experimental = (metadata.get("schema") == "weightspace-torus9-experiment-v1"
+                        and metadata.get("architecture", {}).get("architecture_id")
+                        == "experimental-torus9-graphnet8x120-direct-weights-v0")
+        return legacy or five_channel or experimental
 
     def validate_execution_config(self, config: ArenaExecutionConfig) -> None:
         if config.strict_production:
@@ -342,10 +347,19 @@ class Torus9ArenaProfile:
         metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
         if not self.matches_metadata(metadata):
             raise ValueError("Checkpoint does not match Torus9 Arena profile")
+        if metadata.get("schema") == "weightspace-torus9-experiment-v1":
+            if not self._five_channel:
+                raise ValueError("Experimental model requires 5CH Arena")
+            from tools.arena_profiles.weightspace import load_weightspace
+            model = load_weightspace(path, metadata)
+            return CheckpointIdentity(path=path, model_hash=model_hash(model),
+                                      artifact_sha256=file_sha256(path),
+                                      architecture_config=dict(metadata["architecture"]),
+                                      metadata=dict(metadata))
         architecture = metadata.get("architecture_config")
         if not isinstance(architecture, Mapping):
             raise ValueError("Torus9 checkpoint architecture metadata is malformed")
-        is_five_channel = metadata.get("architecture_id") == M137_FIVE_CHANNEL_ARCHITECTURE_ID
+        is_five_channel = metadata.get("architecture_id") in (M137_FIVE_CHANNEL_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_ID)
         if is_five_channel:
             if architecture.get("input_channels") != 5:
                 raise ValueError("Torus9 5CH checkpoint input_channels drift")
@@ -376,14 +390,24 @@ class Torus9ArenaProfile:
         identity: CheckpointIdentity,
         device: torch.device,
     ) -> torch.nn.Module:
-        if identity.metadata.get("architecture_id") == M137_FIVE_CHANNEL_ARCHITECTURE_ID:
+        if identity.metadata.get("schema") == "weightspace-torus9-experiment-v1":
+            from tools.arena_profiles.weightspace import load_weightspace
+            model = load_weightspace(identity.path, identity.metadata)
+            if model_hash(model) != identity.model_hash:
+                raise RuntimeError("Experimental model identity changed")
+            return model.to(device).eval()
+        if identity.metadata.get("architecture_id") in (M137_FIVE_CHANNEL_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_ID):
             try:
                 payload = torch.load(identity.path, map_location=device, weights_only=False)
             except TypeError:
                 payload = torch.load(identity.path, map_location=device)
             if not isinstance(payload, Mapping) or not isinstance(payload.get("model_state_dict"), Mapping):
                 raise ValueError("Torus9 5CH checkpoint payload is malformed")
-            if identity.architecture_config.get("training_contract") is not None:
+            if identity.metadata["architecture_id"] == SCRATCH_ARCHITECTURE_ID:
+                if payload.get("metadata") != {k: v for k, v in identity.metadata.items() if k != "artifact_sha256"}:
+                    raise ValueError("scratch payload/metadata mismatch")
+                model = ScratchGraphNet.from_metadata(identity.metadata).to(device)
+            elif identity.architecture_config.get("training_contract") is not None:
                 from gocube_golden.torus9_adaptation import AdaptationModel, FINGERPRINT
                 if identity.architecture_config["training_contract"] != FINGERPRINT:
                     raise ValueError("Unknown Torus9 5CH training contract")
@@ -502,7 +526,8 @@ class Torus9ArenaProfile:
         response_queues: Any,
         start_event: Any,
     ) -> None:
-        search_adapter = GoldenSearchAdapter()
+        search_adapter = (daoqi_referee.DaoqiSearchAdapter(daoqi_referee.installed_oracle())
+                          if self.referee == "daoqi" else GoldenSearchAdapter())
 
         def apply_action_result(game: _WorkerGame, action: int | str, visits: int | None = None) -> bool:
             state = game.state
@@ -581,6 +606,7 @@ class Torus9ArenaProfile:
             if game.technical is not None:
                 return
             game.technical = (
+                "ERROR_REFEREE" if isinstance(exc, daoqi_referee.DaoqiRefereeError) else
                 "ERROR_EXTERNAL_SEARCH" if game.task.get("external_reference") and not _candidate_turn(game)
                 else "ERROR_SEARCH"
             )
@@ -713,7 +739,8 @@ class Torus9ArenaProfile:
             **({"tree_reuse": True} if self.tree_reuse else {}),
             "input_channels": 5 if self._five_channel else 6,
             "komi_observation_channel": not self._five_channel,
-            **({"referee": self._daoqi_contract} if self._daoqi_contract else {}),
+            **({"referee": self._daoqi_contract,
+                "rules_fingerprint": self._daoqi_contract["rules_fingerprint"]} if self._daoqi_contract else {}),
         }
 
 

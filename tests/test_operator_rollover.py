@@ -15,7 +15,7 @@ from test_orchestrator_operator_job import parent
 def legacy(parent, tmp_path, monkeypatch):
     raw = {"schema": operator_job.SCHEMA, "run_id": "legacy-run", "parent": "source/update-2400",
            "training": {"iterations": None}, "self_play": {"tree_reuse": True}}
-    validated = {"parameters": operator_job.parse_job(raw), "resolved": operator_job.compile_job(raw)}
+    validated = {"parameters": operator_job.parse_job(raw), "resolved": operator_job.compile_job(raw, default_daoqi=False)}
     spec = WorkflowSpec.from_dict(validated["resolved"]["workflow"])
     config = EffectiveConfig.from_dict(spec.steps[0].config["effective_config"])
     base = tmp_path / "torus9"
@@ -26,7 +26,11 @@ def legacy(parent, tmp_path, monkeypatch):
     ref = {**parent.ref.to_dict(), "lineage_id": spec.workflow_id, "generation": 199, "checkpoint_id": "M199"}
     result = {"state": "SOFT_STOPPED", "checkpoint": ref, "lineage_root": str(lineage)}
     workflow = WorkflowRunner(spec, root=root, handlers={"continuous_training": lambda **_: result})
-    assert workflow.run()["state"] == "COMPLETED"
+    # Pre-resume controllers marked the step complete even on a soft stop.
+    state = workflow.run()
+    assert state["state"] == "SOFT_STOPPED"
+    state["state"] = state["steps"]["training"]["status"] = "COMPLETED"
+    workflow._persist(state)
     for name, value in (("parameters.json", validated["parameters"]),
                         ("resolved.json", validated["resolved"]), ("execution-commit.json", {"commit": old})):
         atomic_write_json(plan / name, value)

@@ -122,12 +122,16 @@ def shutdown_delivery_guard(owner_root, event):
 class RegisteredTraining:
     def __init__(self, payload, runs_root):
         job = parse_job(payload)
+        self.scratch = "offline_scratch" in job
         self.job_id = job["run_id"]
         base = Path(runs_root).resolve() / job["topology"]
         self.plan = base / "orchestration" / "jobs" / self.job_id
+        resolved = _read(self.plan / "resolved.json")
+        if resolved.get("referee_default") != "daoqi":
+            job = parse_job(payload, legacy_referee=True)
         if _read(self.plan / "parameters.json") != job:
             raise ValueError("parameters differ from registered job")
-        spec = WorkflowSpec.from_dict(_read(self.plan / "resolved.json")["workflow"])
+        spec = WorkflowSpec.from_dict(resolved["workflow"])
         if (spec.workflow_id != self.job_id or len(spec.steps) != 1
                 or spec.steps[0].action != "continuous_training"
                 or spec.steps[0].config["lineage_id"] != self.job_id):
@@ -174,6 +178,11 @@ class RegisteredTraining:
                 result["state"] = "RESUMING"
             elif request is None:
                 return dict(result, state="INACTIVE", error="paused workflow has no pause request")
+        if self.scratch and result["state"] in {"RUNNING", "PAUSING"} and result["stage"] == "training":
+            heartbeat = self.paths.lineage / "runtime/heartbeats/scratch.json"
+            if heartbeat.exists():
+                data = _read(heartbeat)
+                result.update(stage=data["phase"], done=data["done"], total=data["total"])
         if result["state"] in {"RUNNING", "PAUSING"} and result["stage"] == "generation":
             heartbeat = self.paths.lineage / "runtime" / "heartbeats" / f"generation-{result['generation']:04d}.json"
             if heartbeat.exists():
@@ -211,6 +220,16 @@ class RegisteredTraining:
             Snapshot.verified_payload(path, _read(path))
         atomic_write_json(self.paths.resume, {"id": state["id"]}, strict=True)
         return None
+
+    def stop(self):
+        with (self.plan / ".registration.lock").open("r") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if not self.scratch or self.status()["state"] != "RUNNING":
+                raise ValueError("stop requires a running offline_scratch job")
+            path = self.paths.request.with_name("soft-stop.json")
+            if not path.exists():
+                atomic_write_json(path, {"requested_at": time.time()}, strict=True)
+            return {"run_id": self.job_id, "state": "STOP_REQUESTED"}
 
     def pause(self, publish_confirmation):
         with (self.plan / ".registration.lock").open("r") as lock:

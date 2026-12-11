@@ -60,6 +60,22 @@ def test_legacy_torus9_driver_cli_is_disabled() -> None:
     assert "orchestrator_v2.production_entrypoint" in result.stderr
 
 
+@pytest.mark.parametrize("path", ["tools/torus9_staged_sims_driver.py", "tools/torus9_staged_sims_harness.py",
+                                  "tools/torus9_staged_sims_harness_impl.py"])
+def test_legacy_staged_training_cli_has_no_selectable_runner(path):
+    result = _run_legacy_entrypoint(path, "--experiment-id", "fixture",
+                                    "--start-lineage", "absent", "--start-generation", "1")
+    assert result.returncode != 0
+    assert "Legacy Orchestrator V1" in result.stderr
+
+
+def test_operator_job_rejects_a_v1_runner_selector():
+    from gocube_golden.orchestrator_v2.operator_job import parse_job
+
+    with pytest.raises(ValueError, match="unknown fields: orchestrator"):
+        parse_job({"schema": "gocube-operator-job-v1", "run_id": "fixture", "orchestrator": "v1"})
+
+
 def test_direct_v2_arena_runner_requires_production_entrypoint(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

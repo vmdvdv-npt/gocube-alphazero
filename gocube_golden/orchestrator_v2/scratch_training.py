@@ -1,0 +1,346 @@
+"""Fixed-window mode of the ordinary Torus9 learner, executed only in a V2 worker."""
+from __future__ import annotations
+
+import logging
+import math
+import os
+import random
+
+import torch
+
+from ..artifact_graph import ArtifactRef, CheckpointNode, CheckpointRef, EffectiveConfig, EffectiveConfigRef
+from ..neural import model_hash
+from ..notifications import operator_event
+from ..ordinary_adam import OrdinaryAdam
+from ..process_supervision import atomic_write_json, read_json
+from ..provenance import file_sha256, sha256_fingerprint
+from ..torus9_adaptation import FINGERPRINT, save_torch
+from ..torus9_five_channel_training import OrdinaryTrainer
+from ..torus9_m137_5ch import ScratchGraphNet
+from .execution_permit import require_engine_execution
+from .pause import sync_directory
+from .scratch_data import immutable_json, prepare
+
+
+def notify(sink, root, kind, key, **payload):
+    try:
+        sink.publish(operator_event(kind, topology="torus9", owner_type="lineage",
+                                    owner_id=root.name, action_id=f"{root.name}:{key}",
+                                    payload=payload, correlation_id=root.name))
+    except Exception:
+        logging.exception("Could not publish scratch training event")
+
+
+class ScratchTrainer(OrdinaryTrainer):
+    """Keep the ordinary sampler, four losses, gradient and Adam clock checks."""
+
+    def __init__(self, cfg, device, *, initial=None):
+        self.batch_size = cfg["batch_size"]
+        self.gradient_clip = cfg["gradient_clip"]
+        self.seed = cfg["training_seed"]
+        self.replay_sampling = {"mode": "uniform"}
+        self.sampling_telemetry = None
+        with torch.random.fork_rng(devices=[]):
+            torch.random.default_generator.manual_seed(cfg["initialization_seed"])
+            self.model = ScratchGraphNet(hidden=cfg["hidden"], blocks=cfg["blocks"])
+        if initial is not None:
+            raw = torch.load(initial, map_location="cpu", weights_only=True)
+            meta = raw["metadata"]
+            if (meta["optimizer_step"] != 0 or meta["architecture_config"] != self.model.architecture_config
+                    or meta["initialization_seed"] != cfg["initialization_seed"]
+                    or meta["model_hash"] != model_hash(self.model)):
+                raise ValueError("not the requested random initialization")
+            self.model.load_state_dict(raw["model_state_dict"])
+            if model_hash(self.model) != meta["model_hash"]:
+                raise ValueError("initial model hash mismatch")
+        self.model.to(device)
+        self.update = 0
+        self.clock_origin = {name: 0 for name, _ in self.model.named_parameters()}
+        self.learning_rate = cfg["schedule"]["rates"][0]
+        adam = cfg["adam"]
+        self.optimizer = OrdinaryAdam(
+            [{"name": n, "params": [p]} for n, p in self.model.named_parameters()],
+            lr=self.learning_rate, betas=(adam["beta1"], adam["beta2"]),
+            eps=adam["eps"], weight_decay=adam["weight_decay"])
+        # OrdinaryTrainer verifies every clock before the first update.
+        for p in self.model.parameters():
+            self.optimizer.state[p] = {"step": torch.tensor(0.), "exp_avg": torch.zeros_like(p),
+                                       "exp_avg_sq": torch.zeros_like(p)}
+        self.validate_clocks()
+
+    def restore(self, raw, identity):
+        meta = raw["metadata"]
+        if (identity != meta["identity"] or self.model.architecture_config != meta["architecture_config"]
+                or raw["sampler"] != [self.seed, meta["optimizer_step"] + 1]):
+            raise ValueError("scratch checkpoint identity mismatch")
+        self.model.load_state_dict(raw["model_state_dict"], strict=True)
+        if model_hash(self.model) != meta["model_hash"]:
+            raise ValueError("scratch checkpoint weight hash mismatch")
+        self.optimizer.load_state_dict(raw["optimizer_state_dict"])
+        self.update = meta["optimizer_step"]
+        self.learning_rate = meta["learning_rate"]
+        self.validate_clocks()
+        if (not math.isfinite(self.learning_rate) or self.learning_rate <= 0
+                or any(g["lr"] != self.learning_rate for g in self.optimizer.param_groups)
+                or not all(torch.isfinite(p).all() for p in self.model.parameters())):
+            raise ValueError("invalid scratch checkpoint parameters")
+        random.setstate(raw["python_rng"])
+        torch.set_rng_state(raw["torch_rng"])
+        if raw["cuda_rng"] is not None:
+            torch.cuda.set_rng_state(raw["cuda_rng"])
+        return raw["progress"]
+
+    @torch.no_grad()
+    def score_split(self, window, phase, mark):
+        self.model.eval()
+        sums = {}
+        pending = []
+        done = 0
+        for game in window:
+            for row in range(len(game["score"])):
+                pending.append((game, row))
+                if len(pending) < self.batch_size and done + len(pending) < window.positions:
+                    continue
+                batch = {k: torch.stack([g[k][i] for g, i in pending]).to(next(self.model.parameters()).device)
+                         for k in ("observation", "pi", "z", "ownership", "score")}
+                losses, _ = self.losses(batch)
+                for k, value in losses.items():
+                    sums[k] = sums.get(k, 0.) + float(value) * len(pending)
+                done += len(pending)
+                pending.clear()
+                if done % (128 * self.batch_size) == 0:
+                    mark(phase, done, window.positions)
+        if not all(math.isfinite(v) for v in sums.values()):
+            raise FloatingPointError("nonfinite evaluation loss")
+        means = {k: v / done for k, v in sums.items()}
+        return {**means, "total": sum(means.values())}
+
+
+def advance(schedule, state, step, loss):
+    """Called after an update. A transition changes the next update's LR."""
+    age = step - state["start"]
+    if age < 1:
+        return False
+    if loss is not None:
+        if state["baseline"] is None or loss < state["baseline"] - schedule["min_delta"]:
+            state.update(baseline=loss, stale=0)
+        else:
+            state["stale"] += 1
+    plateau = loss is not None and state["stale"] >= schedule["patience"]
+    if age < schedule["min_steps"]:
+        return False
+    if state["stage"] == len(schedule["rates"]) - 1:
+        return plateau and schedule["stop_on_plateau"]
+    transition = (age >= schedule["stage_steps"][state["stage"]]
+                  if "stage_steps" in schedule else plateau)
+    if transition:
+        state.update(stage=state["stage"] + 1, start=step, baseline=None, stale=0)
+    return False
+
+
+def artifact(root, path):
+    return ArtifactRef(path.relative_to(root).as_posix(), file_sha256(path))
+
+
+class Checkpoints:
+    """Publish verified immutable graph nodes before advancing the resume cursor."""
+
+    def __init__(self, root, cfg, identity):
+        self.root, self.cfg, self.identity = root, cfg, identity
+        self.pending = root / "runtime/pending.json"
+        self.staged = root / "runtime/checkpoint.tmp"
+        self.cursor = root / "runtime/current.json"
+        self.last = read_json(self.cursor) if self.cursor.exists() else None
+        if self.pending.exists():
+            self.commit()
+        hashes = read_json(root / "manifest.json")["checkpoint_hashes"]
+        if hashes and (not self.last or hashes.get(self.last["path"]) != self.last["sha256"]
+                       or self.last["lineage_id"] != root.name
+                       or self.last["generation"] != len(hashes) - (0 if "initial_checkpoint" in cfg else 1)):
+            raise ValueError("missing or stale scratch resume cursor")
+
+    def commit(self):
+        pending = read_json(self.pending)
+        ref = CheckpointRef.from_dict(pending["ref"])
+        path = self.root / ref.path
+        if (ref.path != f"checkpoints/{ref.checkpoint_id}.pt" or ref.lineage_id != self.root.name
+                or ref.topology != "torus9"):
+            raise ValueError("invalid pending checkpoint path")
+        if not path.exists():
+            if file_sha256(self.staged) != ref.sha256:
+                raise ValueError("staged checkpoint SHA mismatch")
+            os.replace(self.staged, path)
+            sync_directory(path.parent)
+        if file_sha256(path) != ref.sha256:
+            raise ValueError("scratch checkpoint SHA mismatch")
+        raw = torch.load(path, map_location="cpu", weights_only=True)
+        meta = raw["metadata"]
+        if meta["identity"] != self.identity or ref.checkpoint_id != f"S{meta['optimizer_step']}":
+            raise ValueError("wrong scratch checkpoint owner")
+        # Exercise the real resume path before exposing this node.
+        checked = ScratchTrainer(self.cfg, "cpu")
+        checked.restore(raw, self.identity)
+        immutable_json(path.with_suffix(".metadata.json"), {**meta, "artifact_sha256": ref.sha256})
+        config = EffectiveConfig(topology="torus9", compatibility=meta["architecture_config"],
+                                 training=self.cfg, replay=self.identity,
+                                 extensions={"training_driver": "offline_scratch"})
+        config_path = self.root / "metadata/scratch-config.json"
+        immutable_json(config_path, config.to_dict())
+        prov = self.root / f"metadata/provenance-v2/{ref.checkpoint_id}.json"
+        immutable_json(prov, {**pending, "metadata": meta, "split": artifact(self.root, self.root / "split.json").to_dict()})
+        parent = CheckpointRef.from_dict(pending["parent"]) if pending["parent"] else None
+        node = CheckpointNode(ref, parent is None, parent,
+                              artifact(self.root, self.root / "dataset.json") if parent else None,
+                              EffectiveConfigRef(artifact(self.root, config_path), config.fingerprint),
+                              artifact(self.root, prov))
+        manifest = read_json(self.root / "manifest.json")
+        if manifest["checkpoint_hashes"].setdefault(ref.path, ref.sha256) != ref.sha256:
+            raise ValueError("immutable scratch checkpoint conflict")
+        atomic_write_json(self.root / "manifest.json", manifest, strict=True)
+        immutable_json(self.root / f"metadata/checkpoints/{ref.checkpoint_id}.json", node.to_dict())
+        self.last = ref.to_dict()
+        atomic_write_json(self.cursor, self.last, strict=True)
+        self.pending.unlink()
+        sync_directory(self.pending.parent)
+
+    def save(self, trainer, progress):
+        step = trainer.update
+        label = f"S{step}"
+        model = trainer.model
+        meta = {"architecture_id": model.architecture_id, "architecture_config": model.architecture_config,
+                "observation_shape": [5, 81], "komi": 1.5, "target_fingerprint": FINGERPRINT,
+                "initialization_seed": self.cfg["initialization_seed"], "identity": self.identity,
+                "optimizer_step": step, "learning_rate": trainer.learning_rate, "model_hash": model_hash(model)}
+        save_torch(self.staged, {"metadata": meta, "model_state_dict": model.state_dict(),
+                   "optimizer_state_dict": trainer.optimizer.state_dict(), "progress": progress,
+                   "sampler": [trainer.seed, step + 1], "python_rng": random.getstate(),
+                   "torch_rng": torch.get_rng_state(),
+                   "cuda_rng": torch.cuda.get_rng_state() if next(model.parameters()).is_cuda else None})
+        ref = CheckpointRef("torus9", self.root.name, label, self.last["generation"] + 1 if self.last else 0,
+                            f"checkpoints/{label}.pt", file_sha256(self.staged))
+        atomic_write_json(self.pending, {"ref": ref.to_dict(), "parent": self.last}, strict=True)
+        self.commit()
+
+
+def train(plan, resolver, root, *, device, mark, control, sink, completed_arena=0):
+    require_engine_execution("offline scratch training", action="training", topology="torus9")
+    cfg = plan["offline_scratch"]
+    windows, dataset = prepare(plan, resolver, root, mark)
+    train_positions = windows["train"].positions
+    limits = {}
+    if "max_steps" in cfg:
+        limits["max_steps"] = cfg["max_steps"]
+    if "max_passes" in cfg:
+        limits["max_passes"] = math.floor(cfg["max_passes"] * train_positions / cfg["batch_size"])
+    budget = min(limits.values())
+    if not budget:
+        raise ValueError("pass budget smaller than one batch")
+    identity = {k: dataset[k] for k in ("dataset_fingerprint", "split_fingerprint")}
+    identity["config_fingerprint"] = sha256_fingerprint(plan)
+    manifest = read_json(root / "manifest.json")
+    for k, v in identity.items():
+        if manifest.get(k) not in (None, v):
+            raise ValueError(f"scratch {k} changed")
+    atomic_write_json(root / "manifest.json", {**manifest, **identity}, strict=True)
+    store = Checkpoints(root, cfg, identity)
+    schedule = cfg["schedule"]
+    random.seed(cfg["training_seed"])
+    torch.manual_seed(cfg["training_seed"])
+    initial = resolver.checkpoint(plan["initial"]).path if "initial" in plan else None
+    trainer = ScratchTrainer(cfg, device, initial=initial)
+    if store.last:
+        raw = torch.load(resolver.checkpoint(store.last).path, map_location="cpu", weights_only=True)
+        progress = trainer.restore(raw, identity)
+        if store.last["checkpoint_id"] != f"S{trainer.update}":
+            raise ValueError("scratch cursor step mismatch")
+        del raw
+    else:
+        progress = {"scheduler": {"stage": 0, "start": schedule["warmup"], "baseline": None, "stale": 0},
+                    "validation": [], "best": None, "gpu_seconds": 0., "finished": None}
+        if initial:
+            store.last = plan["initial"]
+        else:
+            store.save(trainer, progress)
+    arena = cfg.get("arena", {})
+    rates = " → ".join(f"{r:g}" for r in schedule["rates"])
+    transitions = "constant"
+    if "stage_steps" in schedule:
+        transitions = f"steps {schedule['stage_steps']}"
+    elif len(schedule["rates"]) > 1:
+        transitions = f"plateau, patience {schedule['patience']}"
+    final = (f"{arena['reference']}, {arena['games']} games × {arena['mcts_simulations']} sims, "
+             f"referee {arena['referee']}") if arena else "OFF"
+    notify(sink, root, "TRAINING_STARTED", "start", mode="Offline training from scratch",
+           architecture=f"{cfg['blocks']} × {cfg['hidden']} • Torus9 5CH",
+           dataset=f"M{cfg['dataset']['first']}–M{cfg['dataset']['last']}",
+           games=dataset["games"], positions=dataset["positions"], batch_size=cfg["batch_size"],
+           initial_lr=schedule["rates"][0] / max(1, schedule["warmup"]),
+           schedule=f"{rates}, {transitions}, warmup {schedule['warmup']}", max_steps=budget,
+           max_passes=cfg.get("max_passes"), validate_every=cfg["validate_every"],
+           final_arena=final, self_play="OFF")
+    state = progress["scheduler"]
+    if trainer.update and not progress["finished"]:
+        notify(sink, root, "EXPERIMENT_STAGE_DECIDED", f"resume:{trainer.update}",
+               resumed_step=trainer.update, stage=state["stage"] + 1, learning_rate=trainer.learning_rate)
+    if progress.get("arena_due") and progress["arena_due"] > completed_arena:
+        return {"state": "ARENA", "checkpoint": store.last, "step": trainer.update}
+    while not progress["finished"]:
+        decision = control()
+        if decision:
+            if not store.last or store.last["checkpoint_id"] != f"S{trainer.update}":
+                store.save(trainer, progress)
+            return {"state": decision, "step": trainer.update, "checkpoint": store.last}
+        step = trainer.update + 1
+        before = state["stage"]
+        lr = schedule["rates"][before]
+        if step <= schedule["warmup"]:
+            lr *= step / schedule["warmup"]
+        trainer.learning_rate = lr
+        for group in trainer.optimizer.param_groups:
+            group["lr"] = lr
+        if device == "cuda":
+            start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+            start.record()
+        metrics = trainer.step(windows["train"])
+        if device == "cuda":
+            end.record()
+            end.synchronize()
+            progress["gpu_seconds"] += start.elapsed_time(end) / 1000
+        mark("training", step, budget)
+        loss = None
+        improved = False
+        if step % cfg["validate_every"] == 0 or step == budget:
+            losses = trainer.score_split(windows["validation"], "validation", mark)
+            loss = losses["total"]
+            progress["validation"].append({"step": step, "lr": lr, "stage": before,
+                                           "training": metrics["losses"], **losses})
+            atomic_write_json(root / "metrics/validation.json", progress["validation"], strict=True)
+            improved = progress["best"] is None or loss < progress["best"]["loss"]
+            if improved:
+                progress["best"] = {"loss": loss, "step": step}
+        if advance(schedule, state, step, loss):
+            progress["finished"] = "validation_plateau"
+        elif step >= budget:
+            progress["finished"] = min(limits, key=limits.get)
+        intermediate = "every_steps" in arena and step % arena["every_steps"] == 0 and not progress["finished"]
+        if intermediate:
+            progress["arena_due"] = step
+        changed = before != state["stage"]
+        if improved or changed or intermediate or progress["finished"] or step % cfg["save_every"] == 0:
+            store.save(trainer, progress)
+        if loss is not None or changed:
+            notify(sink, root, "EXPERIMENT_STAGE_DECIDED", f"progress:{step}",
+                   progress=f"{step}/{budget}", learning_rate=lr, validation_loss=loss,
+                   stage=state["stage"] + 1, next_rate=schedule["rates"][state["stage"]])
+        if intermediate:
+            return {"state": "ARENA", "checkpoint": store.last, "step": step}
+    finished_step = trainer.update
+    best = progress["best"]
+    node = read_json(root / f"metadata/checkpoints/S{best['step']}.json")["checkpoint"]
+    path = resolver.checkpoint(node).path
+    trainer.restore(torch.load(path, map_location="cpu", weights_only=True), identity)
+    if trainer.update != best["step"]:
+        raise ValueError("validation winner step mismatch")
+    test = trainer.score_split(windows["test"], "test", mark)
+    return {"state": "COMPLETED", "step": finished_step,
+            "checkpoint": node, "test": test, "dataset": dataset, **progress}

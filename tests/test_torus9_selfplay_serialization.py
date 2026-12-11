@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 from pathlib import Path
 
@@ -56,13 +57,22 @@ def _legacy_bytes(records: tuple[g.Torus9SelfPlayGameRecord, ...]) -> str:
 
 
 def test_streaming_selfplay_jsonl_is_byte_identical_to_legacy(tmp_path: Path) -> None:
-    records = (_record("game-0000"), _record("game-0001"))
+    from tools.arena_profiles.daoqi_referee import referee_contract
+
+    golden = _record("game-0000")
+    daoqi = replace(_record("game-0001"), referee=referee_contract(1.5), formal_area=(1,) * 81)
+    records = (golden, daoqi)
     expected = _legacy_bytes(records)
     path = tmp_path / "games.jsonl"
 
     write_torus9_game_records_jsonl(path, records)
 
-    assert path.read_text(encoding="utf-8") == expected
+    actual = path.read_text(encoding="utf-8")
+    assert actual == expected
+    golden_row, daoqi_row = (json.loads(line) for line in actual.splitlines())
+    assert "referee" not in golden_row and "formal_area" not in golden_row
+    assert daoqi_row["referee"] == referee_contract(1.5)
+    assert daoqi_row["formal_area"] == [1] * 81
 
 
 def test_streaming_writer_bypasses_to_dict_and_accepts_one_pass_iterable(
