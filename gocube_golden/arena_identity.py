@@ -136,6 +136,8 @@ def _checkpoint_sha(value: object) -> str:
 def _checkpoint_matches(actual: object, expected: object) -> bool:
     if not isinstance(actual, Mapping) or not isinstance(expected, Mapping):
         return False
+    if expected.get("kind") == "external_player":
+        return actual == expected
     actual_lineage = str(actual.get("lineage_id", ""))
     expected_lineage = str(expected.get("lineage_id", ""))
     actual_generation = int(actual.get("generation", -1))

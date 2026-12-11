@@ -37,6 +37,7 @@ from tools.arena_engine import (
     DEFAULT_WORKERS,
     run_arena as run_engine,
 )
+from tools.arena_daoqi import DaoqiPlayer
 from tools.arena_profiles import available_profiles, detect_profile, get_profile
 from gocube_golden.arena_identity import stamp_evaluation_identity_metadata
 from gocube_golden.run_storage import (
@@ -241,10 +242,11 @@ def _publish_evaluation_metadata(
             raise RuntimeError(f"Arena manifest is not an object: {manifest_path}")
         updated_manifest = dict(manifest)
         updated_manifest["evaluation_id"] = published_evaluation_id
-        updated_manifest["checkpoint_references"] = {
-            "candidate": dict(candidate_ref),
-            "reference": dict(reference_ref),
-        }
+        updated_manifest["checkpoint_references"] = {"candidate": dict(candidate_ref)}
+        if reference_ref.get("kind") == "external_player":
+            updated_manifest["external_player"] = dict(reference_ref)
+        else:
+            updated_manifest["checkpoint_references"]["reference"] = dict(reference_ref)
         updated_manifest["provenance"] = str(output_dir / "provenance.json")
         updated_manifest["validity"] = validity
         if execution_code_commit is not None:
@@ -307,6 +309,10 @@ def run_arena(
     profile = _resolve_profile(profile_name, candidate_probe)
     topology = topology_for_profile(profile.profile_id)
     reference_identity: ResolvedCheckpoint | None = None
+    external_player = None
+    raw_reference = evaluation_identity.get("reference") if evaluation_identity is not None else None
+    if isinstance(raw_reference, Mapping) and raw_reference.get("kind") == "external_player":
+        external_player = DaoqiPlayer.verify(raw_reference)
     if isinstance(candidate_path, Mapping):
         if candidate_identity is None:
             candidate_identity = resolve_checkpoint(candidate_path, topology=topology)
@@ -330,6 +336,7 @@ def run_arena(
         profile=profile,
         candidate_path=candidate_path,
         reference_path=reference_path,
+        **({"external_player": external_player} if external_player is not None else {}),
         output_dir=output_dir,
         candidate_label=candidate_label,
         reference_label=reference_label,

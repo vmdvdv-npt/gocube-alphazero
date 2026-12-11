@@ -23,7 +23,6 @@ from gocube_golden.provenance import derive_seed, file_sha256, sha256_fingerprin
 from gocube_golden.result import result_from_terminal
 from gocube_golden.rules import IllegalMoveError, apply_action
 from gocube_golden.scoring import score_terminal
-from gocube_golden.search import SearchResult
 from gocube_golden.search_adapter import GoldenSearchAdapter
 from gocube_golden.state import BLACK, WHITE
 from gocube_golden.torus9 import (
@@ -52,6 +51,7 @@ from gocube_golden.torus9_contract import (
 from tools.arena_engine import ArenaExecutionConfig, CheckpointIdentity
 from tools.arena_inference import infer_policy_wdl_batch
 from tools.arena_profiles import daoqi_referee
+from tools.arena_daoqi import DaoqiPlayer
 from tools.arena_worker import (
     CooperativeArenaCallbacks,
     run_cooperative_arena_worker,
@@ -73,6 +73,7 @@ class _WorkerGame:
     formal: str | None = None
     technical: str | None = None
     error: str | None = None
+    golden_result: str | None = None
 
 
 def _make_game(task: Mapping[str, object]) -> _WorkerGame:
@@ -140,6 +141,8 @@ def _finish_game(game: _WorkerGame, *, referee: str = "golden") -> dict[str, obj
     }
     if referee == "daoqi":
         row["referee"] = task["referee"]
+    if task.get("external_reference"):
+        row["golden_rescore"] = game.golden_result
     if score is not None:
         row.update(
             {
@@ -408,7 +411,7 @@ class Torus9ArenaProfile:
         run_id: str,
         comparison: str,
         candidate: CheckpointIdentity,
-        reference: CheckpointIdentity,
+        reference: CheckpointIdentity | DaoqiPlayer,
         master_seed: int,
         games: int,
         workers: int,
@@ -451,7 +454,7 @@ class Torus9ArenaProfile:
             referee_task = {"daoqi_oracle": str(oracle), "referee": referee}
         tasks: list[dict[str, object]] = []
         for row in starts:
-            if referee_task:
+            if referee_task and not isinstance(reference, DaoqiPlayer):
                 state = torus9_state_from_identity(row["state"], expected_komi=self.komi)
                 daoqi_referee.validate_start_history(state, row["trace"])
             pair_id = str(row.get("pair_id") or f"{comparison}--{row['start_id']}")
@@ -476,6 +479,7 @@ class Torus9ArenaProfile:
                         "komi": self.komi,
                         "game_seed": derive_seed(master_seed, pair_id, game_id),
                         "worker_id": len(tasks) % workers,
+                        **({"external_reference": True} if isinstance(reference, DaoqiPlayer) else {}),
                         **referee_task,
                     }
                 )
@@ -498,11 +502,11 @@ class Torus9ArenaProfile:
     ) -> None:
         search_adapter = GoldenSearchAdapter()
 
-        def apply_search_result(game: _WorkerGame, result: SearchResult) -> bool:
+        def apply_action_result(game: _WorkerGame, action: int | str, visits: int | None = None) -> bool:
             state = game.state
             player_is_candidate = _candidate_turn(game)
             game.ply += 1
-            action = result.action
+            search_stats = {"visits": visits} if visits is not None else {}
             try:
                 next_state = apply_action(state, action).after
             except IllegalMoveError as exc:
@@ -516,6 +520,7 @@ class Torus9ArenaProfile:
                             "candidate" if player_is_candidate else "reference"
                         ),
                         "action": action,
+                        **search_stats,
                         "legal": False,
                         "error": game.error,
                     }
@@ -531,14 +536,18 @@ class Torus9ArenaProfile:
                     ).name,
                     "player": "candidate" if player_is_candidate else "reference",
                     "action": action,
+                    **search_stats,
                     "legal": True,
                 }
             )
             if next_state.is_terminal:
                 if self.referee == "golden":
                     game.formal = result_from_terminal(next_state).winner.value
+                if game.task.get("external_reference"):
+                    game.golden_result = result_from_terminal(next_state).winner.value
                 return True
-            if game.ply >= self.watchdog:
+            start_plies = len(game.task["trace"]) if game.task.get("external_reference") else 0
+            if game.ply + start_plies >= self.watchdog:
                 game.technical = "TRUNCATED_MOVE_LIMIT"
                 game.error = (
                     "Torus 9x9 Arena watchdog reached "
@@ -547,8 +556,30 @@ class Torus9ArenaProfile:
                 return True
             return False
 
+        def make_game(task: Mapping[str, object]) -> _WorkerGame:
+            game = _make_game(task)
+            if task.get("external_reference"):
+                try:
+                    daoqi_referee.validate_start_history(game.state, task["trace"])
+                except (ValueError, TypeError) as exc:
+                    game.technical = "ERROR_INCOMPATIBLE_HISTORY"
+                    game.error = str(exc)
+            return game
+
+        def external_history(game: _WorkerGame) -> list[int | str] | None:
+            if game.technical is not None:
+                raise ValueError(game.error)
+            if game.task.get("external_reference") and not _candidate_turn(game):
+                return [*game.task["trace"], *(step["action"] for step in game.trace)]
+            return None
+
         def mark_search_error(game: _WorkerGame, exc: Exception) -> None:
-            game.technical = "ERROR_SEARCH"
+            if game.technical is not None:
+                return
+            game.technical = (
+                "ERROR_EXTERNAL_SEARCH" if game.task.get("external_reference") and not _candidate_turn(game)
+                else "ERROR_SEARCH"
+            )
             game.error = f"{type(exc).__name__}: {exc}"
 
         callbacks = CooperativeArenaCallbacks(
@@ -560,7 +591,7 @@ class Torus9ArenaProfile:
                 tree_reuse=self.tree_reuse,
             ),
             search_adapter=search_adapter,
-            make_game=_make_game,
+            make_game=make_game,
             game_id=lambda game: str(game.task["game_id"]),
             search_state=lambda game: game.state,
             search_seed=lambda game: derive_seed(
@@ -576,7 +607,9 @@ class Torus9ArenaProfile:
                 if self._five_channel
                 else self._build_six_channel_observation
             ),
-            apply_search_result=apply_search_result,
+            apply_search_result=lambda game, result: apply_action_result(game, result.action),
+            external_history=external_history,
+            apply_external_action=apply_action_result,
             mark_search_error=mark_search_error,
             finish_record=(
                 partial(_finish_game, referee="daoqi") if self.referee == "daoqi" else _finish_game

@@ -437,6 +437,48 @@ V2=gocube_golden.orchestrator_v2.production_entrypoint
 .venv/bin/python -m "$V2" job /tmp/daoqi-arena.json --runs-root "$RUNS_ROOT"
 ```
 
+### Отдельная Arena GoCube против оригинального Daoqi
+
+В Arena-only job задайте `arenas[].external_player` с `engine: "daoqi"` и
+абсолютным путём `installation` к каталогу `external/daoqi` установленного
+билда из [этапа 2](../daoqi/stage2.md). Укажите `candidate` как
+`lineage/checkpoint_id` и `referee: "daoqi"`. Бюджеты задаются независимо
+через `mcts_simulations` GoCube и `external_player.visits` Daoqi.
+Параметры Daoqi включают `precision` (`fp32` или `fp16`), `capacity`,
+`analysis_workers` и `timeout_seconds`. В `arenas[].execution` можно
+указать `workers`, `games_per_worker`, `inference_batch_rows` и
+`inference_batch_wait_ms`. По умолчанию 8 × 8 контекстов, batch cap 64,
+ожидание 4 мс. `games` должно быть положительным чётным числом.
+Внешний игрок занимает место поля `reference`.
+
+По умолчанию `master_seed` и число пар определяют фиксированный набор
+стартов. Для заданного набора используйте `arenas[].startset` с
+абсолютным `path` к файлу `torus9-frozen-startset-v1` и, при необходимости,
+массивом `pair_indices`. У файла должны совпасть seed и fingerprint.
+В Arena входят ровно две партии на выбранный старт со сменой цветов.
+
+Сначала проверьте параметры диагностики. Повторите проверку перед основным
+сравнением после оценки диагностики. Из worktree этого изменения на Legion:
+
+```sh
+REPO=/home/codex/projects/gocube-alphazero
+PY="$REPO/.venv/bin/python"
+V2=gocube_golden.orchestrator_v2.production_entrypoint
+JOB=configs/operator/torus9-m313-vs-daoqi-diagnostic.json
+"$PY" -m "$V2" job "$JOB" --runs-root "$REPO/runs" --check
+"$PY" -m "$V2" job "$JOB" --runs-root "$REPO/runs"
+```
+
+Для основного сравнения используйте `configs/operator/torus9-m313-vs-daoqi-main.json`.
+При смене места установки укажите свой абсолютный путь. Новый `run_id`
+регистрирует новое сравнение. Результаты доступны в
+`runs/torus9/evaluations/<evaluation-id>/` и исключены из исторического
+Golden Elo. В `summary.json` есть официальный результат, статистика
+парных стартов, производительность и дополнительный пересчёт Golden.
+GoCube сохраняет подсчёт территории Golden внутри поиска. Номинально
+одинаковые бюджеты не гарантируют одинаковой вычислительной стоимости.
+
+
 Для этого сравнения фиксируется Git-ревизия команды `job`, которая поддерживает
 судью. Checkpoint-ссылки сохраняют исходные ревизии своих lineage. При первом
 запуске дочерняя Arena собирает model-free oracle из Daoqi KataGo
@@ -705,7 +747,7 @@ Telegram config сохраняется как стандартный `BLOCKED_CO
 маркера ломают contract test и блокируют новый запуск. Старые job продолжают
 исполняться на своём прежнем commit; новую инструкцию читайте вместе с этим pin.
 
-<!-- reviewed-interface-sha256: 7c976cc55f72308ed25581d35dc64a7d555a9fe2143e86883bfa3ad82494f594 -->
+<!-- reviewed-interface-sha256: fbc9f64c3e7dae779f4669237f21a3dbe32a2a1f94515345a80dfd626a75348c -->
 
 ## B64 bounded performance audit
 

@@ -379,10 +379,15 @@ def _torus_profile_with_search(profile: str, search: Mapping[str, object]) -> st
 def _standalone_arena_request(raw: Mapping[str, object], resolver: ArtifactResolver) -> ArenaRunRequest:
     candidate_raw = raw.get("candidate_checkpoint", raw.get("candidate"))
     reference_raw = raw.get("reference_checkpoint", raw.get("reference"))
-    if candidate_raw is None or reference_raw is None:
-        raise ValueError("Arena run-spec requires candidate_checkpoint and reference_checkpoint")
+    external_raw = raw.get("external_player")
+    if candidate_raw is None or (reference_raw is None) == (external_raw is None):
+        raise ValueError("Arena run-spec requires a candidate and exactly one reference player")
     candidate = resolver.checkpoint(candidate_raw)  # type: ignore[arg-type]
-    reference = resolver.checkpoint(reference_raw)  # type: ignore[arg-type]
+    if isinstance(external_raw, Mapping):
+        from tools.arena_daoqi import DaoqiPlayer
+        reference = DaoqiPlayer.verify(external_raw)
+    else:
+        reference = resolver.checkpoint(reference_raw)  # type: ignore[arg-type]
     if candidate.topology != reference.topology:
         raise ValueError("Arena candidate/reference topologies differ")
     binding = get_topology_binding(candidate.topology)
@@ -479,7 +484,7 @@ def run_arena_from_config(payload: Mapping[str, object], *, runs_root: str | Pat
         raise ValueError("arena/evaluation config must be an object")
     resolver = ArtifactResolver(runs_root)
     request = _standalone_arena_request(raw, resolver)
-    runner = arena_runner or ArenaRunnerV2()
+    runner = arena_runner or ArenaRunnerV2(runs_root=resolver.runs_root)
     if hasattr(runner, "supervisor_policy"):
         setattr(runner, "supervisor_policy", supervision_policy_for(raw, "arena"))
     evaluation_id = runner._evaluation_id(request) if isinstance(runner, ArenaRunnerV2) else str(raw.get("evaluation_id", "evaluation"))
@@ -899,7 +904,12 @@ def _workflow_arena_result(result: object, *, resolver: ArtifactResolver) -> dic
     if candidate is None or reference is None:
         raise ValueError("workflow Arena result has no checkpoint identity")
     candidate_ref = _workflow_checkpoint_ref(candidate)
-    reference_ref = _workflow_checkpoint_ref(reference)
+    serialized_identity = identity.to_dict() if hasattr(identity, "to_dict") else {}
+    external = isinstance(reference, Mapping) and reference.get("kind") == "external_player"
+    reference_payload = (
+        {"external_player": serialized_identity["reference"]} if external
+        else {"reference_checkpoint": _workflow_checkpoint_ref(reference)}
+    )
     candidate_node = resolver.checkpoint(candidate)
     metrics = summary.get("metrics")
     if not isinstance(metrics, Mapping):
@@ -910,9 +920,9 @@ def _workflow_arena_result(result: object, *, resolver: ArtifactResolver) -> dic
         "evaluation_fingerprint": str(getattr(result, "evaluation_fingerprint", "")),
         "validity": str(getattr(result, "validity", "INVALID")),
         "candidate_checkpoint": candidate_ref,
-        "reference_checkpoint": reference_ref,
+        **reference_payload,
         "effective_config": candidate_node.effective_config.config.to_dict(),
-        "identity": identity.to_dict() if hasattr(identity, "to_dict") else {},
+        "identity": serialized_identity,
         "metrics": dict(metrics),
         "summary": summary,
         "output_dir": str(getattr(result, "output_dir", "")),

@@ -446,7 +446,7 @@ class StartsetRef:
 @dataclass(frozen=True)
 class EvaluationIdentity:
     candidate: CheckpointRef
-    reference: CheckpointRef
+    reference: CheckpointRef | Mapping[str, object]
     games: int
     master_seed: int
     startset: StartsetRef
@@ -459,8 +459,15 @@ class EvaluationIdentity:
     def __post_init__(self) -> None:
         if self.schema != EVALUATION_IDENTITY_SCHEMA or self.version != CONTRACT_VERSION:
             raise ValueError("unsupported EvaluationIdentity schema")
-        if self.candidate.topology != self.reference.topology:
-            raise ValueError("Arena checkpoints must share topology")
+        if isinstance(self.reference, Mapping):
+            if self.reference.get("kind") != "external_player":
+                raise ValueError("Unsupported Arena reference")
+            reference_topology = self.reference.get("topology")
+            object.__setattr__(self, "reference", _freeze(self.reference, "reference"))
+        else:
+            reference_topology = self.reference.topology
+        if self.candidate.topology != reference_topology:
+            raise ValueError("Arena players must share topology")
         if isinstance(self.games, bool) or int(self.games) <= 0:
             raise ValueError("Arena games must be positive")
         object.__setattr__(self, "games", int(self.games))
@@ -475,7 +482,7 @@ class EvaluationIdentity:
 
     def to_dict(self) -> dict[str, object]:
         return {"schema": self.schema, "version": self.version, "candidate": self.candidate.to_dict(),
-                "reference": self.reference.to_dict(), "games": self.games, "master_seed": self.master_seed,
+                "reference": (_thaw(self.reference) if isinstance(self.reference, Mapping) else self.reference.to_dict()), "games": self.games, "master_seed": self.master_seed,
                 "startset": self.startset.to_dict(), "scientific_contract": _thaw(self.scientific_contract),
                 "execution_contract": _thaw(self.execution_contract), "workload": _thaw(self.workload)}
 
@@ -488,7 +495,9 @@ class EvaluationIdentity:
         payload = _object(value, "evaluation identity")
         if payload.get("schema") != EVALUATION_IDENTITY_SCHEMA or payload.get("version") != CONTRACT_VERSION:
             raise ValueError("unsupported EvaluationIdentity schema")
-        return cls(CheckpointRef.from_dict(_map(payload, "candidate")), CheckpointRef.from_dict(_map(payload, "reference")),
+        reference = _map(payload, "reference")
+        return cls(CheckpointRef.from_dict(_map(payload, "candidate")),
+                   reference if reference.get("kind") == "external_player" else CheckpointRef.from_dict(reference),
                    _integer(_required(payload, "games"), "games"), _integer(_required(payload, "master_seed"), "master_seed"),
                    StartsetRef.from_dict(_map(payload, "startset")), _map(payload, "scientific_contract"),
                    _map(payload, "execution_contract"), _map(payload, "workload"))

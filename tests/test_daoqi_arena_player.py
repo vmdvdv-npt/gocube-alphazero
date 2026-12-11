@@ -1,0 +1,98 @@
+from copy import deepcopy
+from pathlib import Path
+
+import pytest
+
+from gocube_golden.orchestrator_v2.operator_job import parse_job
+from gocube_golden.state import PASS
+from tools.arena_daoqi import DaoqiOptions, DaoqiPlayerError, analysis_query, selected_action
+from tools.arena_profiles.daoqi_report import external_report
+
+
+def test_analysis_preserves_start_and_game_history_with_passes_and_seams():
+    query = analysis_query("game:4", [0, 80, PASS, 8], 64)
+    assert query["moves"] == [("B", "A9"), ("W", "J1"), ("B", "pass"), ("W", "J9")]
+    assert query["analyzeTurns"] == [4]
+    assert query["initialPlayer"] == "B"
+    assert (query["boardXSize"], query["boardYSize"], query["komi"]) == (9, 9, 1.5)
+    assert query["rules"]["ko"] == "POSITIONAL"
+    assert not query["rules"]["suicide"]
+
+
+def _response():
+    return {
+        "id": "game:4", "turnNumber": 4, "isDuringSearch": False,
+        "rootInfo": {"visits": 64, "currentPlayer": "B"},
+        "moveInfos": [
+            {"move": "J9", "order": 1, "visits": 40, "prior": 0.8},
+            {"move": "pass", "order": 0, "visits": 23, "prior": 0.1},
+        ],
+    }
+
+
+def test_uses_engine_mcts_rank_even_if_other_move_has_more_visits_and_prior():
+    query = analysis_query("game:4", [0, 80, PASS, 8], 64)
+    response = _response()
+    assert selected_action(response, query) == (PASS, 64)
+    response["moveInfos"][1]["move"] = "J1"
+    assert selected_action(response, query) == (80, 64)
+
+
+@pytest.mark.parametrize("change", [
+    {"id": "game:5"}, {"turnNumber": 3}, {"isDuringSearch": True},
+    {"rootInfo": {"visits": 63, "currentPlayer": "B"}},
+    {"rootInfo": {"visits": 64, "currentPlayer": "W"}},
+    {"warning": "incompatible history"}, {"error": "engine error"},
+    {"moveInfos": [{"move": "I9", "order": 0}]},
+    {"moveInfos": [{"move": "A1", "order": 1}]},
+    {"moveInfos": [{"move": "A1", "order": 0}, {"move": "pass", "order": 0}]},
+])
+def test_unusable_response_is_technical_instead_of_playing_a_fallback(change):
+    with pytest.raises(DaoqiPlayerError):
+        selected_action({**_response(), **change}, analysis_query("game:4", [0, 80, PASS, 8], 64))
+
+
+def _job():
+    return {"schema": "gocube-operator-job-v1", "run_id": "arena-external", "arenas": [{
+        "id": "diagnostic", "candidate": "production/M313", "referee": "daoqi",
+        "games": 16, "mcts_simulations": 64, "master_seed": 1234,
+        "external_player": {"engine": "daoqi", "installation": "/opt/daoqi", "visits": 64},
+        "execution": {"workers": 4, "games_per_worker": 4},
+    }]}
+
+
+def test_operator_external_arena_is_standalone_and_has_independent_budgets():
+    raw = _job()
+    item = parse_job(raw)["arenas"][0]
+    assert item["execution"]["inference_batch_wait_ms"] == 4
+    assert "reference" not in item
+    assert item["external_player"]["analysis_workers"] == 64
+    assert DaoqiOptions.from_dict(item["external_player"]).installation == Path("/opt/daoqi")
+    with pytest.raises(ValueError, match="Arena-only"):
+        parse_job({**raw, "training": {"iterations": 1}, "parent": "production/M313"})
+    both = deepcopy(raw)
+    both["arenas"][0]["reference"] = "production/M312"
+    with pytest.raises(ValueError, match="replaces reference"):
+        parse_job(both)
+
+
+def test_report_keeps_official_results_and_uses_start_pairs_for_ci():
+    records = [
+        {"pair_id": "same", "technical_termination": None, "mapped_result": "A_WIN",
+         "candidate_black": True, "golden_rescore": "WHITE", "start_trace": [1],
+         "action_trace": [{"legal": True, "player": "reference", "visits": 64}], "wall_time_sec": 5},
+        {"pair_id": "same", "technical_termination": None, "mapped_result": "B_WIN",
+         "candidate_black": False, "golden_rescore": "BLACK", "start_trace": [1],
+         "action_trace": [{"legal": True, "player": "candidate"}], "wall_time_sec": 7},
+    ]
+    kwargs = dict(wall_time=10, simulations=64, go_rows=64, daoqi={"nn_rows": 64},
+                  gpu_memory={"max": 1000}, gpu_utilization={"mean": 50})
+    result = external_report(records, **kwargs)
+    assert result["gocube_win_rate"] == 0.5
+    assert result["gocube_elo_vs_daoqi"] == 0
+    assert result["gocube_win_rate_ci95"] == [0, 1]
+    assert result["golden_rescore"]["wld_delta"] == {"wins": -1, "losses": 1, "draws": 0}
+    records[0]["technical_termination"] = "ERROR_EXTERNAL_SEARCH"
+    result = external_report(records, **kwargs)
+    assert result["technical_games"] == 1
+    assert result["gocube_win_rate_ci95"] is None
