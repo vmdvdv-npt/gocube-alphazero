@@ -599,7 +599,7 @@ class Torus9ArenaProfile:
             return False
 
         def make_game(task: Mapping[str, object]) -> _WorkerGame:
-            game = _make_game(task, self.restore_start)
+            game = _make_game(task) if self.restore_start is None else _make_game(task, self.restore_start)
             if task.get("external_reference"):
                 try:
                     daoqi_referee.validate_start_history(game.state, task["trace"])
