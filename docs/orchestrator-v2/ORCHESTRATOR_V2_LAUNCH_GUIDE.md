@@ -883,7 +883,7 @@ Policy Surprise weight. This provenance does not change either sampler or Adam.
 маркера ломают contract test и блокируют новый запуск. Старые job продолжают
 исполняться на своём прежнем commit; новую инструкцию читайте вместе с этим pin.
 
-<!-- reviewed-interface-sha256: 7fb67fa0a79b185dde01e3fa8dca06d2f9a02ca733cb50abec3f732ad2399446 -->
+<!-- reviewed-interface-sha256: cc1cba6decafe0e8f1db56d348622f1080d02812a2d9b3e1318ced6724c585f0 -->
 
 ## B64 bounded performance audit
 
@@ -962,6 +962,8 @@ heterogeneous groups and aliased parameters retain ordinary Adam dispatch.
 `configs/diagnostics/b64-next-speedup-nsys-20261007.json` selects its short trace.
 
 ## One fresh self-play package: replay-budget snapshots
+
+Replay-budget jobs keep Golden rules for training and both snapshot Arenas. They require a Golden parent with historical validation data. Ordinary new online jobs use Daoqi by default.
 
 `job.replay_budget` is an opt-in one-generation experiment with exactly these fields:
 

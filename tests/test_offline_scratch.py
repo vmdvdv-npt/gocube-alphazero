@@ -277,7 +277,7 @@ def test_supervised_pair_mixed_architecture_cpu(fixture, tmp_path, monkeypatch):
     candidate = resolver.checkpoint(store.last)
     reference = resolver.checkpoint(plan["reference"])
     item = dict(plan["offline_scratch"]["arena"], games=2, mcts_simulations=1, id="pair")
-    config = _arena_step(raw, item, candidate, reference, None)["config"]
+    config = _arena_step(raw, item, candidate, reference, None, daoqi=False, execution_commit=None)["config"]
     config["arena_config"].update(workers=1, games_per_worker=1, device="cpu",
                                   inference_batch_rows=1, strict_production=False)
     request = production_entrypoint._standalone_arena_request(config, resolver)

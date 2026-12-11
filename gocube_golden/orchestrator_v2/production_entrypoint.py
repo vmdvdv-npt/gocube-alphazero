@@ -952,7 +952,8 @@ def _workflow_training_result(result: object) -> dict[str, object]:
         )
     checkpoint = _workflow_checkpoint_ref(final_checkpoint)
     snapshots = {}
-    if effective_config.extensions.get('replay_budget'):
+    if (getattr(result, "state", None) == "COMPLETED"
+            and effective_config.extensions.get("replay_budget")):
         path = Path(result.lineage_root) / 'training' / 'replay-budget-snapshots.json'
         snapshots = json.loads(path.read_text())
     return {

@@ -767,6 +767,9 @@ def compile_job(value, *, runs_root=None, resolver=None, default_daoqi=True, exe
         }
         WorkflowSpec.from_dict(result["workflow"])
         return result
+    # Historical replay-budget panels use Golden targets and Golden evaluation.
+    if job.get("replay_budget"):
+        default_daoqi = False
     selection = job.get("winner_selection")
     if selection is not None:
         item = {"id": "winner-selection", **selection}
@@ -781,7 +784,7 @@ def compile_job(value, *, runs_root=None, resolver=None, default_daoqi=True, exe
         choices = {}
         for role, node in candidates.items():
             effective = _effective(_base_config(node, historical_replay=not default_daoqi),
-                                   job["training"], job["arena"], job.get("self_play"), daoqi=default_daoqi and not job.get("replay_budget"))
+                                   job["training"], job["arena"], job.get("self_play"), daoqi=default_daoqi)
             choices[role] = {"checkpoint": node.ref.to_dict(), "effective_config": effective}
             ContinuousTrainingConfig(
                 parent_checkpoint=node.ref.to_dict(), lineage_id=job["run_id"],
@@ -804,12 +807,12 @@ def compile_job(value, *, runs_root=None, resolver=None, default_daoqi=True, exe
             parent_ref = {"$ref": "winner.outputs.selected"}
         else:
             parent = resolve_parent(job["parent"], resolver=resolver)
-            need_history = not default_daoqi or bool(job.get('replay_budget')) or any("offline_replay" in test for test in job["ab_tests"])
+            need_history = not default_daoqi or any("offline_replay" in test for test in job["ab_tests"])
             base = _base_config(parent, historical_replay=need_history)
             if base["compatibility"].get("input_channels") != 5:
                 raise ValueError("Simple jobs cannot launch retired 6-channel training")
             if training_requested:
-                main_config = _effective(base, job["training"], arena, job.get("self_play"), daoqi=default_daoqi and not job.get("replay_budget"))
+                main_config = _effective(base, job["training"], arena, job.get("self_play"), daoqi=default_daoqi)
             parent_ref = parent.ref.to_dict()
             if job.get('replay_budget'):
                 main_config['extensions']['replay_budget'] = job['replay_budget']
@@ -953,7 +956,7 @@ def compile_job(value, *, runs_root=None, resolver=None, default_daoqi=True, exe
         if not isinstance(reference, DaoqiPlayer) and (
                 reference.effective_config.config.extensions.get("training_driver") == "offline_scratch"):
             # A historical candidate's runtime predates scratch metadata.
-            step["config"]["execution_code_commit"] = resolve_execution_commit(Path(__file__).resolve().parents[2], "HEAD")
+            step["config"]["execution_code_commit"] = execution_commit or resolve_execution_commit(Path(__file__).resolve().parents[2], "HEAD")
         steps.append(step)
         previous = step["step_id"]
 

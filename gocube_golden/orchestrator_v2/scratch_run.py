@@ -142,7 +142,7 @@ def run(plan, resolver, *, sink_factory, arena_action, worker=supervised):
                     candidate = resolver.checkpoint(checkpoint)
                     reference = resolver.checkpoint(plan["reference"])
                     item = dict(cfg["arena"], id="final" if kind == "COMPLETED" else f"step-{step}")
-                    action = _arena_step({"run_id": root.name}, item, candidate, reference, None)
+                    action = _arena_step({"run_id": root.name}, item, candidate, reference, None, daoqi=False, execution_commit=None)
                     evaluation = arena_action(config=action["config"])
                     arenas = [*arenas, {"step": step, "phase": item["id"], "result": evaluation}]
                 if kind == "ARENA":

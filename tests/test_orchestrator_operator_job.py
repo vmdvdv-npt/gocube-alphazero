@@ -558,3 +558,25 @@ def test_online_ab_rejects_fixed_reference():
     raw['ab_tests'][0]['arena'] = {'reference': 'baseline/M260'}
     with pytest.raises(ValueError, match='only for offline'):
         job.parse_job(raw)
+
+
+def test_replay_budget_and_ordinary_final_arena_profiles(parent, monkeypatch):
+    from pathlib import Path
+
+    configs = Path(__file__).resolve().parents[1] / "configs/operator"
+    budget = json.loads((configs / "az29-fresh-replay-budget-20261012-v1.json").read_text())
+    plan = job.compile_job(budget, resolver=SimpleNamespace())
+    train, first, last = plan["workflow"]["steps"]
+    assert "referee" not in train["config"]["effective_config"]["self_play"]
+    assert "referee=daoqi" not in train["config"]["arena_profile"]
+    for step, update in zip((first, last), (2560, 5120)):
+        assert "referee=daoqi" not in step["config"]["profile"]
+        assert step["config"]["candidate_checkpoint"] == {"$ref": f"training.outputs.snapshots.u{update}"}
+
+    monkeypatch.setattr(job, "resolve_checkpoint", lambda *args, **kwargs: parent)
+    ordinary = json.loads((configs / "az30-online-two-generations-20261013-v1.json").read_text())
+    compiled = job.compile_job(ordinary, resolver=SimpleNamespace(), execution_commit="a" * 40)
+    train, final = compiled["workflow"]["steps"]
+    assert "replay_budget" not in train["config"]["effective_config"]["extensions"]
+    assert "referee=daoqi" in final["config"]["profile"]
+    assert final["config"]["execution_code_commit"] == "a" * 40
