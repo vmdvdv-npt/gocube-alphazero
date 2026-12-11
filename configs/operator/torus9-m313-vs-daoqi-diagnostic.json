@@ -1,6 +1,6 @@
 {
   "schema": "gocube-operator-job-v1",
-  "run_id": "torus9-m313-vs-daoqi-diagnostic-20261211",
+  "run_id": "torus9-m313-vs-daoqi-diagnostic-20261211-v2",
   "arenas": [{
     "id": "paired",
     "candidate": "az33-m289-continuous-20261207-v1/M313",

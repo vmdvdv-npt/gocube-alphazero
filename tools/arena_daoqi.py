@@ -224,7 +224,7 @@ class DaoqiAnalysis:
             self.process = await asyncio.create_subprocess_exec(
                 str(options.executable), "analysis", "-model", str(options.weights),
                 "-config", str(options.config), "-override-config", overrides,
-                "--quit-without-waiting", env=options.environment(),
+                "-quit-without-waiting", env=options.environment(),
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=stderr,
             )
         self.reader = asyncio.create_task(self._read())
@@ -235,6 +235,8 @@ class DaoqiAnalysis:
                 reply = json.loads(line)
                 reply_id = reply.get("id")
                 pending = self.pending.get(reply_id)
+                if self.failure is not None:
+                    continue
                 if pending is None:
                     raise DaoqiPlayerError(f"Unexpected Daoqi reply id: {reply_id!r}")
                 if not pending.done():
@@ -242,6 +244,9 @@ class DaoqiAnalysis:
             raise DaoqiPlayerError("Daoqi Analysis closed its output")
         except (ValueError, AttributeError, TypeError, DaoqiPlayerError) as exc:
             self._fail(str(exc))
+            # Drain remaining output so asyncio can reap a process that wrote
+            # malformed output with more replies already buffered.
+            await self.process.stdout.read()
 
     def _fail(self, message: str) -> None:
         if self.failure is None:
@@ -257,16 +262,22 @@ class DaoqiAnalysis:
         query = analysis_query(request_id, actions, options.visits)
         pending = self.loop.create_future()
         self.pending[request_id] = pending
+        async def exchange() -> object:
+            self.process.stdin.write((json.dumps(query) + "\n").encode())
+            await self.process.stdin.drain()
+            return await pending
+
         try:
-            async with asyncio.timeout(options.timeout_seconds):
-                self.process.stdin.write((json.dumps(query) + "\n").encode())
-                await self.process.stdin.drain()
-                return selected_action(await pending, query)
-        except (TimeoutError, OSError) as exc:
+            reply = await asyncio.wait_for(exchange(), timeout=options.timeout_seconds)
+            return selected_action(reply, query)
+        except (asyncio.TimeoutError, OSError) as exc:
             self.pending.pop(request_id, None)
             self._fail(f"Daoqi Analysis transport failure ({type(exc).__name__}): {request_id}")
             if self.process.returncode is None:
-                self.process.kill()
+                try:
+                    self.process.kill()
+                except ProcessLookupError:
+                    pass
             raise DaoqiPlayerError(self.failure) from exc
         finally:
             self.pending.pop(request_id, None)
@@ -280,7 +291,7 @@ class DaoqiAnalysis:
         self.process.stdin.close()
         try:
             await asyncio.wait_for(self.process.wait(), timeout=5)
-        except TimeoutError:
+        except asyncio.TimeoutError:
             self.process.kill()
             await self.process.wait()
         if self.reader is not None:

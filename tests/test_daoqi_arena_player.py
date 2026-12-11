@@ -96,3 +96,52 @@ def test_report_keeps_official_results_and_uses_start_pairs_for_ci():
     result = external_report(records, **kwargs)
     assert result["technical_games"] == 1
     assert result["gocube_win_rate_ci95"] is None
+
+
+def test_async_transport_routes_out_of_order_replies_and_times_out(tmp_path):
+    import asyncio
+    import json
+
+    from tools.arena_daoqi import DaoqiAnalysis, DaoqiPlayer
+
+    async def exercise():
+        class MockProcess:
+            def __init__(self):
+                self.requests = asyncio.Queue()
+                self.stdout = asyncio.StreamReader()
+                self.stdin = self
+                self.returncode = None
+
+            def write(self, data):
+                self.requests.put_nowait(json.loads(data))
+
+            async def drain(self):
+                pass
+
+            def kill(self):
+                self.returncode = -9
+                self.stdout.feed_eof()
+
+        options = DaoqiOptions(tmp_path, timeout_seconds=0.1)
+        client = DaoqiAnalysis(DaoqiPlayer(options, "", "", ""), tmp_path)
+        client.loop.close()
+        client.loop = asyncio.get_running_loop()
+        process = client.process = MockProcess()
+        reader = asyncio.create_task(client._read())
+        actions = [0, 80, PASS, 8]
+        first = asyncio.create_task(client._request("first", actions))
+        second = asyncio.create_task(client._request("second", actions))
+        await process.requests.get()
+        await process.requests.get()
+        for request_id in ("second", "first"):
+            process.stdout.feed_data((json.dumps({**_response(), "id": request_id}) + "\n").encode())
+        assert await first == (PASS, 64)
+        assert await second == (PASS, 64)
+        with pytest.raises(DaoqiPlayerError, match="transport failure"):
+            await client._request("timeout", actions)
+        assert process.returncode == -9
+        await reader
+        with pytest.raises(DaoqiPlayerError, match="transport failure"):
+            await client._request("next", actions)
+
+    asyncio.run(exercise())
