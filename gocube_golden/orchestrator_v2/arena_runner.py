@@ -13,6 +13,7 @@ from .immutable_runtime import execution_commit_from_lineage
 from ..notifications import EventType, OperatorEvent, coerce_event_sink
 from .version import require_v2_process
 from .supervisor import SupervisorPolicy
+from tools.arena_daoqi import DaoqiPlayer
 from tools.arena_profiles import get_profile
 
 ARENA_RESULT_PROVENANCE_SCHEMA = _core.ARENA_RESULT_PROVENANCE_SCHEMA
@@ -108,7 +109,7 @@ class ArenaRunner(_core.ArenaRunner):
         workload.setdefault("startset_id", request.startset.id)
         return EvaluationIdentity(
             candidate=request.candidate.ref,
-            reference=request.reference.ref,
+            reference=request.reference_identity,
             games=int(request.config.games),
             master_seed=int(request.master_seed),
             startset=request.startset,
@@ -120,13 +121,14 @@ class ArenaRunner(_core.ArenaRunner):
     def _evaluation_id(self, request: ArenaRunRequest) -> str:
         identity = self._identity(request)
         fingerprint = _core.evaluation_fingerprint(identity.to_dict())
-        return _core.evaluation_id(
-            candidate_lineage_id=request.candidate.lineage_id,
-            candidate_generation=request.candidate.generation,
-            reference_lineage_id=request.reference.lineage_id,
-            reference_generation=request.reference.generation,
-            fingerprint=fingerprint,
-        )
+        return _core.ArenaRunner._evaluation_id(request, fingerprint)
+
+    @staticmethod
+    def _external_event_fields(request: ArenaRunRequest) -> dict[str, object]:
+        if not isinstance(request.reference, DaoqiPlayer):
+            return {}
+        return {"reference_visits": request.reference.options.visits,
+                "reference_precision": request.reference.options.precision, "referee": "Daoqi"}
 
     def _notify_start(self, request: ArenaRunRequest, evaluation_id: str) -> None:
         # Old injected send_now fakes predate structured start events.  The
@@ -138,6 +140,9 @@ class ArenaRunner(_core.ArenaRunner):
         scientific = dict(request.scientific_contract or {})
         simulations = getattr(profile, "simulations", scientific.get("simulations"))
         komi = getattr(profile, "komi", scientific.get("komi"))
+        reference_path = (
+            request.reference.path if isinstance(request.reference, DaoqiPlayer) else request.reference.ref.path
+        )
         event = OperatorEvent.create(
             EventType.ARENA_STARTED,
             topology=request.candidate.topology,
@@ -147,20 +152,21 @@ class ArenaRunner(_core.ArenaRunner):
             payload={
                 "evaluation_id": evaluation_id,
                 "candidate": request.candidate_label or request.candidate.checkpoint_id,
-                "reference": request.reference_label or request.reference.checkpoint_id,
+                "reference": request.reference_name,
                 "candidate_lineage": request.candidate.lineage_id,
-                "reference_lineage": request.reference.lineage_id,
+                "reference_lineage": request.reference_lineage,
                 "profile": request.profile,
                 "komi": komi,
                 "games": int(request.config.games),
                 "simulations": simulations,
+                **self._external_event_fields(request),
                 "seed": int(request.master_seed),
                 "workers": int(request.config.workers),
                 "contexts": int(request.config.workers) * int(request.config.games_per_worker),
                 "batch_cap": int(request.config.inference_batch_rows),
                 "wait_ms": float(request.config.inference_batch_wait_ms),
             },
-            evidence_refs=[{"ref": str(request.candidate.ref.path), "kind": "candidate"}, {"ref": str(request.reference.ref.path), "kind": "reference"}],
+            evidence_refs=[{"ref": str(request.candidate.ref.path), "kind": "candidate"}, {"ref": str(reference_path), "kind": "reference"}],
             producer_version="orchestrator-v2",
             execution_code_commit=request.execution_code_commit,
             identity={"evaluation_identity": self._identity(request).to_dict(), "phase": "started"},
@@ -182,7 +188,9 @@ class ArenaRunner(_core.ArenaRunner):
             and isinstance(value, (str, int, float, bool))
         }
         candidate = request.candidate_label or request.candidate.checkpoint_id
-        reference = request.reference_label or request.reference.checkpoint_id
+        reference = request.reference_name
+        report_name = "summary.json" if isinstance(request.reference, DaoqiPlayer) else "result.json"
+        report = result.output_dir / report_name
         event = OperatorEvent.create(
             EventType.ARENA_COMPLETED,
             topology=request.candidate.topology,
@@ -195,14 +203,16 @@ class ArenaRunner(_core.ArenaRunner):
                 "candidate": candidate,
                 "reference": reference,
                 "candidate_lineage": request.candidate.lineage_id,
-                "reference_lineage": request.reference.lineage_id,
+                "reference_lineage": request.reference_lineage,
                 "wld": list(result.wld),
                 "validity": result.validity,
-                "evaluation_report": str(result.output_dir / "result.json"),
+                "evaluation_report": str(report),
                 **safe_summary,
+                **({"simulations": result.identity.scientific_contract["simulations"],
+                    **self._external_event_fields(request)} if isinstance(request.reference, DaoqiPlayer) else {}),
             },
             evidence_refs=[
-                {"ref": str(result.output_dir / "result.json"), "kind": "arena-result", "evaluation_fingerprint": result.evaluation_fingerprint},
+                {"ref": str(report), "kind": "arena-result", "evaluation_fingerprint": result.evaluation_fingerprint},
                 {"ref": str(result.output_dir / "provenance.json"), "kind": "provenance"},
             ],
             producer_version="orchestrator-v2",
@@ -256,9 +266,9 @@ class ArenaRunner(_core.ArenaRunner):
                         payload={
                             "evaluation_id": evaluation_id,
                             "candidate": request.candidate_label or request.candidate.checkpoint_id,
-                            "reference": request.reference_label or request.reference.checkpoint_id,
+                            "reference": request.reference_name,
                             "candidate_lineage": request.candidate.lineage_id,
-                            "reference_lineage": request.reference.lineage_id,
+                            "reference_lineage": request.reference_lineage,
                             "error_code": exc.__class__.__name__,
                         },
                         evidence_refs=[{"ref": str(request.output_dir) if request.output_dir else "evaluation-output", "kind": "execution"}],

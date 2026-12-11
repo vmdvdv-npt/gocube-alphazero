@@ -43,6 +43,8 @@ class CooperativeArenaCallbacks:
     apply_search_result: Callable[[Any, SearchResult], bool]
     mark_search_error: Callable[[Any, Exception], None]
     finish_record: Callable[[Any], Mapping[str, object]]
+    external_history: Callable[[Any], list[int | str] | None] | None = None
+    apply_external_action: Callable[[Any, int | str, int], bool] | None = None
 
 
 @dataclass
@@ -51,6 +53,7 @@ class _LaneRuntime:
     session: SequentialPUCTSession | None = None
     pending_evaluator: "_RemoteEvaluator | None" = None
     generation: int = 0
+    external_pending: dict[str, object] | None = None
     trees: dict[str, SearchTree] = field(default_factory=dict)
 
     def search_tree(self, role: str) -> SearchTree:
@@ -415,11 +418,15 @@ def run_cooperative_arena_worker(
                 raise RuntimeError("Cooperative Arena search returned malformed result")
 
             finished = bool(callbacks.apply_search_result(runtime.game, step))
+            return complete_move(lane_id, step.action, finished)
+
+        def complete_move(lane_id: int, action: int | str, finished: bool) -> bool:
+            runtime = active[lane_id]
             if callbacks.search_settings.tree_reuse:
                 state = callbacks.search_state(runtime.game)
                 # Both model-owned trees observe every real move, including
                 # the opponent's; statistics never cross model boundaries.
-                runtime.advance_trees(step.action, state)
+                runtime.advance_trees(action, state)
             runtime.session = None
             runtime.pending_evaluator = None
             runtime.generation += 1
@@ -433,10 +440,41 @@ def run_cooperative_arena_worker(
                 return True
             return False
 
+        def poll_external_move(lane_id: int, runtime: _LaneRuntime) -> bool:
+            try:
+                response = response_queues[lane_id].get_nowait()
+            except Empty:
+                return False
+            try:
+                expected = runtime.external_pending
+                if expected is None or any(response.get(key) != value for key, value in expected.items()):
+                    raise RuntimeError("Arena external search response identity mismatch")
+                if response.get("error"):
+                    raise RuntimeError(str(response["error"]))
+                action = response["action"]
+                finished = callbacks.apply_external_action(runtime.game, action, response["visits"])
+                runtime.external_pending = None
+                complete_move(lane_id, action, finished)
+            except Exception as exc:
+                if lane_id in active:
+                    finish_with_search_error(lane_id, exc)
+            return True
+
         def start_or_advance_lane(lane_id: int) -> bool:
             runtime = active[lane_id]
             try:
                 if runtime.session is None:
+                    history = callbacks.external_history(runtime.game) if callbacks.external_history else None
+                    if history is not None:
+                        runtime.external_pending = {
+                            "kind": "external_search",
+                            "worker_id": worker_id,
+                            "lane_id": lane_id,
+                            "game_id": callbacks.game_id(runtime.game),
+                            "generation": runtime.generation,
+                        }
+                        request_queue.put({**runtime.external_pending, "history": history})
+                        return True
                     tree = None
                     if callbacks.search_settings.tree_reuse:
                         role = callbacks.model_role(runtime.game)
@@ -469,6 +507,9 @@ def run_cooperative_arena_worker(
                 if lane_id not in active:
                     continue
                 runtime = active[lane_id]
+                if runtime.external_pending is not None:
+                    progress = poll_external_move(lane_id, runtime) or progress
+                    continue
                 if runtime.pending_evaluator is not None:
                     try:
                         evaluation = runtime.pending_evaluator.poll()

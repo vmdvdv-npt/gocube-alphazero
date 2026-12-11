@@ -12,6 +12,9 @@ import math
 from pathlib import Path
 import re
 
+from tools.arena_daoqi import DaoqiOptions, DaoqiPlayer
+from tools.arena_profiles.torus9 import _load_frozen_starts
+
 from ..artifact_graph import CheckpointNode, EffectiveConfig
 from ..artifact_resolver import ArtifactResolver
 from ..provenance import file_sha256
@@ -109,6 +112,50 @@ def _arena(value, *, defaults=ARENA_DEFAULTS):
     return result
 
 
+def _external_execution(value):
+    defaults = {"workers": 8, "games_per_worker": 8, "inference_batch_rows": 64,
+                "inference_batch_wait_ms": 4.0}
+    result = {**defaults, **_object(value, set(defaults), "external Arena execution")}
+    for key in ("workers", "games_per_worker", "inference_batch_rows"):
+        _integer(result[key], f"external Arena execution.{key}")
+    wait = result["inference_batch_wait_ms"]
+    if type(wait) not in (float, int) or not math.isfinite(wait) or wait < 0:
+        raise ValueError("external Arena inference_batch_wait_ms must be finite and non-negative")
+    if result["games_per_worker"] > result["inference_batch_rows"]:
+        raise ValueError("external Arena batch cap must cover one worker's lanes")
+    return result
+
+
+def _external_startset(value, *, seed, games):
+    if value is None:
+        return {}, {}
+    item = _object(value, {"path", "pair_indices"}, "external Arena startset")
+    path = item.get("path")
+    if not isinstance(path, str) or not Path(path).is_absolute():
+        raise ValueError("external Arena startset.path must be an absolute path")
+    path = Path(path).resolve(strict=True)
+    indices = item.get("pair_indices")
+    if indices is not None and (
+        not isinstance(indices, list) or any(type(index) is not int or index < 0 for index in indices)
+        or len(indices) != len(set(indices))
+    ):
+        raise ValueError("external Arena startset.pair_indices must be unique nonnegative integers")
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, Mapping) or not isinstance(raw.get("fingerprint"), str):
+        raise ValueError("external Arena startset requires a declared fingerprint")
+    starts = _load_frozen_starts(
+        path, master_seed=seed, pair_indices=indices, expected_fingerprint=raw["fingerprint"], komi=1.5,
+    )
+    if (len(starts) != games // 2 or len({row.get("start_id") for row in starts}) != len(starts)
+            or len({row.get("pair_id") or row.get("start_id") for row in starts}) != len(starts)):
+        raise ValueError("external Arena startset must contain one distinct start per color-swapped pair")
+    reference = {"id": "torus9-frozen-startset-v1", "fingerprint": raw["fingerprint"],
+                 "artifact": {"path": path.name, "sha256": file_sha256(path)}}
+    workload = {"startset_path": str(path), "startset_fingerprint": raw["fingerprint"],
+                **({"pair_indices": indices} if indices is not None else {})}
+    return {"startset": reference}, workload
+
+
 def _arena_runs(value, *, defaults):
     if value is None:
         return []
@@ -116,7 +163,8 @@ def _arena_runs(value, *, defaults):
         raise ValueError("arenas must be a list")
     normalized = []
     names = set()
-    allowed = {"id", "candidate", "reference", "games", "mcts_simulations", "master_seed", "tree_reuse", "referee"}
+    allowed = {"id", "candidate", "reference", "games", "mcts_simulations", "master_seed",
+               "tree_reuse", "referee", "external_player", "execution", "startset"}
     for index, raw_item in enumerate(value):
         item = _object(raw_item, allowed, f"arenas[{index}]")
         arena_id = _name(item.get("id"), f"arenas[{index}].id")
@@ -124,10 +172,19 @@ def _arena_runs(value, *, defaults):
             raise ValueError(f"Duplicate Arena id: {arena_id}")
         names.add(arena_id)
         candidate = _selector(item.get("candidate"), f"arenas[{index}].candidate")
-        reference = _selector(item.get("reference"), f"arenas[{index}].reference")
+        external = item.get("external_player")
+        if external is not None:
+            if "reference" in item or not isinstance(external, Mapping):
+                raise ValueError("external_player requires an object and replaces reference")
+            player = DaoqiOptions.from_dict(external)
+        else:
+            if "execution" in item or "startset" in item:
+                raise ValueError("standalone Arena execution and startset overrides require external_player")
+            reference = _selector(item.get("reference"), f"arenas[{index}].reference")
         games = _integer(item.get("games", defaults["games"]), f"arenas[{index}].games")
-        if games % 2 or games < 64:
-            raise ValueError(f"arenas[{index}].games must be an even integer >= 64")
+        minimum = 2 if external is not None else 64
+        if games % 2 or games < minimum:
+            raise ValueError(f"arenas[{index}].games must be an even integer >= {minimum}")
         simulations = _integer(
             item.get("mcts_simulations", defaults["mcts_simulations"]),
             f"arenas[{index}].mcts_simulations",
@@ -138,14 +195,20 @@ def _arena_runs(value, *, defaults):
             minimum=0,
         )
         reuse = _tree_reuse(item.get("tree_reuse", defaults.get("tree_reuse", False)), f"arenas[{index}].tree_reuse")
-        referee = item.get("referee", "golden")
+        referee = item.get("referee", "daoqi" if external is not None else "golden")
+        if external is not None and referee != "daoqi":
+            raise ValueError("External Daoqi comparisons require referee=daoqi")
         if referee not in ("golden", "daoqi"):
             raise ValueError(f"arenas[{index}].referee must be golden or daoqi")
         normalized.append(
             {
                 "id": arena_id,
                 "candidate": candidate,
-                "reference": reference,
+                **({"reference": reference} if external is None else {
+                    "external_player": player.to_dict(),
+                    "execution": _external_execution(item.get("execution", {})),
+                    **({"startset": item["startset"]} if "startset" in item else {}),
+                }),
                 "games": games,
                 "mcts_simulations": simulations,
                 "master_seed": seed,
@@ -318,6 +381,8 @@ def parse_job(value):
     elif parent is not None:
         parent = _selector(parent, "parent")
 
+    if any("external_player" in item for item in arenas) and (training_requested or normalized_tests or winner_selection):
+        raise ValueError("External player requires an Arena-only operator job")
     if not training_requested and not normalized_tests and not arenas:
         raise ValueError(
             "Job has no work: specify training iterations, A/B tests, or arenas"
@@ -556,12 +621,13 @@ def _arena_step(job, item, candidate, reference, previous):
     profile = _arena_profile(arena)
     config = {
         "candidate_checkpoint": candidate.ref.to_dict(),
-        "reference_checkpoint": reference.ref.to_dict(),
+        **({"external_player": reference.to_dict()} if isinstance(reference, DaoqiPlayer)
+           else {"reference_checkpoint": reference.ref.to_dict()}),
         "arena_config": _arena_execution(arena),
         "profile": profile,
         "master_seed": item["master_seed"],
         "candidate_label": candidate.ref.checkpoint_id,
-        "reference_label": reference.ref.checkpoint_id,
+        "reference_label": reference.name if isinstance(reference, DaoqiPlayer) else reference.ref.checkpoint_id,
         "comparison": f"{job['run_id']}:{item['id']}",
         "workload": {
             "mode": "diagnostic-only",
@@ -572,6 +638,11 @@ def _arena_step(job, item, candidate, reference, previous):
             "arena_id": item["id"],
         },
     }
+    if isinstance(reference, DaoqiPlayer):
+        startset, workload = _external_startset(item.get("startset"), seed=item["master_seed"], games=item["games"])
+        config.update(startset)
+        config["workload"].update(workload)
+        config["arena_config"].update(item["execution"], strict_production=False)
     if item.get("referee") == "daoqi":
         config["profile"] = profile + "|referee=daoqi"
         # The new Arena implementation can use older checkpoints without moving
@@ -738,11 +809,14 @@ def compile_job(value, *, runs_root=None, resolver=None):
     # references with hashes; no checkpoint is copied into the evaluation.
     for item in job["arenas"]:
         candidate = resolve_checkpoint(item["candidate"], resolver=resolver)
-        reference = resolve_checkpoint(item["reference"], resolver=resolver)
         _require_five_channel_checkpoint(candidate, "Arena candidate")
-        _require_five_channel_checkpoint(reference, "Arena reference")
-        if candidate.ref.topology != reference.ref.topology:
-            raise ValueError("Arena candidate/reference topologies differ")
+        if "external_player" in item:
+            reference = DaoqiPlayer.resolve(DaoqiOptions.from_dict(item["external_player"]))
+        else:
+            reference = resolve_checkpoint(item["reference"], resolver=resolver)
+            _require_five_channel_checkpoint(reference, "Arena reference")
+            if candidate.ref.topology != reference.ref.topology:
+                raise ValueError("Arena candidate/reference topologies differ")
         step = _arena_step(job, item, candidate, reference, previous)
         steps.append(step)
         previous = step["step_id"]

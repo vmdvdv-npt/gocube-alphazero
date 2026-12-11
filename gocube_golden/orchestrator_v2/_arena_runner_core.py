@@ -17,7 +17,9 @@ import subprocess
 import sys
 from typing import Callable, Mapping
 
+from .. import run_storage
 from ..arena_identity import (
+    EVALUATION_IDENTITY_HASH_PREFIX,
     evaluation_fingerprint,
     evaluation_id,
     load_reusable_evaluation,
@@ -28,6 +30,7 @@ from ..run_storage import evaluation_dir
 from .artifact_resolver import ResolvedCheckpointNode
 from .contracts import (
     ArtifactRef,
+    CheckpointRef,
     EvaluationIdentity,
     StartsetRef,
 )
@@ -46,6 +49,7 @@ from tools.arena import (
     run_arena as production_arena,
 )
 from tools.arena_engine import ArenaExecutionConfig
+from tools.arena_daoqi import DaoqiPlayer
 from tools.arena_profiles import get_profile
 
 
@@ -77,7 +81,7 @@ class ArenaRunRequest:
     """Inputs already selected and verified by the caller/resolver."""
 
     candidate: ResolvedCheckpointNode
-    reference: ResolvedCheckpointNode
+    reference: ResolvedCheckpointNode | DaoqiPlayer
     master_seed: int
     startset: StartsetRef
     config: ArenaExecutionConfig
@@ -97,14 +101,19 @@ class ArenaRunRequest:
     def __post_init__(self) -> None:
         if not isinstance(self.candidate, ResolvedCheckpointNode):
             raise TypeError("candidate must be resolved by ArtifactResolver")
-        if not isinstance(self.reference, ResolvedCheckpointNode):
-            raise TypeError("reference must be resolved by ArtifactResolver")
+        if not isinstance(self.reference, (ResolvedCheckpointNode, DaoqiPlayer)):
+            raise TypeError("reference must be a resolved checkpoint or pinned external player")
         if self.candidate.topology != self.reference.topology:
-            raise ValueError("Arena checkpoints must share topology")
+            raise ValueError("Arena players must share topology")
+        if isinstance(self.reference, DaoqiPlayer):
+            profile = get_profile(self.profile)
+            if (self.output_dir is not None or profile.referee != "daoqi" or profile.komi != 1.5
+                    or profile.watchdog != 1000 or self.config.device not in ("cuda", "cuda:0")):
+                raise ValueError("External Daoqi requires canonical CUDA Torus9 Arena with Daoqi referee, komi 1.5, and 1000-move limit")
         if int(self.config.games) <= 0 or int(self.config.games) % 2:
             raise ValueError("Arena games must be a positive even number")
         if self.output_dir is not None:
-            if self.candidate.lineage_id != self.reference.lineage_id:
+            if not isinstance(self.reference, ResolvedCheckpointNode) or self.candidate.lineage_id != self.reference.lineage_id:
                 raise ValueError(
                     "custom Arena output_dir is allowed only for same-lineage evaluations"
                 )
@@ -124,6 +133,24 @@ class ArenaRunRequest:
                 raise ValueError(
                     "custom Arena output_dir must be inside the lineage arena directory"
                 ) from exc
+
+    @property
+    def reference_name(self) -> str:
+        if self.reference_label:
+            return self.reference_label
+        return self.reference.name if isinstance(self.reference, DaoqiPlayer) else self.reference.checkpoint_id
+
+    @property
+    def reference_lineage(self) -> str | None:
+        return self.reference.lineage_id if isinstance(self.reference, ResolvedCheckpointNode) else None
+
+    @property
+    def reference_identity(self) -> CheckpointRef | Mapping[str, object]:
+        return self.reference.to_dict() if isinstance(self.reference, DaoqiPlayer) else self.reference.ref
+
+    @property
+    def reference_sha256(self) -> str:
+        return self.reference.artifact_sha256 if isinstance(self.reference, DaoqiPlayer) else self.reference.ref.sha256
 
 
 @dataclass(frozen=True)
@@ -347,7 +374,7 @@ class ArenaRunner:
         workload.setdefault("startset_id", request.startset.id)
         return EvaluationIdentity(
             candidate=request.candidate.ref,
-            reference=request.reference.ref,
+            reference=request.reference_identity,
             games=int(request.config.games),
             master_seed=int(request.master_seed),
             startset=request.startset,
@@ -452,6 +479,21 @@ class ArenaRunner:
             else:
                 remove(path)
 
+    @staticmethod
+    def _evaluation_id(request: ArenaRunRequest, fingerprint: str) -> str:
+        if isinstance(request.reference, DaoqiPlayer):
+            return (
+                f"{request.candidate.lineage_id}-M{request.candidate.generation:04d}"
+                f"-vs-daoqi-{fingerprint[:EVALUATION_IDENTITY_HASH_PREFIX]}"
+            )
+        return evaluation_id(
+            candidate_lineage_id=request.candidate.lineage_id,
+            candidate_generation=request.candidate.generation,
+            reference_lineage_id=request.reference.lineage_id,
+            reference_generation=request.reference.generation,
+            fingerprint=fingerprint,
+        )
+
     def run(self, request: ArenaRunRequest) -> ArenaRunResult:
         """Run exactly one evaluation for the supplied explicit refs."""
         if self.engine is production_arena:
@@ -464,13 +506,7 @@ class ArenaRunner:
         # contract-layer ``sha256:...`` form; staged Arena IDs intentionally
         # use the bare digest and the shared primitive preserves that format.
         fingerprint = evaluation_fingerprint(identity.to_dict())
-        run_id = evaluation_id(
-            candidate_lineage_id=request.candidate.lineage_id,
-            candidate_generation=request.candidate.generation,
-            reference_lineage_id=request.reference.lineage_id,
-            reference_generation=request.reference.generation,
-            fingerprint=fingerprint,
-        )
+        run_id = ArenaRunner._evaluation_id(request, fingerprint)
         if request.output_dir is not None:
             requested_output = request.output_dir.resolve()
             # A coordinator may provide either a concrete run directory or a
@@ -482,9 +518,12 @@ class ArenaRunner:
                 else requested_output / run_id
             )
         else:
-            output = ((self.runs_root / request.candidate.topology / "evaluations" / run_id)
-                      if self.runs_root is not None else
-                      evaluation_dir(request.candidate.topology, run_id)).resolve()
+            if self.runs_root is None:
+                output = evaluation_dir(request.candidate.topology, run_id).resolve()
+            else:
+                output = run_storage.evaluation_dir(
+                    request.candidate.topology, run_id, runs_root=self.runs_root,
+                ).resolve()
 
         reclaimed_output = False
         supervised_runtime = output / "runtime"
@@ -571,14 +610,14 @@ class ArenaRunner:
             "profile_name": request.profile,
             "output_dir": output,
             "candidate_label": request.candidate_label or request.candidate.checkpoint_id,
-            "reference_label": request.reference_label or request.reference.checkpoint_id,
+            "reference_label": request.reference_name,
             "run_id": run_id,
             "comparison": request.comparison
-            or f"{request.candidate.checkpoint_id}-vs-{request.reference.checkpoint_id}",
+            or f"{request.candidate.checkpoint_id}-vs-{request.reference_name}",
             "master_seed": int(request.master_seed),
             "config": config,
             "expected_candidate_artifact_sha256": request.candidate.ref.sha256,
-            "expected_reference_artifact_sha256": request.reference.ref.sha256,
+            "expected_reference_artifact_sha256": request.reference_sha256,
             "evaluation_identity": identity.to_dict(),
             "evaluation_fingerprint": fingerprint,
             "workload": dict(request.workload),

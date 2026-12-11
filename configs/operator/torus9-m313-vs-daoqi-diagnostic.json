@@ -1,0 +1,27 @@
+{
+  "schema": "gocube-operator-job-v1",
+  "run_id": "torus9-m313-vs-daoqi-diagnostic-20261211-v2",
+  "arenas": [{
+    "id": "paired",
+    "candidate": "az33-m289-continuous-20261207-v1/M313",
+    "games": 16,
+    "mcts_simulations": 64,
+    "master_seed": 2026121104,
+    "referee": "daoqi",
+    "external_player": {
+      "engine": "daoqi",
+      "installation": "/home/codex/.codex/worktrees/daoqi-stage1/gocube-alphazero/external/daoqi",
+      "visits": 64,
+      "precision": "fp32",
+      "capacity": 64,
+      "analysis_workers": 64,
+      "timeout_seconds": 60
+    },
+    "execution": {
+      "workers": 8,
+      "games_per_worker": 8,
+      "inference_batch_rows": 64,
+      "inference_batch_wait_ms": 4.0
+    }
+  }]
+}

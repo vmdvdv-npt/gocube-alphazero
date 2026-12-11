@@ -24,6 +24,9 @@ from typing import Any, Callable, Mapping, Protocol, Sequence
 
 import torch
 
+from gocube_golden.provenance import file_sha256, sha256_fingerprint
+from tools.arena_daoqi import DaoqiAnalysis, DaoqiPlayer
+
 _MODULE_IMPORT_STARTED_AT = time.perf_counter()
 CANONICAL_ARENA_ENGINE = "process-central-inference-v1"
 DEFAULT_GAMES = 192
@@ -183,7 +186,7 @@ class ArenaProfile(Protocol):
         run_id: str,
         comparison: str,
         candidate: CheckpointIdentity,
-        reference: CheckpointIdentity,
+        reference: CheckpointIdentity | DaoqiPlayer,
         master_seed: int,
         games: int,
         workers: int,
@@ -539,10 +542,12 @@ class _ArenaBrokerIngress:
         request_queue: Any,
         scheduler: _ModelAwareBatchScheduler,
         control_pending: deque[Mapping[str, object]],
+        external_search: Callable[[Mapping[str, object]], None] | None = None,
     ) -> None:
         self.request_queue = request_queue
         self.scheduler = scheduler
         self.control_pending = control_pending
+        self.external_search = external_search
         self._stop = threading.Event()
         self._error: BaseException | None = None
         self.first_inference_received_at: float | None = None
@@ -582,6 +587,8 @@ class _ArenaBrokerIngress:
                     broker_message["worker_enqueued_at"] = float(worker_enqueued_at)
                     broker_message["broker_received_at"] = broker_received_at
                     self.scheduler.enqueue(broker_message)
+                elif message.get("kind") == "external_search" and self.external_search is not None:
+                    self.external_search(message)
                 else:
                     with self.scheduler.condition:
                         self.control_pending.append(dict(message))
@@ -673,6 +680,7 @@ def run_arena(
     profile: ArenaProfile,
     candidate_path: Path,
     reference_path: Path | None = None,
+    external_player: DaoqiPlayer | None = None,
     output_dir: Path,
     candidate_label: str | None = None,
     reference_label: str | None = None,
@@ -754,7 +762,7 @@ def run_arena(
     )
     reference = measure_startup_phase(
         "reference_metadata_read_and_hash",
-        lambda: profile.load_identity(reference_path),
+        lambda: external_player or profile.load_identity(reference_path),
     )
     _assert_expected_identity(
         candidate,
@@ -762,12 +770,16 @@ def run_arena(
         expected_artifact_sha256=expected_candidate_artifact_sha256,
         label="candidate",
     )
-    _assert_expected_identity(
-        reference,
-        expected_model_hash=expected_reference_model_hash,
-        expected_artifact_sha256=expected_reference_artifact_sha256,
-        label="reference",
-    )
+    if external_player is None:
+        _assert_expected_identity(
+            reference,
+            expected_model_hash=expected_reference_model_hash,
+            expected_artifact_sha256=expected_reference_artifact_sha256,
+            label="reference",
+        )
+    elif (expected_reference_artifact_sha256 != external_player.artifact_sha256
+          or external_player.path != reference_path):
+        raise ValueError("Arena external player does not match the pinned weights")
 
     device = torch.device(config.device)
     if device.type == "cuda" and not torch.cuda.is_available():
@@ -803,7 +815,11 @@ def run_arena(
         "candidate_model_construction_and_state_dict_load",
         lambda: profile.load_parent_model(candidate, device),
     )
-    if reference.model_hash == candidate.model_hash and reference.architecture_config == candidate.architecture_config:
+    if external_player is not None:
+        if device.type != "cuda" or device.index not in (None, 0):
+            raise ValueError("Daoqi and GoCube Arena must share CUDA device 0")
+        reference_model = None
+    elif reference.model_hash == candidate.model_hash and reference.architecture_config == candidate.architecture_config:
         reference_model = candidate_model
         startup_phases["reference_model_reuse"] = {
             "start_sec": time.perf_counter() - process_started_at,
@@ -815,10 +831,9 @@ def run_arena(
             "reference_model_construction_and_state_dict_load",
             lambda: profile.load_parent_model(reference, device),
         )
-    models_by_hash = {
-        candidate.model_hash: candidate_model,
-        reference.model_hash: reference_model,
-    }
+    models_by_hash = {candidate.model_hash: candidate_model}
+    if reference_model is not None:
+        models_by_hash[reference.model_hash] = reference_model
 
     warmup_input = torch.zeros(
         (1, *profile.observation_shape), dtype=torch.float32
@@ -827,7 +842,7 @@ def run_arena(
         "candidate_model_warmup",
         lambda: profile.infer_batch(candidate_model, warmup_input, device),
     )
-    if reference_model is not candidate_model:
+    if reference_model is not None and reference_model is not candidate_model:
         measure_startup_phase(
             "reference_model_warmup",
             lambda: profile.infer_batch(reference_model, warmup_input, device),
@@ -956,6 +971,7 @@ def run_arena(
     ready: dict[int, Mapping[str, object]] = {}
     startup_deadline = time.monotonic() + 60.0
     ingress: _ArenaBrokerIngress | None = None
+    analysis = DaoqiAnalysis(external_player, output_dir / "daoqi-analysis") if external_player else None
     try:
         ready_barrier_started_at = time.perf_counter()
         while len(ready) < config.workers:
@@ -1001,6 +1017,9 @@ def run_arena(
         if any(bool(ready[index].get("cuda_initialized")) for index in ready):
             raise RuntimeError("CUDA initialized inside an Arena search worker")
 
+        if analysis is not None:
+            measure_startup_phase("daoqi_analysis_process_start", analysis.start)
+
         started = time.perf_counter()
         parent_cpu_started = time.process_time()
         process_tree_sampler = _ProcessTreeCpuSampler(
@@ -1032,7 +1051,7 @@ def run_arena(
             "candidate": candidate.model_hash,
             "reference": reference.model_hash,
         }
-        model_hashes = tuple(dict.fromkeys(models_by_hash))
+        model_hashes = tuple(dict.fromkeys(model_hash_by_role.values()))
         configured_context_capacity = config.workers * config.games_per_worker
         initial_game_count = sum(initial_task_counts)
         expected_lane_ids_by_worker = _expected_lane_ids_by_worker(
@@ -1075,12 +1094,31 @@ def run_arena(
         first_completed_move_at: float | None = None
         first_completed_game_at: float | None = None
         scheduler = _ModelAwareBatchScheduler(
-            model_hashes,
+            tuple(models_by_hash),
             cap=config.inference_batch_rows,
             wait_ms=config.inference_batch_wait_ms,
         )
         control_pending: deque[Mapping[str, object]] = deque()
-        ingress = _ArenaBrokerIngress(request_queue, scheduler, control_pending)
+        def dispatch_external_search(message: Mapping[str, object]) -> None:
+            response = {key: value for key, value in message.items() if key != "history"}
+            worker_id = int(message["worker_id"])
+            lane_id = int(message["lane_id"])
+            request_id = f"{message['game_id']}:{message['generation']}"
+
+            def respond(result: Any) -> None:
+                try:
+                    action, visits = result.result()
+                    response.update(action=action, visits=visits)
+                except Exception as exc:
+                    response.update(error=f"{type(exc).__name__}: {exc}")
+                response_queues[worker_id][lane_id].put(response)
+
+            analysis.submit(request_id, message["history"]).add_done_callback(respond)
+
+        ingress = _ArenaBrokerIngress(
+            request_queue, scheduler, control_pending,
+            dispatch_external_search if analysis is not None else None,
+        )
         pending_depth_samples: list[int] = [0]
         pending_depth_by_model: dict[str, list[int]] = {
             model_hash: [0] for model_hash in model_hashes
@@ -1506,6 +1544,8 @@ def run_arena(
         start_event.set()
         if ingress is not None:
             ingress.stop()
+        if analysis is not None:
+            analysis.close()
         if hardware_sampler is not None:
             hardware_sampler.stop()
             hardware_summary = hardware_sampler.summary()
@@ -1985,6 +2025,31 @@ def run_arena(
         "healthy_minimum": mean_batch_policy["healthy_minimum"],
     }
 
+    startset_artifact = {}
+    if external_player is not None:
+        from tools.arena_profiles.daoqi_report import external_report
+
+        startset = {
+            "schema": "torus9-frozen-startset-v1",
+            "master_seed": master_seed,
+            "pairs": [
+                {"start_id": task["start_id"], "state": task["state"], "trace": task["trace"]}
+                for task in tasks if task["candidate_black"]
+            ],
+        }
+        startset_path = output_dir / "startset.json"
+        _write_json(startset_path, {**startset, "fingerprint": sha256_fingerprint(startset)})
+        startset_artifact = {"startset_artifact": {"path": str(startset_path), "sha256": file_sha256(startset_path)}}
+        summary["external_player"] = external_player.to_dict()
+        summary["external_comparison"] = external_report(
+            records, wall_time=wall_time, simulations=profile.simulations,
+            go_rows=sum(batch_rows), daoqi=analysis.measurements(), gpu_memory=gpu_memory,
+            gpu_utilization=gpu_utilization,
+        )
+        if summary["valid_games"] and not summary["external_comparison"]["daoqi"]["precision_confirmed"]:
+            telemetry["performance_failures"].append("daoqi_precision_unverified")
+            telemetry["performance_status"] = "CRITICAL"
+
     summary.update(
         {
             "arena_engine": CANONICAL_ARENA_ENGINE,
@@ -2067,12 +2132,13 @@ def run_arena(
         "run_id": run_id,
         "comparison": comparison,
         "candidate": _identity_payload(candidate),
-        "reference": _identity_payload(reference),
+        "reference": external_player.to_dict() if external_player else _identity_payload(reference),
         "master_seed": master_seed,
         "output_dir": str(output_dir),
         "summary": str(output_dir / "summary.json"),
         "games": str(output_dir / "games.jsonl"),
         "performance_status": telemetry["performance_status"],
+        **startset_artifact,
         **({"referee": summary["referee"], "historical_golden_elo": False} if "referee" in summary else {}),
     }
     _write_json(output_dir / "manifest.json", manifest)
