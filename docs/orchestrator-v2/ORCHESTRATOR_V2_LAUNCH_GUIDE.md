@@ -430,6 +430,25 @@ schedule as the first Policy Surprise comparison:
 разрешаемые до запуска; нельзя ссылаться этим списком на ещё не созданный candidate.
 Для будущих финалов используйте встроенные training/A/B арены.
 
+Для небольшого диагностического матча явно задайте в `arenas[]`
+`"small_diagnostic": true` и чётное число партий от 2. Такой job допускает
+только Arena без training, A/B и winner_selection. Используются те же GPU,
+16 workers и правила, но `strict_production` выключен: результат не является
+production Arena; малая выборка даёт лишь ограниченный игровой сигнал.
+
+Экспериментальный model-only Torus9 GraphNet 8×120 можно зарегистрировать только
+для Arena отдельным новым lineage, не изменяя исходный checkpoint:
+
+```bash
+.venv/bin/python -m tools.import_weightspace_arena --checkpoint /absolute/checkpoint.pt \
+  --runs-root /absolute/path/runs --lineage experiment-eval
+```
+
+Команда проверяет sidecar, SHA, тензоры и топологию; селектор для `arenas` —
+`experiment-eval/v001`. Для другого имени задайте `--checkpoint-id` явно. Это genesis без replay и optimizer, его нельзя использовать
+как training parent или в winner_selection. Для Arena обязателен обычный `job --check`.
+
+
 ```json
 {
   "schema": "gocube-operator-job-v1",

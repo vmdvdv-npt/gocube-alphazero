@@ -164,7 +164,7 @@ def _arena_runs(value, *, defaults, legacy_referee=False):
     normalized = []
     names = set()
     allowed = {"id", "candidate", "reference", "games", "mcts_simulations", "master_seed",
-               "tree_reuse", "referee", "external_player", "execution", "startset"}
+               "tree_reuse", "referee", "external_player", "execution", "startset", "small_diagnostic"}
     for index, raw_item in enumerate(value):
         item = _object(raw_item, allowed, f"arenas[{index}]")
         arena_id = _name(item.get("id"), f"arenas[{index}].id")
@@ -182,9 +182,11 @@ def _arena_runs(value, *, defaults, legacy_referee=False):
                 raise ValueError("standalone Arena execution and startset overrides require external_player")
             reference = _selector(item.get("reference"), f"arenas[{index}].reference")
         games = _integer(item.get("games", defaults["games"]), f"arenas[{index}].games")
-        minimum = 2 if external is not None else 64
-        if games % 2 or games < minimum:
-            raise ValueError(f"arenas[{index}].games must be an even integer >= {minimum}")
+        small = item.get("small_diagnostic", False)
+        if type(small) is not bool:
+            raise ValueError("small_diagnostic must be a boolean")
+        if games % 2 or games < (2 if small or external is not None else 64):
+            raise ValueError(f"arenas[{index}].games must be even and meet the minimum")
         simulations = _integer(
             item.get("mcts_simulations", defaults["mcts_simulations"]),
             f"arenas[{index}].mcts_simulations",
@@ -213,6 +215,7 @@ def _arena_runs(value, *, defaults, legacy_referee=False):
                 "mcts_simulations": simulations,
                 "master_seed": seed,
                 **({"referee": referee} if (external is not None or "referee" in item) and (referee == "daoqi" or not legacy_referee) else {}),
+                **({"small_diagnostic": True} if small else {}),
                 **({"tree_reuse": reuse} if "tree_reuse" in item or "tree_reuse" in defaults else {}),
             }
         )
@@ -276,6 +279,10 @@ def parse_job(value, *, legacy_referee=False):
     training = _training(raw.get("training", {}), defaults=training_defaults)
     if "replay_sampling" in training:
         raise ValueError("replay_sampling must be an offline arm setting")
+    if any(item.get("small_diagnostic") for item in arenas) and (
+        training["iterations"] != 0 or raw.get("ab_tests") or winner_selection is not None
+    ):
+        raise ValueError("small_diagnostic requires an Arena-only job")
     if winner_selection is not None and training["iterations"] == 0:
         raise ValueError("winner_selection requires positive training iterations or null")
 
@@ -446,6 +453,8 @@ def _require_five_channel_checkpoint(node, label):
 def _base_config(parent, *, historical_replay=True):
     """Inherit ordinary config, or bind the completed adaptation's replay."""
     effective = parent.effective_config.config
+    if effective.compatibility.get("evaluation_only"):
+        raise ValueError("Evaluation-only checkpoints cannot be training parents")
     if effective.extensions.get("training_driver") == DRIVER:
         config = effective.to_dict()
         # Offline replay is an experiment input, never an inherited training mode.
@@ -607,7 +616,7 @@ def _arena_execution(arena):
         "inference_batch_rows": 64,
         "inference_batch_wait_ms": 1.0,
         "device": "cuda",
-        "strict_production": True,
+        "strict_production": not arena.get("small_diagnostic", False),
         "monitoring_acceptance": False,
         "min_mean_inference_batch_rows": 0.0,
         "min_effective_cpu_cores": 0.0,
@@ -628,6 +637,7 @@ def _arena_step(job, item, candidate, reference, previous, *, daoqi, execution_c
     arena = {
         "games": item["games"],
         "mcts_simulations": item["mcts_simulations"],
+        **({"small_diagnostic": True} if item.get("small_diagnostic") else {}),
         **({"tree_reuse": item["tree_reuse"]} if "tree_reuse" in item else {}),
     }
     step_id = "arena-" + item["id"]
