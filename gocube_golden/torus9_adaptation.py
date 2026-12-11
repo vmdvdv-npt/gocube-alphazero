@@ -446,7 +446,7 @@ class AdaptationTrainer:
         return {k: torch.stack([g[k][j] for g, j in zip(chosen, indices)]).to(device)
                 for k in ('observation', 'pi', 'z', 'ownership', 'score')}
 
-    def losses(self, batch):
+    def losses(self, batch, *, evaluation_metrics=False):
         from .training_profile import measured
         policy, value, ownership, score = measured('forward', lambda: self.model.forward_auxiliary(batch['observation']))
         losses = {
@@ -458,6 +458,9 @@ class AdaptationTrainer:
         metrics = {'brier': measured('metric.brier', lambda: ((value.softmax(1) - batch['z']) ** 2).sum(1).mean()),
                    'score_mae_points': measured('metric.score_mae_points', lambda: ((score - batch['score']).abs() * self.model.board.score_scale).mean()),
                    'policy_entropy': measured('metric.policy_entropy', lambda: -(policy.softmax(1) * policy.log_softmax(1)).sum(1).mean())}
+        if evaluation_metrics:
+            metrics['policy_kl'] = F.kl_div(policy.log_softmax(1), batch['pi'], reduction='batchmean')
+            metrics['ownership_accuracy'] = (ownership.argmax(-1) == batch['ownership']).float().mean()
         return losses, metrics
 
     def step(self, games):

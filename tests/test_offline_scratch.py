@@ -1,5 +1,8 @@
 """No production runs, self-play driver, external transport or GPU required."""
+import json
+import math
 from pathlib import Path
+from xml.etree import ElementTree
 
 import pytest
 import torch
@@ -99,14 +102,18 @@ def cpu(plan, resolver, sink, control=lambda: None):
     return root, outcome
 
 
+def deterministic_history(rows):
+    return [{k: v for k, v in row.items() if k != "positions_per_second"} for row in rows]
+
+
 def test_training_resume_reuse_and_mixed_arena(fixture):
     raw, resolver, original = fixture
     plan = compiled(raw, resolver)
     assert plan["missing_generations"] == [251] and len(plan["sources"]) == 1
     sink = RecordingEventSink()
-    decisions = iter([None, None, "PAUSED"])
+    decisions = iter([None, "PAUSED"])
     root, paused = cpu(plan, resolver, sink, lambda: next(decisions))
-    assert paused["state"] == "PAUSED" and paused["step"] == 2 and "test" not in paused
+    assert paused["state"] == "PAUSED" and paused["step"] == 1 and "test" not in paused
     assert root == resolver.runs_root / "torus9/active/scratch"
     assert read_json(root / "manifest.json")["parent_checkpoint"] is None
     split = read_json(root / "split.json")["membership"]
@@ -115,7 +122,18 @@ def test_training_resume_reuse_and_mixed_arena(fixture):
     _, result = cpu(plan, resolver, sink)
     assert result["dataset"]["duplicates"] == result["dataset"]["technical_excluded"] == 1
     assert result["step"] == 4 and [r["lr"] for r in result["validation"]] == [.001, .0003]
-    assert set(result["test"]) == {"policy", "wdl", "score", "ownership", "total"}
+    heads = {"policy", "wdl", "score", "ownership"}
+    assert set(result["test"]) == heads | {"total", "policy_kl", "brier", "score_mae_points",
+                                           "ownership_accuracy", "policy_entropy"}
+    assert json.loads((root / "metrics/validation.json").read_text()) == result["validation"]
+    svg = ElementTree.parse(root / "metrics/heads.svg")
+    assert len(svg.findall(".//{*}polyline")) == 8
+    for row in result["validation"]:
+        assert row["interval_steps"] == 2
+        assert row["positions_per_second"] > 0 and row["gpu_memory_peak_bytes"] is None
+        assert row["grad_norm_before_clip"] >= 0 and 0 <= row["gradient_clipping_rate"] <= 1
+        for values in (row, row["training"]):
+            assert values["total"] == pytest.approx(sum(values[k] for k in heads))
     assert result["best"]["loss"] == min(r["total"] for r in result["validation"])
     assert result["checkpoint"]["checkpoint_id"] == f"S{result['best']['step']}"
     text = format_event(sink.events[0])
@@ -123,10 +141,14 @@ def test_training_resume_reuse_and_mixed_arena(fixture):
         assert token in text
     raw["run_id"] = "repeat"
     repeat, full = cpu(compiled(raw, resolver), resolver, sink)
-    assert result["validation"] == full["validation"] and result["dataset"] == full["dataset"]
+    assert deterministic_history(result["validation"]) == deterministic_history(full["validation"])
+    assert result["dataset"] == full["dataset"]
     for label in ("S0", "S4"):
         a, b = [torch.load(r / f"checkpoints/{label}.pt", weights_only=True) for r in (root, repeat)]
         assert a["metadata"]["model_hash"] == b["metadata"]["model_hash"]
+        for checkpoint in (a, b):
+            progress = checkpoint["progress"]
+            progress["validation"] = deterministic_history(progress["validation"])
         assert a["progress"] == b["progress"]
         for key, state in a["optimizer_state_dict"]["state"].items():
             assert all(torch.equal(v, b["optimizer_state_dict"]["state"][key][k]) for k, v in state.items())
@@ -134,7 +156,7 @@ def test_training_resume_reuse_and_mixed_arena(fixture):
     raw["offline_scratch"]["initial_checkpoint"] = "scratch/S0"
     reused, third = cpu(compiled(raw, resolver), resolver, sink)
     assert not (reused / "checkpoints/S0.pt").exists()
-    assert third["validation"] == result["validation"]
+    assert deterministic_history(third["validation"]) == deterministic_history(result["validation"])
     profile = get_profile("torus9|komi=1.5|simulations=64|cpuct=1.25|fpu=0|watchdog=1000|5ch")
     candidate = resolver.checkpoint(result["checkpoint"])
     ids = [profile.load_identity(path) for path in (candidate.path, original)]
@@ -174,7 +196,7 @@ def test_scheduler_plateau_minimum_and_stop():
 def test_continuous_action_report_pass_budget_and_final_arena(fixture):
     raw, resolver, _ = fixture
     cfg = raw["offline_scratch"]
-    cfg.update(blocks=1, hidden=12, schedule={"rates": [.001]}, max_passes=.14)
+    cfg.update(blocks=1, hidden=12, schedule={"rates": [.001]}, max_passes=.09)
     plan = compiled(raw, resolver)
     sink = RecordingEventSink()
     calls = []
@@ -192,6 +214,7 @@ def test_continuous_action_report_pass_budget_and_final_arena(fixture):
         output = scratch_run.run(plan, resolver, sink_factory=lambda root: sink, worker=worker, arena_action=evaluate)
     report = read_json(Path(output["lineage_root"]) / "report.json")
     assert report["finished"] == "max_passes"
+    assert report["validation"][-1]["interval_steps"] == 1
     assert report["processed_positions"] == 2 * report["optimizer_steps"]
     assert len(calls) == 1 and calls[0].candidate.ref.to_dict() == report["best_checkpoint"]
     assert calls[0].config.games == 768 and "simulations=64" in calls[0].profile
@@ -376,7 +399,6 @@ def test_read_only_dataset_audit(fixture):
 
 
 def test_dataset_audit_cli_reports_corruption(fixture, tmp_path, capsys):
-    import json
 
     raw, resolver, _ = fixture
     register(resolver.runs_root, name="nan", corrupt=True)
@@ -388,3 +410,46 @@ def test_dataset_audit_cli_reports_corruption(fixture, tmp_path, capsys):
     assert status == 1 and report["invalid_games"] == 1
     assert report["errors"][0]["index"] == 4
     assert report["games"] == 19 and report["positions"] == 37
+
+
+def test_validation_metrics_weight_short_last_batch(fixture):
+    from gocube_golden.orchestrator_v2.scratch_training import ScratchTrainer
+    from gocube_golden.torus9_five_channel_training import OrdinaryReplayWindow
+
+    raw, resolver, _ = fixture
+    cfg = compiled(raw, resolver)["offline_scratch"]
+    trainer = ScratchTrainer(cfg, "cpu")
+    with torch.no_grad():
+        for parameter in trainer.model.parameters():
+            parameter.zero_()
+    # Uniform predictions. Only the final position has a one-hot MCTS target.
+    pi = torch.full((3, 82), 1 / 82)
+    pi[2] = 0
+    pi[2, 0] = 1
+    game = {"observation": torch.zeros(3, 5, 81), "pi": pi,
+            "z": torch.tensor([[1., 0., 0.]] * 3),
+            "ownership": torch.tensor([[0] * 81, [0] * 81, [1] * 81]),
+            "score": torch.tensor([0., 0., 1.])}
+    window = OrdinaryReplayWindow.from_games([game])
+    row = trainer.score_split(window, "validation", lambda *args: None)
+    assert row["policy"] == pytest.approx(math.log(82))
+    assert row["policy_kl"] == pytest.approx(math.log(82) / 3)
+    assert row["ownership_accuracy"] == pytest.approx(2 / 3)
+    assert row["brier"] == pytest.approx(2 / 3)
+    assert row["score_mae_points"] == pytest.approx(81.5 / 3)
+
+
+def test_interval_telemetry():
+    from gocube_golden.orchestrator_v2.scratch_metrics import HEADS, record_step, validation_row
+
+    progress = {}
+    for norm, peak in [(8., 1024), (12., 512)]:
+        record_step(progress, {"grad_norm_before_clip": norm, "gradient_clip": 8.,
+                               "losses": dict.fromkeys(HEADS, norm), "batch_size": 128}, .25, peak)
+    row = validation_row(progress, 2, .001, 0, {"total": 2.}, 768)
+    assert row["grad_norm_before_clip"] == 10.
+    assert row["gradient_clipping_rate"] == .5
+    assert row["positions_per_second"] == 512
+    assert row["gpu_memory_peak_bytes"] == 1024
+    assert row["training"]["total"] == 40. and row["total"] == 2.
+    assert "interval" not in progress

@@ -5,6 +5,7 @@ import logging
 import math
 import os
 import random
+import time
 
 import torch
 
@@ -21,6 +22,7 @@ from ..board_spec import TORUS9
 from .execution_permit import require_engine_execution
 from .pause import sync_directory
 from .scratch_data import immutable_json, prepare
+from .scratch_metrics import HEADS, record_step, validation_row, write_curves
 
 
 def notify(sink, root, kind, key, **payload):
@@ -100,17 +102,22 @@ class ScratchTrainer(OrdinaryTrainer):
                     continue
                 batch = {k: torch.stack([g[k][i] for g, i in pending]).to(next(self.model.parameters()).device)
                          for k in ("observation", "pi", "z", "ownership", "score")}
-                losses, _ = self.losses(batch)
-                for k, value in losses.items():
-                    sums[k] = sums.get(k, 0.) + float(value) * len(pending)
+                losses, metrics = self.losses(batch, evaluation_metrics=True)
+                values = {**losses, **metrics}
+                for k, value in values.items():
+                    sums[k] = sums.get(k, 0.) + value.double() * len(pending)
                 done += len(pending)
                 pending.clear()
                 if done % (128 * self.batch_size) == 0:
                     mark(phase, done, window.positions)
-        if not all(math.isfinite(v) for v in sums.values()):
+        if done != window.positions or not done:
+            raise ValueError("incomplete evaluation split")
+        means = {k: float(v / done) for k, v in sums.items()}
+        if not all(math.isfinite(v) for v in means.values()):
             raise FloatingPointError("nonfinite evaluation loss")
-        means = {k: v / done for k, v in sums.items()}
-        return {**means, "total": sum(means.values())}
+        # Only the four head losses determine the scheduler and winner.
+        means["total"] = sum(means[k] for k in HEADS)
+        return means
 
 
 def advance(schedule, state, step, loss):
@@ -280,6 +287,9 @@ def train(plan, resolver, root, *, device, mark, control, sink, completed_arena=
                resumed_step=trainer.update, stage=state["stage"] + 1, learning_rate=trainer.learning_rate)
     if progress.get("arena_due") and progress["arena_due"] > completed_arena:
         return {"state": "ARENA", "checkpoint": store.last, "step": trainer.update}
+    cuda = next(trainer.model.parameters()).is_cuda
+    if cuda:
+        torch.cuda.reset_peak_memory_stats(device)
     while not progress["finished"]:
         decision = control()
         if decision:
@@ -294,23 +304,29 @@ def train(plan, resolver, root, *, device, mark, control, sink, completed_arena=
         trainer.learning_rate = lr
         for group in trainer.optimizer.param_groups:
             group["lr"] = lr
-        if device == "cuda":
+        if cuda:
             start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
             start.record()
+        started = time.perf_counter()
         metrics = trainer.step(windows["train"])
-        if device == "cuda":
+        if cuda:
             end.record()
             end.synchronize()
             progress["gpu_seconds"] += start.elapsed_time(end) / 1000
+        record_step(progress, metrics, time.perf_counter() - started,
+                    torch.cuda.max_memory_allocated(device) if cuda else None)
         mark("training", step, budget)
         loss = None
         improved = False
         if step % cfg["validate_every"] == 0 or step == budget:
             losses = trainer.score_split(windows["validation"], "validation", mark)
             loss = losses["total"]
-            progress["validation"].append({"step": step, "lr": lr, "stage": before,
-                                           "training": metrics["losses"], **losses})
+            peak = torch.cuda.max_memory_allocated(device) if cuda else None
+            progress["validation"].append(validation_row(progress, step, lr, before, losses, peak))
+            if cuda:
+                torch.cuda.reset_peak_memory_stats(device)
             atomic_write_json(root / "metrics/validation.json", progress["validation"], strict=True)
+            write_curves(root, progress["validation"])
             improved = progress["best"] is None or loss < progress["best"]["loss"]
             if improved:
                 progress["best"] = {"loss": loss, "step": step}

@@ -240,6 +240,14 @@ lineage по provenance. Self-play выключен, вход 5×81 без ко�
 В примере единственная Arena сравнивает её с M313, 768 партий, 64 simulations,
 paired starts и color swap, судья Golden, коми 1.5, шум выключен, promotion нет.
 
+После каждой валидации, включая последнюю на границе бюджета, откройте
+`metrics/heads.svg` в каталоге lineage. Четыре графика показывают средние
+потери обучения за интервал и потери полной validation по Policy, WDL,
+Ownership и Score. У каждой головы своя шкала. Числа, включая KL, Brier,
+точность Ownership, MAE в очках, статистику градиентов, скорость и пик
+памяти CUDA, доступны в `metrics/validation.json` и в итоговом `report.json`.
+[Описание полей](operator-job.md#offline_scratch). Параметры job не меняются.
+
 ### Из offline_scratch в обычный self-play
 
 Создайте новый обычный job с другим `run_id`. В `parent` укажите
@@ -939,7 +947,7 @@ Policy Surprise weight. This provenance does not change either sampler or Adam.
 маркера ломают contract test и блокируют новый запуск. Старые job продолжают
 исполняться на своём прежнем commit; новую инструкцию читайте вместе с этим pin.
 
-<!-- reviewed-interface-sha256: 6473c7237bb19ef824ebcbcae7e7d9020db37a98b3a1727a28303f785c5a3cec -->
+<!-- reviewed-interface-sha256: d9d9a8e5b147bea3d58919848638c66596f4dfe435c6b2bc906c3e3b4befba8d -->
 
 ## B64 bounded performance audit
 
