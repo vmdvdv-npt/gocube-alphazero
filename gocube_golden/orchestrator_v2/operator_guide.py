@@ -22,6 +22,7 @@ INTERFACE_PATHS = (
     "tools/arena_profiles/daoqi_referee.py",
     "tools/katago_reference/oracle.cpp",
     "gocube_golden/orchestrator_v2/replay_budget.py",
+    "gocube_golden/orchestrator_v2/diagnostic_checkpoint.py",
     "gocube_golden/orchestrator_v2/operator_guide.py",
     "gocube_golden/orchestrator_v2/operator_pause.py",
     "gocube_golden/orchestrator_v2/operator_pause_audit.py",
