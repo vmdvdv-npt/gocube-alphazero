@@ -1,0 +1,226 @@
+"""Strict offline-from-scratch operator contract and metadata-only replay plan."""
+from __future__ import annotations
+
+import json
+import math
+
+from tools.arena_profiles.torus9 import PRODUCTION_MIN_GAMES
+
+from ..artifact_graph import CheckpointNode, EffectiveConfig
+from ..provenance import file_sha256
+from ..state import rules_fingerprint_for
+from ..topology import TORUS_9X9
+from ..torus9_adaptation import FINGERPRINT
+from ..torus9_m137_5ch import SCRATCH_ARCHITECTURE_ID
+from ..torus9_five_channel_training import SCHEMA as ORDINARY
+from .operator_job import (ARENA_DEFAULTS, _arena_runs, _integer, _name, _object,
+                           _require_five_channel_checkpoint, _selector, resolve_checkpoint)
+
+
+RULES = rules_fingerprint_for(TORUS_9X9, 1.5)
+
+
+def check_contract(record):
+    # Legacy ordinary learner shards attest Golden graph-area via the driver
+    # and target contract. Explicit metadata must agree at every level.
+    expected = {"komi": 1.5, "referee": "golden", "rules_fingerprint": RULES,
+                "topology": "torus9", "topology_fingerprint": TORUS_9X9.fingerprint,
+                "target_fingerprint": FINGERPRINT, "input_channels": 5}
+    if any(record.get(k, v) != v for k, v in expected.items()):
+        raise ValueError("incompatible Torus9 replay contract")
+    for key in ("rules", "scoring", "scoring_contract"):
+        if key in record and record[key] not in ("golden", "graph-area"):
+            raise ValueError(f"incompatible {key}")
+
+
+def number(value, label, *, zero=False):
+    if (type(value) not in (int, float) or not math.isfinite(value)
+            or value < 0 or (not zero and not value)):
+        raise ValueError(f"invalid {label}")
+    return float(value)
+
+
+def schedule(raw):
+    cfg = _object(raw, {"rates", "warmup", "stage_steps", "patience", "min_steps",
+                        "min_delta", "stop_on_plateau"}, "schedule")
+    rates = cfg.get("rates")
+    if not isinstance(rates, list) or not rates:
+        raise ValueError("schedule.rates must be a nonempty list")
+    rates = [number(rate, "learning rate") for rate in rates]
+    if any(a <= b for a, b in zip(rates, rates[1:])):
+        raise ValueError("learning rates must decrease")
+    warmup = _integer(cfg.get("warmup", 0), "warmup", 0)
+    minimum = _integer(cfg.get("min_steps", 1), "min_steps")
+    if "stage_steps" in cfg:
+        steps = cfg["stage_steps"]
+        if not isinstance(steps, list) or len(steps) != len(rates) - 1:
+            raise ValueError("provide one duration per transition")
+        for step in steps:
+            _integer(step, "stage_steps", minimum)
+    stop = cfg.get("stop_on_plateau", False)
+    if type(stop) is not bool:
+        raise ValueError("stop_on_plateau must be boolean")
+    if stop or (len(rates) > 1 and "stage_steps" not in cfg):
+        _integer(cfg.get("patience"), "patience")
+    return {**cfg, "rates": rates, "warmup": warmup, "min_steps": minimum,
+            "patience": _integer(cfg.get("patience", 1), "patience"),
+            "min_delta": number(cfg.get("min_delta", 0), "min_delta", zero=True),
+            "stop_on_plateau": stop}
+
+
+def normalize(raw):
+    _object(raw, {"schema", "run_id", "topology", "offline_scratch"}, "scratch job")
+    cfg = _object(raw["offline_scratch"], {
+        "blocks", "hidden", "initialization_seed", "initial_checkpoint", "training_seed",
+        "dataset", "split", "batch_size", "adam", "schedule", "sampling", "gradient_clip",
+        "max_steps", "max_passes", "validate_every", "save_every", "arena",
+    }, "offline_scratch")
+    for key in ("blocks", "hidden", "batch_size", "validate_every", "save_every"):
+        _integer(cfg.get(key), key)
+    for key in ("initialization_seed", "training_seed"):
+        if _integer(cfg.get(key), key, 0) >= 2**63:
+            raise ValueError("seed exceeds signed 64-bit range")
+    if "initial_checkpoint" in cfg:
+        _selector(cfg["initial_checkpoint"], "initial_checkpoint")
+    if cfg.setdefault("sampling", "uniform") != "uniform":
+        raise ValueError("scratch supports uniform position sampling only")
+    if not ({"max_steps", "max_passes"} & cfg.keys()):
+        raise ValueError("specify max_steps or max_passes")
+    if "max_steps" in cfg:
+        _integer(cfg["max_steps"], "max_steps")
+    if "max_passes" in cfg:
+        number(cfg["max_passes"], "max_passes")
+    cfg["gradient_clip"] = number(cfg.get("gradient_clip"), "gradient_clip")
+    adam = _object(cfg.get("adam", {}), {"beta1", "beta2", "eps", "weight_decay"}, "adam")
+    for key, default in (("beta1", .9), ("beta2", .999), ("eps", 1e-8), ("weight_decay", 0)):
+        adam[key] = number(adam.get(key, default), key, zero=key != "eps")
+        if key.startswith("beta") and adam[key] >= 1:
+            raise ValueError("Adam betas must be below one")
+    cfg["adam"] = adam
+    cfg["schedule"] = schedule(cfg.get("schedule"))
+    split = _object(cfg.get("split"), {"seed", "train", "validation", "test"}, "split")
+    _integer(split.get("seed"), "split.seed", 0)
+    fractions = [number(split.get(k), k) for k in ("train", "validation", "test")]
+    if not math.isclose(sum(fractions), 1., rel_tol=0, abs_tol=1e-10):
+        raise ValueError("split fractions must sum to 1")
+    data = _object(cfg.get("dataset"), {"first", "last", "sources"}, "dataset")
+    first = _integer(data.get("first"), "first")
+    last = _integer(data.get("last"), "last", first)
+    if not isinstance(data.get("sources"), list) or not data["sources"]:
+        raise ValueError("supply registered source ranges")
+    for item in data["sources"]:
+        source = _object(item, {"lineage", "first", "last"}, "source")
+        _name(source.get("lineage"), "source lineage")
+        start = _integer(source.get("first"), "source first", first)
+        if _integer(source.get("last"), "source last", start) > last:
+            raise ValueError("source outside requested range")
+    if "arena" in cfg:
+        item = _object(cfg["arena"], {"reference", "games", "mcts_simulations", "master_seed",
+                                      "referee", "tree_reuse", "every_steps"}, "arena")
+        every = item.pop("every_steps", None)
+        arena, = _arena_runs([dict(item, id="final", candidate="scratch/best")], defaults=ARENA_DEFAULTS)
+        del arena["candidate"], arena["id"]
+        arena.setdefault("referee", "golden")
+        if arena["games"] < PRODUCTION_MIN_GAMES:
+            raise ValueError(f"scratch production Arena requires >= {PRODUCTION_MIN_GAMES} games")
+        if every is not None:
+            arena["every_steps"] = _integer(every, "arena.every_steps")
+        cfg["arena"] = arena
+    return {**raw, "topology": "torus9", "offline_scratch": cfg}
+
+
+def owned(root, relative):
+    path = (root / relative).resolve()
+    path.relative_to(root.resolve())
+    return path
+
+
+def verified(root, ref):
+    path = owned(root, ref.path)
+    if file_sha256(path) != ref.sha256:
+        raise ValueError(f"source metadata SHA mismatch: {ref.path}")
+    return json.loads(path.read_text())
+
+
+def source_record(resolver, lineage, generation):
+    base = resolver.runs_root / "torus9"
+    roots = [base / state / lineage for state in ("active", "archive")
+             if (base / state / lineage).is_dir()]
+    label = f"M{generation}"
+    if len(roots) != 1:
+        raise ValueError(f"missing or ambiguous source {lineage}/{label}")
+    root, = roots
+    path = owned(root, f"metadata/checkpoints/{label}.json")
+    if not path.is_file():
+        raise ValueError(f"missing requested source {lineage}/{label}")
+    node = CheckpointNode.from_dict(json.loads(path.read_text()))
+    ref = node.checkpoint
+    manifest = json.loads((root / "manifest.json").read_text())
+    if (ref.lineage_id != lineage or ref.checkpoint_id != label or ref.topology != "torus9"
+            or ref.generation != generation or not node.parent or not node.fresh_replay
+            or manifest["status"] not in ("ACTIVE", "ARCHIVED")
+            or manifest["lineage_id"] != lineage or manifest["topology"] != "torus9"
+            or manifest["checkpoint_hashes"].get(ref.path) != ref.sha256):
+        raise ValueError(f"unregistered source {lineage}/{label}")
+    effective = EffectiveConfig.from_dict(verified(root, node.effective_config.artifact))
+    compat = effective.to_dict()["compatibility"]
+    if (effective.fingerprint != node.effective_config.fingerprint or effective.topology != "torus9"
+            or effective.extensions.get("training_driver") != ORDINARY
+            or effective.extensions.get("offline_ab_replay")
+            or effective.self_play.get("komi") != 1.5 or compat.get("input_channels") != 5
+            or compat.get("observation_shape") != [5, 81] or compat.get("target_fingerprint") != FINGERPRINT):
+        raise ValueError(f"incompatible self-play contract or offline alias at {lineage}/{label}")
+    for contract in (compat, effective.self_play, effective.extensions, effective.replay):
+        check_contract(contract)
+    provenance = verified(root, node.provenance)
+    identities = provenance["artifact_identities"]
+    bucket = verified(root, node.fresh_replay)
+    if (bucket["generation"] != generation or not bucket["shards"]
+            or provenance["checkpoint"] != ref.to_dict() or provenance["immediate_parent"] != node.parent.to_dict()
+            or identities["fresh_replay"]["sha256"] != node.fresh_replay.sha256):
+        raise ValueError(f"invalid replay provenance at {label}")
+    check_contract(bucket)
+    checkpoint = owned(root, ref.path)
+    if (not checkpoint.is_file() or identities["checkpoint"]["sha256"] != ref.sha256
+            or identities["checkpoint"]["size_bytes"] != checkpoint.stat().st_size):
+        raise ValueError(f"source checkpoint size or identity mismatch at {label}")
+    shards = []
+    for index, shard in enumerate(bucket["shards"]):
+        identity = identities[f"replay_shard_{index}"]
+        path = owned(root, identity["path"])
+        if (identity["sha256"] != shard["sha"] or path.stat().st_size != identity["size_bytes"]
+                or not path.is_file()):
+            raise ValueError(f"invalid registered replay shard at {label}")
+        shards.append(identity)
+    return {"checkpoint": ref.to_dict(), "actor": node.parent.to_dict(),
+            "provenance": node.provenance.to_dict(), "fresh": node.fresh_replay.to_dict(),
+            "shards": shards}
+
+
+def compile_scratch(job, resolver):
+    cfg = job["offline_scratch"]
+    data = cfg["dataset"]
+    selected = sorted({(g, row["lineage"]) for row in data["sources"]
+                       for g in range(row["first"], row["last"] + 1)})
+    missing = sorted(set(range(data["first"], data["last"] + 1)) - {g for g, _ in selected})
+    plan = {"lineage_id": job["run_id"], "offline_scratch": cfg, "missing_generations": missing,
+            "sources": [source_record(resolver, owner, g) for g, owner in selected]}
+    if "initial_checkpoint" in cfg:
+        node = resolve_checkpoint(cfg["initial_checkpoint"], resolver=resolver)
+        if node.generation != 0 or not node.node.genesis or node.checkpoint_id != "S0":
+            raise ValueError("only a registered scratch initialization S0 may be reused")
+        meta = json.loads(node.path.with_suffix(".metadata.json").read_text())
+        if (meta["architecture_id"] != SCRATCH_ARCHITECTURE_ID or meta["optimizer_step"] != 0
+                or meta["artifact_sha256"] != node.ref.sha256):
+            raise ValueError("invalid scratch initialization metadata")
+        for key in ("hidden", "blocks"):
+            if meta["architecture_config"][key] != cfg[key]:
+                raise ValueError("initial architecture mismatch")
+        if meta["initialization_seed"] != cfg["initialization_seed"]:
+            raise ValueError("initialization seed mismatch")
+        plan["initial"] = node.ref.to_dict()
+    if "arena" in cfg:
+        node = resolve_checkpoint(cfg["arena"]["reference"], resolver=resolver)
+        _require_five_channel_checkpoint(node, "Arena reference")
+        plan["reference"] = node.ref.to_dict()
+    return plan

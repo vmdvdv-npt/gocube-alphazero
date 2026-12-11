@@ -27,6 +27,7 @@ from .torus9_contract import (
 from .torus9_monolith import (
     TORUS9_TOPOLOGY_FINGERPRINT,
     Torus9CurrentGraphNet,
+    Torus9OwnershipScoreGraphNet,
     torus9_load_checkpoint,
 )
 
@@ -97,6 +98,41 @@ class Torus9M137FiveChannelGraphNet(Torus9CurrentGraphNet):
             self.input_projection.weight.to(dtype=torch.float64),
             self.input_projection.bias.to(dtype=torch.float64),
         ).to(dtype=projection_input.dtype)
+
+
+SCRATCH_ARCHITECTURE_ID = "GoldenGraphNetV2-Torus9-5CH"
+
+
+class ScratchGraphNet(Torus9OwnershipScoreGraphNet):
+    """The same 5CH trunk and four heads, with no M137 conversion provenance."""
+
+    def __init__(self, *, hidden: int, blocks: int):
+        if type(hidden) is not int or type(blocks) is not int:
+            raise ValueError("Torus9 width and depth must be integers")
+        super().__init__(hidden=hidden, blocks=blocks)
+        self.architecture_id = SCRATCH_ARCHITECTURE_ID
+        self.input_projection = torch.nn.Linear(5, hidden)
+
+    encode = Torus9M137FiveChannelGraphNet.encode
+    project_input = Torus9M137FiveChannelGraphNet.project_input
+    forward_auxiliary = Torus9CurrentGraphNet.forward_auxiliary
+
+    @property
+    def architecture_config(self):
+        from .torus9_adaptation import FINGERPRINT
+        return {**super().architecture_config, "input_channels": 5,
+                "explicit_symmetry_augmentation": False, "training_contract": FINGERPRINT,
+                "training_ready": True}
+
+    @classmethod
+    def from_metadata(cls, meta):
+        config = meta["architecture_config"]
+        model = cls(hidden=config["hidden"], blocks=config["blocks"])
+        if (config != model.architecture_config or meta["architecture_id"] != model.architecture_id
+                or meta["observation_shape"] != [5, 81] or meta["komi"] != 1.5
+                or meta["target_fingerprint"] != config["training_contract"]):
+            raise ValueError("incompatible scratch checkpoint metadata")
+        return model
 
 
 def build_m137_five_channel_observation(

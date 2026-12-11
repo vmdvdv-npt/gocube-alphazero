@@ -35,7 +35,7 @@ from gocube_golden.torus9 import (
     torus9_state_from_identity,
 )
 from gocube_golden.torus9_m137_5ch import (
-    M137_FIVE_CHANNEL_ARCHITECTURE_ID,
+    M137_FIVE_CHANNEL_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_ID, ScratchGraphNet,
     Torus9M137FiveChannelGraphNet,
     build_m137_five_channel_observation,
 )
@@ -314,7 +314,7 @@ class Torus9ArenaProfile:
             and topology_fingerprint == TORUS9_TOPOLOGY_FINGERPRINT
         )
         five_channel = (
-            metadata.get("architecture_id") == M137_FIVE_CHANNEL_ARCHITECTURE_ID
+            metadata.get("architecture_id") in (M137_FIVE_CHANNEL_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_ID)
             and topology_fingerprint == TORUS9_TOPOLOGY_FINGERPRINT
             and metadata.get("observation_shape") == [5, TORUS9_POINT_COUNT]
         )
@@ -345,7 +345,7 @@ class Torus9ArenaProfile:
         architecture = metadata.get("architecture_config")
         if not isinstance(architecture, Mapping):
             raise ValueError("Torus9 checkpoint architecture metadata is malformed")
-        is_five_channel = metadata.get("architecture_id") == M137_FIVE_CHANNEL_ARCHITECTURE_ID
+        is_five_channel = metadata.get("architecture_id") in (M137_FIVE_CHANNEL_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_ID)
         if is_five_channel:
             if architecture.get("input_channels") != 5:
                 raise ValueError("Torus9 5CH checkpoint input_channels drift")
@@ -376,14 +376,18 @@ class Torus9ArenaProfile:
         identity: CheckpointIdentity,
         device: torch.device,
     ) -> torch.nn.Module:
-        if identity.metadata.get("architecture_id") == M137_FIVE_CHANNEL_ARCHITECTURE_ID:
+        if identity.metadata.get("architecture_id") in (M137_FIVE_CHANNEL_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_ID):
             try:
                 payload = torch.load(identity.path, map_location=device, weights_only=False)
             except TypeError:
                 payload = torch.load(identity.path, map_location=device)
             if not isinstance(payload, Mapping) or not isinstance(payload.get("model_state_dict"), Mapping):
                 raise ValueError("Torus9 5CH checkpoint payload is malformed")
-            if identity.architecture_config.get("training_contract") is not None:
+            if identity.metadata["architecture_id"] == SCRATCH_ARCHITECTURE_ID:
+                if payload.get("metadata") != {k: v for k, v in identity.metadata.items() if k != "artifact_sha256"}:
+                    raise ValueError("scratch payload/metadata mismatch")
+                model = ScratchGraphNet.from_metadata(identity.metadata).to(device)
+            elif identity.architecture_config.get("training_contract") is not None:
                 from gocube_golden.torus9_adaptation import AdaptationModel, FINGERPRINT
                 if identity.architecture_config["training_contract"] != FINGERPRINT:
                     raise ValueError("Unknown Torus9 5CH training contract")

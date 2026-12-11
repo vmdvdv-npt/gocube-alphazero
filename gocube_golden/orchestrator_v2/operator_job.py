@@ -224,7 +224,7 @@ def parse_job(value):
         value,
         {
             "schema", "run_id", "topology", "parent", "training", "arena",
-            "execution", "ab_tests", "arenas", "self_play", "winner_selection",
+            "execution", "ab_tests", "arenas", "self_play", "winner_selection", "offline_scratch",
         },
         "job",
     )
@@ -236,6 +236,10 @@ def parse_job(value):
             "The simple operator job currently supports Torus9 5CH; "
             "other topologies use the existing V2 run-spec"
         )
+
+    if "offline_scratch" in raw:
+        from .scratch_job import normalize
+        return normalize(raw)
 
     self_play = None
     if 'self_play' in raw:
@@ -660,6 +664,13 @@ def compile_job(value, *, runs_root=None, resolver=None):
     """Read/verify input identities and return a deterministic standard workflow."""
     job = parse_job(value)
     resolver = resolver or ArtifactResolver(runs_root)
+    if "offline_scratch" in job:
+        from .scratch_job import compile_scratch
+        workflow = {"workflow_id": job["run_id"], "topology": "torus9",
+                    "steps": [{"step_id": "training", "action": "continuous_training",
+                               "config": compile_scratch(job, resolver)}]}
+        WorkflowSpec.from_dict(workflow)
+        return {"schema": "gocube-orchestrator-v2-run-spec-v1", "mode": "workflow", "workflow": workflow}
     steps = []
     previous = None
 
@@ -818,6 +829,10 @@ def compile_job(value, *, runs_root=None, resolver=None):
             if candidate.ref.topology != reference.ref.topology:
                 raise ValueError("Arena candidate/reference topologies differ")
         step = _arena_step(job, item, candidate, reference, previous)
+        if not isinstance(reference, DaoqiPlayer) and (
+                reference.effective_config.config.extensions.get("training_driver") == "offline_scratch"):
+            # A historical candidate's runtime predates scratch metadata.
+            step["config"]["execution_code_commit"] = resolve_execution_commit(Path(__file__).resolve().parents[2], "HEAD")
         steps.append(step)
         previous = step["step_id"]
 

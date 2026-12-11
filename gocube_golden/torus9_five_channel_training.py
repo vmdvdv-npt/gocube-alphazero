@@ -309,16 +309,21 @@ class OrdinaryReplayWindow(Sequence):
         return self
 
 
+def read_replay_shard(path, sha):
+    path = Path(path)
+    if file_sha256(path) != sha:
+        raise ValueError('Replay SHA mismatch')
+    raw = torch.load(path, map_location='cpu', weights_only=False)
+    if raw['contract'] != FINGERPRINT:
+        raise ValueError('Replay target contract mismatch')
+    return raw
+
+
 def load_replay(buckets, *, split):
     games, seen = [], set()
     for bucket in buckets:
         for ref in bucket['shards']:
-            path = Path(ref['path'])
-            if file_sha256(path) != ref['sha']:
-                raise ValueError('Replay SHA mismatch')
-            raw = torch.load(path, map_location='cpu', weights_only=False)
-            if raw['contract'] != FINGERPRINT:
-                raise ValueError('Replay target contract mismatch')
+            raw = read_replay_shard(ref['path'], ref['sha'])
             for game in raw['games']:
                 if game.get('split') != split:
                     continue

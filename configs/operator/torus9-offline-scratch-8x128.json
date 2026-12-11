@@ -1,0 +1,39 @@
+{
+  "schema": "gocube-operator-job-v1",
+  "run_id": "torus9-offline-scratch-8x128-m250-m313-v1",
+  "topology": "torus9",
+  "offline_scratch": {
+    "blocks": 8, "hidden": 128,
+    "initialization_seed": 2026121201, "training_seed": 2026121202,
+    "dataset": {
+      "first": 250, "last": 313,
+      "sources": [
+        {"first": 250, "last": 252, "lineage": "torus9-500sims-p033-u1280-lr25e6-m248-itrnull-20261005-v1"},
+        {"first": 253, "last": 256, "lineage": "torus9-m252-g1536-pcr100-500-p033-u1280-b128-r5-20261006-v1"},
+        {"first": 257, "last": 260, "lineage": "torus9-m256-g1536-pcr100-400-p033-u1920-b128-r5-tree-reuse-20261006-v1"},
+        {"first": 261, "last": 261, "lineage": "torus9-c2560-seed2-online-m261-20261008-v1"},
+        {"first": 262, "last": 269, "lineage": "torus9-c2560-seed2-online-m262-arena1-s64-20261008-v1"},
+        {"first": 270, "last": 270, "lineage": "az29-fresh-replay-budget-20261012-v1"},
+        {"first": 271, "last": 272, "lineage": "az30-online-two-generations-20261013-v1"},
+        {"first": 273, "last": 285, "lineage": "az31-m272-continuous-20261013-v1"},
+        {"first": 286, "last": 289, "lineage": "az32-m285-continuation-20261015-v1"},
+        {"first": 290, "last": 313, "lineage": "az33-m289-continuous-20261207-v1"}
+      ]
+    },
+    "split": {"seed": 2026121203, "train": 0.9, "validation": 0.05, "test": 0.05},
+    "batch_size": 128, "gradient_clip": 8, "sampling": "uniform",
+    "adam": {"beta1": 0.9, "beta2": 0.999, "eps": 1e-8, "weight_decay": 0},
+    "schedule": {
+      "rates": [0.001, 0.0003, 0.0001, 0.000025],
+      "warmup": 500, "patience": 4, "min_steps": 5000, "min_delta": 0.0001,
+      "stop_on_plateau": true
+    },
+    "max_steps": 100000, "max_passes": 5,
+    "validate_every": 2000, "save_every": 5000,
+    "arena": {
+      "reference": "az33-m289-continuous-20261207-v1/M313",
+      "games": 768, "mcts_simulations": 64, "referee": "golden",
+      "master_seed": 2026121204, "tree_reuse": true
+    }
+  }
+}

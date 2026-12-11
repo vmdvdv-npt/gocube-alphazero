@@ -839,7 +839,9 @@ class WorkflowRunner:
                             )
                         self._persist(state)
                         progressed = True
-                        if step.action == "stop":
+                        if step.action == "stop" or (
+                                step.action == "continuous_training" and "offline_scratch" in step.config
+                                and isinstance(result, Mapping) and result.get("state") == "STOPPED"):
                             state["state"] = "STOPPED"
                             state["stop_reason"] = str(result.get("reason", "workflow stop"))  # type: ignore[union-attr]
                             state["stopped_at"] = _now()

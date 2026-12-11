@@ -14,7 +14,7 @@ python -m gocube_golden.orchestrator_v2.production_entrypoint job job.json --che
 python -m gocube_golden.orchestrator_v2.production_entrypoint job job.json
 ```
 
-`--check` проверяет параметры и зарегистрированный родительский чекпойнт,
+`--check` проверяет параметры и входные ссылки выбранного режима,
 показывает полный план и наличие настройки Telegram. Не создаёт запуск,
 не отправляет сообщения и не выполняет обучение. Для нестандартного расположения
 артефактов обе команды принимают `--runs-root /absolute/path/to/runs`.
@@ -336,3 +336,64 @@ with the same JSON to resume. Completed generations and Arenas are reused.
 Training, replay-cache inference and Arena games run in supervised workers;
 Telegram events describe the actual offline execution rather than inherited
 self-play settings. See the launch guide for the full configuration and paths.
+
+## offline_scratch
+
+[Готовый job M250–M313](../../configs/operator/torus9-offline-scratch-8x128.json)
+использует тот же `gocube-operator-job-v1` и один шаг continuous_training.
+Допустимы только schema, run_id, topology=torus9 и объект offline_scratch.
+Не указывайте parent, self_play, training, ab_tests или внешние arenas.
+
+| Поля offline_scratch | Контракт |
+| --- | --- |
+| blocks, hidden | Положительные целые. Глубина и ширина GoldenGraphNetV2 5CH. |
+| initialization_seed, training_seed | Независимые целые от 0 до 2⁶³−1. Инициализация на CPU, свежий Adam с нулевыми часами. |
+| initial_checkpoint | Опционально `lineage/S0` для той же архитектуры и initialization_seed. Закрепляется SHA, читаются только веса для инициализации. Вторая копия S0 не создаётся. |
+| dataset | first, last включительно и массив sources. Каждая запись задаёт lineage, first и last внутри диапазона. Выбирайте исходных владельцев партий. |
+| split | seed ≥0, положительные доли train, validation, test с суммой 1. Минимум три уникальные партии. |
+| sampling, batch_size, gradient_clip | uniform с возвращением по train-позициям, положительные размер batch и порог нормы градиента. |
+| adam | Опциональные beta1=0.9, beta2=0.999 в [0,1), eps=1e-8 >0, weight_decay=0 ≥0. |
+| max_steps, max_passes | Хотя бы один положительный лимит. Первый целый. Используется меньший бюджет, число полных batches по лимиту проходов округляется вниз. |
+| validate_every, save_every | Положительные интервалы в optimizer steps. Дополнительные checkpoints на новом минимуме, смене LR, паузе, остановке, перед Arena и при завершении. |
+| schedule | Обязательный rates и опциональные warmup, stage_steps, patience, min_steps, min_delta, stop_on_plateau. |
+| arena | Опциональная финальная Arena. reference обязателен. games (по умолчанию 192, чётное ≥192), mcts_simulations (128), master_seed, tree_reuse и referee (golden либо daoqi) как у отдельной Arena. every_steps добавляет промежуточные сравнения текущих весов. |
+
+Один элемент rates задаёт постоянный LR. Несколько положительных значений
+должны строго убывать. Первые warmup шагов (по умолчанию 0) линейно повышают
+LR до rates[0]. Для переходов по шагам задайте stage_steps с длительностями
+первых N−1 этапов после warmup, например `[5000, 3000, 2000]` при четырёх LR.
+Для переходов по plateau опустите stage_steps и задайте patience в проверках
+validation. min_steps (1) ограничивает минимальную длительность этапа,
+min_delta (0) задаёт порог улучшения относительно лучшего значимого значения
+этапа. Счётчики сбрасываются при переходе, Adam сохраняется. stop_on_plateau
+(true требует patience) завершает последний этап по этому критерию, по
+умолчанию действует только бюджет. Минимум для выбора модели отслеживается
+отдельно по всем validation, без порога min_delta.
+
+Preflight разрешает графы, JSON provenance, fresh manifests и размеры файлов.
+Отсутствующий явно запрошенный источник блокирует запуск, пробелы между
+диапазонами выводятся в missing_generations. Подмена поколений отсутствует.
+Внутри supervised worker проверяются SHA и контракты Golden graph-area при
+коми 1.5, targets и actor каждой партии. Используются только learner rows,
+уже прошедшие отбор eligible при создании артефакта. Технические партии
+исключаются, противоречивые дубликаты и повреждённые данные блокируют работу.
+
+`active/<run_id>/dataset.json` связывает game ID с SHA шарда и индексом.
+`split.json` сохраняет seed, membership и fingerprint. Сортировка по SHA-256
+от `seed:game_id`, округление числа train и validation, остаток для test,
+минимум одна партия каждой части. Для повторения используйте те же источники
+и split, сверьте оба fingerprint в manifest. Sampler восстанавливается из
+training_seed и номера следующего update. CUDA побитовая идентичность между
+разными устройствами не гарантируется.
+
+Checkpoint `S<step>` содержит параметры сети и Adam, RNG, историю и состояние
+расписания. Номер поколения в графе — порядковый номер сохранения. После
+паузы используйте resume исходного job, без изменения параметров или pin.
+`metrics/validation.json` содержит кривые потерь. `report.json` сохраняет
+итоги, test, позиции, время шагов по CUDA events (без подготовки и Arena),
+ссылку на победителя и сравнения. Независимые оценки остаются в
+`torus9/evaluations`, веса и исходные партии не копируются.
+Применяется существующий run_lifecycle. Архивируйте завершённую ACTIVE
+lineage целиком через rename в archive (ARCHIVED). Перед возможным удалением
+обязательны проверка внешних зависимостей и запись DISCARDED с датой,
+причиной, полезными результатами и PR/commit в `docs/experiments/discarded/`.
