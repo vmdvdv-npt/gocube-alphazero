@@ -1,7 +1,7 @@
 # Daoqi: first investigation (2026-12-10)
 
-This is an investigation, not approval for an Arena comparison or teacher use.
-The 9x9 rules and inference still need the differential checks listed below.
+This report records the initial CPU smoke checks. The rules differential and
+backend comparison are in [stage 2](stage2.md).
 
 ## Provenance and installation
 

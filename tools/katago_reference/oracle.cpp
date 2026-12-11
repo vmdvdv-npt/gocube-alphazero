@@ -11,8 +11,17 @@
 
 using nlohmann::json;
 
-static constexpr const char* PINNED_COMMIT =
-  "f6bc4b19a1686caa2d088b56251e8c11c8be6d51";
+#ifdef DAOQI_TORUS_REFERENCE
+static constexpr const char* PINNED_COMMIT = "38e31dd05177a3fc6668c006eca74a4c9e983811";
+static constexpr float KOMI = 1.5f;
+static const Rules RULES(Rules::KO_POSITIONAL, Rules::SCORING_AREA, Rules::TAX_NONE,
+                         false, false, Rules::WHB_ZERO, false, KOMI);
+#else
+static constexpr const char* PINNED_COMMIT = "f6bc4b19a1686caa2d088b56251e8c11c8be6d51";
+static constexpr float KOMI = 0.5f;
+static const Rules RULES(Rules::KO_SIMPLE, Rules::SCORING_TERRITORY, Rules::TAX_SEKI,
+                         false, false, Rules::WHB_ZERO, false, KOMI);
+#endif
 
 struct OracleGame {
   int xSize = 0;
@@ -23,12 +32,15 @@ struct OracleGame {
 
   OracleGame(int x, int y, float komi)
     : xSize(x), ySize(y), board(x, y),
-      history(board, P_BLACK,
-              Rules(Rules::KO_SIMPLE, Rules::SCORING_TERRITORY, Rules::TAX_SEKI,
-                    false, false, Rules::WHB_ZERO, false, komi),
-              0, BoardHistoryModes()) {
-    if(komi != 0.5f)
-      throw std::runtime_error("KataGo oracle requires komi exactly 0.5");
+#ifdef DAOQI_TORUS_REFERENCE
+      history(board, P_BLACK, RULES, 0) {
+    if(x != 9 || y != 9)
+      throw std::runtime_error("Daoqi rule oracle requires 9x9");
+#else
+      history(board, P_BLACK, RULES, 0, BoardHistoryModes()) {
+#endif
+    if(komi != KOMI)
+      throw std::runtime_error("Wrong komi for pinned rule oracle");
   }
 
   Loc point(int x, int y) const {
@@ -145,6 +157,10 @@ struct OracleGame {
     };
     result["all_points_pass_alive"] = allPointsPassAlive;
     result["encore_phase"] = history.encorePhase;
+#ifdef DAOQI_TORUS_REFERENCE
+    result["move_count"] = history.moveHistory.size();
+    result["consecutive_passes"] = history.consecutiveEndingPasses;
+#endif
     Color formalArea[Board::MAX_ARR_SIZE];
     history.getAreaNow(board, formalArea);
     result["formal_area"] = json::array();

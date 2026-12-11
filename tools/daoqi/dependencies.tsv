@@ -1,0 +1,15 @@
+# SHA-256 URL
+e129c629f11c1c6b6b8886a3562a56461e4972878c8d859a10cb8d05a08213e9 https://archive.ubuntu.com/ubuntu/pool/universe/libz/libzip/libzip4_1.7.3-1ubuntu2_amd64.deb
+22060e67427b1acf85465fd5784caf7eecc8c967c662fb2ec774b84ba6174ad9 https://archive.ubuntu.com/ubuntu/pool/universe/e/eigen3/libeigen3-dev_3.4.0-5_all.deb
+2d6130e26f28d8fe60a94270e59110fbcfdb02a286f9e1be25a273796ed0acea https://archive.ubuntu.com/ubuntu/pool/universe/g/gcc-14/gcc-14-x86-64-linux-gnu_14.3.0-14ubuntu1_amd64.deb
+8e7fccc2ff99edda636876a597cc6127cd95f6cd6c62879810ac32d46cbc55bc https://archive.ubuntu.com/ubuntu/pool/universe/g/gcc-14/g++-14-x86-64-linux-gnu_14.3.0-14ubuntu1_amd64.deb
+9700595ea5b0a572fe857e5212886f259bc9a919fd73757a4bed36d2f38e3f88 https://archive.ubuntu.com/ubuntu/pool/universe/g/gcc-14/cpp-14-x86-64-linux-gnu_14.3.0-14ubuntu1_amd64.deb
+03770c9fd5144b2cc8cf5b4e844112b5f6b4b254bdc64e040f7499a93d7adf84 https://archive.ubuntu.com/ubuntu/pool/universe/g/gcc-14/libgcc-14-dev_14.3.0-14ubuntu1_amd64.deb
+e75bea7cdc381f96741bff68b9dc86d8e8b81557850bdcb0275de0dd8b4d2511 https://archive.ubuntu.com/ubuntu/pool/universe/g/gcc-14/libstdc++-14-dev_14.3.0-14ubuntu1_amd64.deb
+1f03b79223d9cf1a6ed3a648f6942619dcb97b2884dba8fd12e262b6771e247a https://security.ubuntu.com/ubuntu/pool/main/g/glibc/libc6-dev_2.39-0ubuntu8_amd64.deb
+7a1a5b652e5ef85c82b721d10672fc9a2dbaab44e9bd3c65a69517bf53998c35 https://developer.download.nvidia.com/compute/cuda/redist/cuda_nvcc/linux-x86_64/cuda_nvcc-linux-x86_64-12.9.86-archive.tar.xz
+1f6ad42d4f530b24bfa35894ccf6b7209d2354f59101fd62ec4a6192a184ce99 https://developer.download.nvidia.com/compute/cuda/redist/cuda_cudart/linux-x86_64/cuda_cudart-linux-x86_64-12.9.79-archive.tar.xz
+546addc4a9d82b8f23aa9ba9274b6bc0429a63008a31c759884ac24880796057 https://developer.download.nvidia.com/compute/cuda/redist/libcublas/linux-x86_64/libcublas-linux-x86_64-12.9.1.4-archive.tar.xz
+8b1a5095669e94f2f9afd7715533314d418179e9452be61e2fde4c82a3e542aa https://developer.download.nvidia.com/compute/cuda/redist/cuda_cccl/linux-x86_64/cuda_cccl-linux-x86_64-12.9.27-archive.tar.xz
+ee0de40e8c18068bfcc53e73510e7e7a1a80555205347940df67fa525d24452f https://developer.download.nvidia.com/compute/cuda/redist/cuda_cuobjdump/linux-x86_64/cuda_cuobjdump-linux-x86_64-12.9.82-archive.tar.xz
+475333625c7e42a7af3ca0b2f7506a106e30c93b1aa0081cd9c13efb6e21e3bb https://developer.download.nvidia.com/compute/cudnn/redist/cudnn/linux-x86_64/cudnn-linux-x86_64-8.9.7.29_cuda12-archive.tar.xz
