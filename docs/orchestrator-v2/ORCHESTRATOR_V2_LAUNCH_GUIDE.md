@@ -1008,3 +1008,60 @@ supervision. Registration does not promote a model: ordinary training, A/B paren
 and winner-selection continuation reject these evaluation-only checkpoints.
 A future training promotion requires an explicit replay/optimizer continuation
 contract. Existing production checkpoint handling is unchanged.
+
+## D270 policy-target transfer pilot
+
+The reanalysis/transfer diagnostic is available only through
+`production_entrypoint d270-policy-target-pilot CONFIG`. Read this section and
+run the same command with `--check` before execution. The check verifies the
+AZ23 B/M269 checkpoint and complete Adam state, confirms D270 is absent from
+the parent's replay, verifies D270 shard/raw-game SHA identities and actor
+hashes, freezes the split and selected positions, and validates the selected
+raw full states against saved observations, legal masks, and original targets.
+It does not write output or run search/training. The configured output must be a new directory outside
+`runs_root`.
+
+The pilot splits whole D270 games into train/validation/test at 70/15/15 with
+seed `2026101207`, then selects 512/128/128 eligible positions, at most one per
+game and balanced across four ply phases (plies 1–8, 9–24, 25–64, 65+) and both
+colors. It records the full selection before search. A 16-train-position,
+1,600-simulation timing pilot is included in the frozen train sample. Compute
+is uncapped; the timing estimate does not reduce or otherwise change the
+sample.
+
+Each selected position is reconstructed from its saved full state, including
+positional-superko history, and checked against the saved observation and legal
+mask. Search uses fixed AZ23 B/M269, a fresh tree, root noise off, and 1,600
+simulations. It saves prior, visits, Q, final policy, actual visit budget, and
+the original policy/WDL/ownership/score targets. No new complete games are
+played.
+
+Both learner branches start from the same M269 model and full Adam state, use
+the same seed and sample order, and run exactly 128 updates at LR `2.5e-5`,
+batch 64, clip 8. A trains on the stored policy; B trains on the reanalyzed
+policy. WDL, ownership, and score targets remain the original D270 values.
+Test metrics are read only after both branches finish their fixed 128 updates.
+Diagnostic checkpoints and targets are written outside the production
+lineage. There is no Arena, self-play, or automatic promotion.
+
+The report compares parent/A/B policy CE and KL to original and new targets on
+the same positions, plus WDL CE/Brier, ownership CE, score MSE/MAE, and policy
+change from the parent. Its primary B−A test KL to new targets uses 5,000
+paired game-cluster bootstrap draws with a fixed seed. This measures target
+transfer, not target quality or playing strength. The teacher model, search
+budget, root noise, and tree state all differ from historical targets; D270
+has prior investigative exposure and is not fully independent. Other-head
+deltas are reported as paired B−A game-cluster intervals; only a clear test
+deterioration in those heads blocks the separate-usefulness candidate rule.
+
+The command does not resume an existing output directory. If interrupted,
+preserve that partial directory and use a new empty output path for a fresh
+run. Example configuration:
+`configs/diagnostics/d270-policy-target-pilot-20261012.json`.
+
+```bash
+.venv/bin/python -m gocube_golden.orchestrator_v2.production_entrypoint \
+  d270-policy-target-pilot configs/diagnostics/d270-policy-target-pilot-20261012.json --check
+.venv/bin/python -m gocube_golden.orchestrator_v2.production_entrypoint \
+  d270-policy-target-pilot configs/diagnostics/d270-policy-target-pilot-20261012.json
+```
