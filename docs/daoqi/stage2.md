@@ -126,22 +126,7 @@ qualification. The batch-1 correctness probe ran with over 4 GiB of
 free device memory. The idle-only harness refused to start. Completed
 search speed, batched inference throughput and peak VRAM are unmeasured.
 
-On a GPU with no other compute clients, the harness runs one persistent
-analysis process per setting. It excludes startup and one warm-up query.
-It requires every search to reach exactly 64, 400 or 1000 visits. For
-batched inference it submits 256 one-visit requests per setting, verifies
-two NN rows per request with the cache disabled and reports rows per
-second, requests per second and the observed mean batch size. This is
-runtime throughput through the Analysis protocol, including host overhead. Headline VRAM is the sampled device peak and peak above idle
-baseline. WSL2 does not report per-process VRAM on this host.
-
-```sh
-python -m tools.daoqi.benchmark --evaluation-id daoqi-stage2-performance
-```
-
-The harness refuses a GPU with a foreign compute client and stops its own
-process if another client appears. An evaluation ID resolves through
-`gocube_golden.run_storage` under `runs/torus9/evaluations/<evaluation-id>/`.
-The JSON records original model reference, artifact hashes, script and
-configuration hashes, and engine settings. Each invocation uses a fresh
-evaluation ID.
+The [stage 3 report](stage3.md) contains the subsequent idle-GPU measurements
+and the current reproduction command. It covers full parallel MCTS, repeated
+configurations and FP16 head comparisons. Results are written locally using
+the canonical `gocube_golden.run_storage` evaluation resolver.
