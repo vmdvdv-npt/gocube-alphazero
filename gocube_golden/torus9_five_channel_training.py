@@ -665,7 +665,7 @@ def run_generation(resolved):
             saved = training_snapshot().load(lambda stream: torch.load(stream, map_location="cpu", weights_only=True))
             if saved is not None:
                 metrics, elapsed = saved["metrics"], saved["elapsed"]
-                if saved["update"] != trainer.update + len(metrics) or len(metrics) > updates:
+                if saved["update"] != origin_update + len(metrics) or not start_update <= len(metrics) <= updates:
                     raise ValueError("pause snapshot optimizer clock mismatch")
                 trainer.model.load_state_dict(saved["model"], strict=True)
                 trainer.optimizer.load_state_dict(saved["optimizer"])

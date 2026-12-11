@@ -778,7 +778,7 @@ SOFT_STOPPED. Workflow сохраняет шаг обучения в состо�
 
 RunMode перечисляет continuous, performance_tuning, arena, evaluation, experiment,
 calibration, workflow, scenario. Workflow actions: continuous_training, experiment,
-arena, calibration, adaptation_phase, learning_curve, select, stop. Эти runner/action interfaces
+arena, calibration, adaptation_phase, learning_curve, policy_target_mixture, select, stop. Эти runner/action interfaces
 существуют в движке, но **не являются альтернативной публичной границей запуска**.
 
 | Внутренний режим / интерфейс | Доступность оператору |
@@ -883,7 +883,7 @@ Policy Surprise weight. This provenance does not change either sampler or Adam.
 маркера ломают contract test и блокируют новый запуск. Старые job продолжают
 исполняться на своём прежнем commit; новую инструкцию читайте вместе с этим pin.
 
-<!-- reviewed-interface-sha256: cc1cba6decafe0e8f1db56d348622f1080d02812a2d9b3e1318ced6724c585f0 -->
+<!-- reviewed-interface-sha256: 9549a8181aa018295b8ded383082821515172fd9babbae9113e8d8b651c1255f -->
 
 ## B64 bounded performance audit
 

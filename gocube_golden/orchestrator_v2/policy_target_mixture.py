@@ -321,6 +321,8 @@ def _cluster_bootstrap(left: Mapping[str, Any], right: Mapping[str, Any], metric
 
 
 def run(config: Mapping[str, Any], *, runs_root: str | Path) -> dict[str, Any]:
+    from .execution_permit import require_engine_execution
+    require_engine_execution(__name__, action="training", topology="torus9")
     from ..artifact_resolver import ArtifactResolver
     from ..provenance import file_sha256
     from ..torus9_five_channel_training import OrdinaryTrainer, load_replay

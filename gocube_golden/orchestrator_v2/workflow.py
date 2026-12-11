@@ -911,7 +911,7 @@ class WorkflowRunner:
                 if not unresolved:
                     if any(
                         str(steps_state[step.step_id].get("status")) == "SKIPPED"
-                        and step.action in {"select", "continuous_training", "experiment", "learning_curve"}
+                        and step.action in {"select", "continuous_training", "experiment", "learning_curve", "policy_target_mixture"}
                         for step in self.spec.steps
                     ):
                         state["state"] = "FAILED"

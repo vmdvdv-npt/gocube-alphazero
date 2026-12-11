@@ -147,7 +147,7 @@ def test_async_transport_routes_out_of_order_replies_and_times_out(tmp_path):
     asyncio.run(exercise())
 
 
-def test_cooperative_worker_records_an_illegal_daoqi_move_as_technical():
+def test_cooperative_worker_records_an_illegal_daoqi_move_as_technical(monkeypatch):
     from queue import Queue
     from threading import Event, Thread
 
@@ -160,6 +160,8 @@ def test_cooperative_worker_records_an_illegal_daoqi_move_as_technical():
     from tools.arena_profiles.torus9 import Torus9ArenaProfile
 
     state = apply_action(initial_state(topology=TORUS_9X9, komi=1.5), 0).after
+    # An illegal external action ends the game before search or scoring.
+    monkeypatch.setattr("tools.arena_profiles.daoqi_referee.installed_oracle", lambda: "unused")
     tasks, requests, responses = Queue(), Queue(), Queue()
     tasks.put({
         "run_id": "run", "comparison": "comparison", "pair_id": "pair", "game_id": "game",
