@@ -1348,7 +1348,8 @@ def _publish_pause_confirmation(paths, workflow, plan):
         progress = persist_shutdown_ready(paths, workflow)
         if progress is None:
             return
-        reason = (f"M{progress['generation']}, {progress['stage']}. "
+        label = f"Optimizer step {progress['generation']}" if progress.get("offline_scratch") else f"M{progress['generation']}"
+        reason = (f"{label}, {progress['stage']}. "
                   f"Completed games: {progress['completed_games']}. "
                   f"Saved unfinished games: {progress['saved_games']}. "
                   f"Pause took {progress['elapsed_seconds']:.1f} s. Safe to shut down.")
@@ -1407,9 +1408,12 @@ def run_workflow_from_config(
         if key in runner_kwargs
     }
 
-    def arena_action(*, config, **_):
+    def arena_action(*, config, scratch=False, **_):
+        options = dict(arena_kwargs)
+        if scratch and "arena_runner" not in options:
+            options["arena_runner"] = ArenaRunnerV2(runs_root=workflow_resolver.runs_root)
         result = run_arena_from_config(
-            {"arena": action_config(config)}, runs_root=runs_root, **arena_kwargs
+            {"arena": action_config(config)}, runs_root=runs_root, **options
         )
         return _workflow_arena_result(result, resolver=workflow_resolver)
 
@@ -1419,6 +1423,12 @@ def run_workflow_from_config(
         )
 
     def training_action(*, config, **_):
+        if "offline_scratch" in config:
+            from .scratch_run import run
+            with _authority(mode="continuous", topology="torus9", run_id=config["lineage_id"]):
+                return run(config, workflow_resolver,
+                           sink_factory=lambda owner: TelegramNotifier(_notification_paths(owner)),
+                           arena_action=lambda **kw: arena_action(scratch=True, **kw))
         result = run_continuous_from_config(
             {"continuous": action_config(config)}, runs_root=runs_root, **runner_kwargs
         )
@@ -1523,8 +1533,8 @@ def main(argv: list[str] | None = None) -> int:
     job.add_argument("--runs-root", type=Path, default=RUNS_ROOT)
     job.add_argument("--check", action="store_true", help="validate and show the resolved plan without writes or computation")
     job.set_defaults(kind="job")
-    for name in ("pause", "resume", "status"):
-        control = subparsers.add_parser(name, help=f"{name} a registered ordinary training job")
+    for name in ("pause", "resume", "status", "stop"):
+        control = subparsers.add_parser(name, help=f"{name} a registered training job")
         control.add_argument("config", type=Path)
         control.add_argument("--runs-root", type=Path, default=RUNS_ROOT)
         control.set_defaults(kind=name)
@@ -1591,10 +1601,13 @@ def main(argv: list[str] | None = None) -> int:
                                          run_id="b64-perf-audit", code_identity=_entrypoint_code_identity()):
                 subprocess.run([sys.executable, "-m", "gocube_golden.b64_perf_audit", str(args.config.resolve())], check=True)
         result = {"output": payload["output"]}
-    elif args.kind in {"pause", "status"}:
+    elif args.kind in {"pause", "status", "stop"}:
         from .operator_pause import RegisteredTraining
         control = RegisteredTraining(payload, args.runs_root)
-        result = control.pause(_publish_pause_confirmation) if args.kind == "pause" else control.status()
+        if args.kind == "stop":
+            result = control.stop()
+        else:
+            result = control.pause(_publish_pause_confirmation) if args.kind == "pause" else control.status()
     elif args.kind == "resume":
         launch_operator_job(payload, runs_root=args.runs_root, check_only=True)
         result = launch_operator_job(payload, runs_root=args.runs_root, resume_only=True)

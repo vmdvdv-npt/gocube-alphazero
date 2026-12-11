@@ -1,0 +1,307 @@
+"""No production runs, self-play driver, external transport or GPU required."""
+from pathlib import Path
+
+import pytest
+import torch
+
+from gocube_golden.artifact_graph import CheckpointNode, CheckpointRef, EffectiveConfig, EffectiveConfigRef
+from gocube_golden.artifact_resolver import ArtifactResolver
+from gocube_golden.neural import model_hash
+from gocube_golden.notifications import RecordingEventSink, format_event
+from gocube_golden.orchestrator_v2 import operator_job, production_entrypoint, scratch_run
+from gocube_golden.orchestrator_v2.execution_permit import _test_authority
+from gocube_golden.orchestrator_v2.scratch_job import schedule
+from gocube_golden.orchestrator_v2.scratch_training import advance, artifact, train
+from gocube_golden.process_supervision import atomic_write_json, read_json
+from gocube_golden.provenance import file_sha256
+from gocube_golden.torus9_adaptation import AdaptationModel, FINGERPRINT, save_torch
+from gocube_golden.torus9_five_channel_training import SCHEMA
+from tools.arena_profiles import get_profile
+
+
+def register(root, name="historical", generation=250, komi=1.5, corrupt=False):
+    owner = root / "torus9/active" / name
+    model = AdaptationModel()
+    with torch.no_grad():
+        model.pass_policy.bias.fill_(50.)
+    actor = model_hash(model)
+    parent = CheckpointRef("torus9", name, "M249", 249, "parent.pt", "sha256:" + "b" * 64)
+    checkpoint = owner / f"checkpoints/M{generation}.pt"
+    meta = {"architecture_id": model.architecture_id, "architecture_config": model.architecture_config,
+            "model_hash": actor, "observation_shape": [5, 81], "komi": komi, "target_fingerprint": FINGERPRINT}
+    save_torch(checkpoint, {"model_state_dict": model.state_dict(), "metadata": meta})
+    atomic_write_json(checkpoint.with_suffix(".metadata.json"), meta)
+    ref = CheckpointRef("torus9", name, checkpoint.stem, generation, "checkpoints/" + checkpoint.name,
+                        file_sha256(checkpoint))
+    atomic_write_json(owner / "manifest.json", {
+        "status": "ACTIVE", "topology": "torus9", "lineage_id": name, "git_commit": "fixture",
+        "parent_checkpoint": parent.to_dict(), "created_at": "fixture", "config_fingerprint": "fixture",
+        "checkpoint_hashes": {ref.path: ref.sha256}})
+    config = EffectiveConfig(topology="torus9", self_play={"komi": komi}, extensions={"training_driver": SCHEMA},
+                             compatibility={"input_channels": 5, "observation_shape": [5, 81],
+                                            "target_fingerprint": FINGERPRINT})
+    atomic_write_json(owner / "config.json", config.to_dict())
+    games = []
+    for index in range(20):
+        n = 1 + index % 3
+        games.append({"game_id": f"game-{index}", "actor_hash": actor, "actor_artifact": parent.sha256,
+                      "contract": FINGERPRINT, "observation": torch.ones(n, 5, 81),
+                      "pi": torch.full((n, 82), 1/82), "z": torch.tensor([[1., 0., 0.]] * n),
+                      "ownership": torch.zeros(n, 81, dtype=torch.long), "score": torch.zeros(n),
+                      "legal": torch.ones(n, 82, dtype=torch.bool), "visits": torch.ones(n, 82, dtype=torch.long)})
+    if corrupt:
+        games[4]["score"][0] = float("nan")
+    shard = owner / "replay/games.pt"
+    save_torch(shard, {"generation": generation, "contract": FINGERPRINT, "actor_hash": actor,
+                       "games": [*games, games[0], {"technical_termination": True}]})
+    sha = file_sha256(shard)
+    fresh = owner / "fresh.json"
+    atomic_write_json(fresh, {"generation": generation, "shards": [{"path": str(shard), "sha": sha}]})
+    prov = owner / "provenance.json"
+    atomic_write_json(prov, {"checkpoint": ref.to_dict(), "immediate_parent": parent.to_dict(),
+                             "artifact_identities": {"checkpoint": dict(artifact(owner, checkpoint).to_dict(),
+                                                                        size_bytes=checkpoint.stat().st_size),
+                                "fresh_replay": artifact(owner, fresh).to_dict(),
+                                "replay_shard_0": dict(artifact(owner, shard).to_dict(), size_bytes=shard.stat().st_size)}})
+    node = CheckpointNode(ref, False, parent, artifact(owner, fresh),
+                          EffectiveConfigRef(artifact(owner, owner / "config.json"), config.fingerprint),
+                          artifact(owner, prov))
+    atomic_write_json(owner / f"metadata/checkpoints/{ref.checkpoint_id}.json", node.to_dict())
+    return checkpoint
+
+
+@pytest.fixture
+def fixture(tmp_path):
+    torch.set_num_threads(1)
+    original = register(tmp_path)
+    raw = read_json(Path("configs/operator/torus9-offline-scratch-8x128.json"))
+    source = {"first": 250, "last": 250, "lineage": "historical"}
+    raw["run_id"] = "scratch"
+    cfg = raw["offline_scratch"]
+    cfg.update(dataset={"first": 250, "last": 251, "sources": [source, source]}, batch_size=2,
+               max_steps=4, validate_every=2, save_every=3,
+               schedule={"warmup": 1, "rates": [.001, .0003], "stage_steps": [1]})
+    cfg["arena"]["reference"] = "historical/M250"
+    return raw, ArtifactResolver(tmp_path), original
+
+
+def compiled(raw, resolver):
+    result = production_entrypoint.launch_operator_job(raw, runs_root=resolver.runs_root, check_only=True)
+    assert result["state"] == "VALIDATED"
+    return result["resolved"]["workflow"]["steps"][0]["config"]
+
+
+def cpu(plan, resolver, sink, control=lambda: None):
+    root = scratch_run.lineage(plan, resolver, "fixture")
+    with _test_authority():
+        outcome = train(plan, resolver, root, device="cpu", mark=lambda *args: None, control=control, sink=sink)
+    return root, outcome
+
+
+def test_training_resume_reuse_and_mixed_arena(fixture):
+    raw, resolver, original = fixture
+    plan = compiled(raw, resolver)
+    assert plan["missing_generations"] == [251] and len(plan["sources"]) == 1
+    sink = RecordingEventSink()
+    decisions = iter([None, None, "PAUSED"])
+    root, paused = cpu(plan, resolver, sink, lambda: next(decisions))
+    assert paused["state"] == "PAUSED" and paused["step"] == 2 and "test" not in paused
+    assert root == resolver.runs_root / "torus9/active/scratch"
+    assert read_json(root / "manifest.json")["parent_checkpoint"] is None
+    split = read_json(root / "split.json")["membership"]
+    assert [len(split[k]) for k in ("train", "validation", "test")] == [18, 1, 1]
+    assert len(set(sum(split.values(), []))) == 20
+    _, result = cpu(plan, resolver, sink)
+    assert result["dataset"]["duplicates"] == result["dataset"]["technical_excluded"] == 1
+    assert result["step"] == 4 and [r["lr"] for r in result["validation"]] == [.001, .0003]
+    assert set(result["test"]) == {"policy", "wdl", "score", "ownership", "total"}
+    assert result["best"]["loss"] == min(r["total"] for r in result["validation"])
+    assert result["checkpoint"]["checkpoint_id"] == f"S{result['best']['step']}"
+    text = format_event(sink.events[0])
+    for token in ("Offline training from scratch", "8 × 128", "M250", "OFF", "768", "golden", "0.001", "20"):
+        assert token in text
+    raw["run_id"] = "repeat"
+    repeat, full = cpu(compiled(raw, resolver), resolver, sink)
+    assert result["validation"] == full["validation"] and result["dataset"] == full["dataset"]
+    for label in ("S0", "S4"):
+        a, b = [torch.load(r / f"checkpoints/{label}.pt", weights_only=True) for r in (root, repeat)]
+        assert a["metadata"]["model_hash"] == b["metadata"]["model_hash"]
+        assert a["progress"] == b["progress"]
+        for key, state in a["optimizer_state_dict"]["state"].items():
+            assert all(torch.equal(v, b["optimizer_state_dict"]["state"][key][k]) for k, v in state.items())
+    raw["run_id"] = "reuse"
+    raw["offline_scratch"]["initial_checkpoint"] = "scratch/S0"
+    reused, third = cpu(compiled(raw, resolver), resolver, sink)
+    assert not (reused / "checkpoints/S0.pt").exists()
+    assert third["validation"] == result["validation"]
+    profile = get_profile("torus9|komi=1.5|simulations=64|cpuct=1.25|fpu=0|watchdog=1000|5ch")
+    candidate = resolver.checkpoint(result["checkpoint"])
+    ids = [profile.load_identity(path) for path in (candidate.path, original)]
+    models = [profile.load_parent_model(i, torch.device("cpu")) for i in ids]
+    assert [m.hidden for m in models] == [128, 80]
+    for model in models:
+        assert [t.shape[1:] for t in model.forward_auxiliary(torch.ones(1, 5, 81))] == [(82,), (3,), (81, 3), ()]
+    tasks, pairs = profile.build_tasks(run_id="paired", comparison="scratch", candidate=ids[0],
+                                        reference=ids[1], master_seed=22, games=2, workers=1, workload={})
+    assert len(tasks) == 2 and pairs == 1 and tasks[0]["pair_id"] == tasks[1]["pair_id"]
+
+
+def test_strict_preflight_and_corruption(fixture):
+    raw, resolver, _ = fixture
+    with pytest.raises(ValueError):
+        operator_job.parse_job(dict(raw, parent="historical/M250"))
+    register(resolver.runs_root, name="wrong", komi=.5)
+    register(resolver.runs_root, name="nan", corrupt=True)
+    raw["offline_scratch"]["dataset"]["sources"][0]["lineage"] = "wrong"
+    with pytest.raises(ValueError, match="incompatible"):
+        compiled(raw, resolver)
+    raw["offline_scratch"]["dataset"]["sources"][0]["lineage"] = "nan"
+    plan = compiled(raw, resolver)
+    with pytest.raises(ValueError, match="nonfinite"):
+        cpu(plan, resolver, RecordingEventSink())
+
+
+def test_scheduler_plateau_minimum_and_stop():
+    cfg = schedule({"rates": [.001, .0005], "min_steps": 3, "patience": 2,
+                    "min_delta": .1, "stop_on_plateau": True})
+    state = {"stage": 0, "start": 0, "baseline": None, "stale": 0}
+    assert not any(advance(cfg, state, i, loss) for i, loss in enumerate([1., .99, 1.1], 1))
+    assert state["stage"] == 1
+    assert [advance(cfg, state, i, 1.) for i in range(4, 7)] == [False, False, True]
+
+
+def test_continuous_action_report_pass_budget_and_final_arena(fixture):
+    raw, resolver, _ = fixture
+    cfg = raw["offline_scratch"]
+    cfg.update(blocks=1, hidden=12, schedule={"rates": [.001]}, max_passes=.14)
+    plan = compiled(raw, resolver)
+    sink = RecordingEventSink()
+    calls = []
+
+    def worker(plan, root, index, adapter, commit):
+        return train(plan, adapter.resolver, root, device="cpu", mark=lambda *x: None,
+                     control=lambda: None, sink=sink)
+
+    def evaluate(config):
+        request = production_entrypoint._standalone_arena_request(config, resolver)
+        calls.append(request)
+        return {"metrics": {"valid_games": 766, "technical_games": 2}}
+
+    with _test_authority():
+        output = scratch_run.run(plan, resolver, sink_factory=lambda root: sink, worker=worker, arena_action=evaluate)
+    report = read_json(Path(output["lineage_root"]) / "report.json")
+    assert report["finished"] == "max_passes"
+    assert report["processed_positions"] == 2 * report["optimizer_steps"]
+    assert len(calls) == 1 and calls[0].candidate.ref.to_dict() == report["best_checkpoint"]
+    assert calls[0].config.games == 768 and "simulations=64" in calls[0].profile
+    assert calls[0].workload["color_swap"] and calls[0].workload["paired_starts"]
+
+
+def test_workflow_safe_pause_resume_and_stop(fixture):
+    from gocube_golden.orchestrator_v2.operator_pause import RegisteredTraining, persist_shutdown_ready
+    from gocube_golden.orchestrator_v2.pause import PausePaths
+    from gocube_golden.orchestrator_v2.workflow import WorkflowRunner, WorkflowSpec
+    import time
+
+    raw, resolver, _ = fixture
+    cfg = raw["offline_scratch"]
+    cfg.update(blocks=1, hidden=10)
+    del cfg["arena"]
+    spec = operator_job.compile_job(raw, resolver=resolver)
+    base = resolver.runs_root / "torus9"
+    job = base / "orchestration/jobs/scratch"
+    flow = base / "orchestration/workflows/scratch"
+    atomic_write_json(job / "parameters.json", operator_job.parse_job(raw))
+    atomic_write_json(job / "resolved.json", spec)
+    atomic_write_json(job / "execution-commit.json", {"commit": production_entrypoint._entrypoint_code_identity()})
+    (job / ".registration.lock").touch()
+    paths = PausePaths(base / "active/scratch")
+    request = {"id": "test", "requested_at": time.time()}
+    plan = compiled(raw, resolver)
+    scratch_run.lineage(plan, resolver, production_entrypoint._entrypoint_code_identity())
+    atomic_write_json(paths.request, request)
+    sink = RecordingEventSink()
+
+    def worker(plan, root, index, adapter, commit):
+        with paths.open_signal() as signal:
+            if index == 0:
+                assert signal[0]
+                decisions = iter([None, "PAUSED"])
+            else:
+                assert not signal[0] and index == 1
+                control = RegisteredTraining(raw, resolver.runs_root)
+                assert control.stop()["state"] == "STOP_REQUESTED"
+                decisions = iter([None, "STOPPED"])
+            return train(plan, resolver, root, device="cpu", mark=lambda *x: None,
+                         control=lambda: next(decisions), sink=sink)
+
+    def action(config, **kwargs):
+        return scratch_run.run(config, resolver, sink_factory=lambda _: sink, arena_action=None, worker=worker)
+
+    runner = WorkflowRunner(WorkflowSpec.from_dict(spec["workflow"]), root=flow,
+                            handlers={"continuous_training": action})
+    with _test_authority():
+        assert runner.run()["state"] == "PAUSED"
+        assert persist_shutdown_ready(paths, flow)["id"] == request["id"]
+        control = RegisteredTraining(raw, resolver.runs_root)
+        assert control.status()["state"] == "PAUSED"
+        assert control.authorize_resume() is None
+        assert runner.run()["state"] == "STOPPED"
+    assert control.status()["state"] == "STOPPED"
+    assert read_json(paths.state)["active_generation"] == 2
+
+
+def test_supervised_pair_mixed_architecture_cpu(fixture, tmp_path, monkeypatch):
+    from gocube_golden.orchestrator_v2 import ArenaRunner
+    from gocube_golden.orchestrator_v2.scratch_training import Checkpoints, ScratchTrainer
+    from gocube_golden.orchestrator_v2.operator_job import _arena_step
+    from gocube_golden.torus9_m137_5ch import ScratchGraphNet
+
+    # Use the actual immutable checkout and signed Arena child with two
+    # synthetic pass-biased players. Never open a production checkpoint.
+    monkeypatch.setenv("AZ_ORCHESTRATOR_RUNTIME_ROOT", str(tmp_path / "execution"))
+    monkeypatch.setenv("OMP_NUM_THREADS", "1")
+    monkeypatch.setenv("MKL_NUM_THREADS", "1")
+    raw, resolver, _ = fixture
+    plan = compiled(raw, resolver)
+    commit = production_entrypoint._entrypoint_code_identity()
+    root = scratch_run.lineage(plan, resolver, commit)
+    for name in ("split.json", "dataset.json"):
+        atomic_write_json(root / name, {})
+    trainer = ScratchTrainer(plan["offline_scratch"], "cpu")
+    assert isinstance(trainer.model, ScratchGraphNet)
+    with torch.no_grad():
+        trainer.model.pass_policy.bias.fill_(50.)
+    store = Checkpoints(root, plan["offline_scratch"], {"fixture": True})
+    store.save(trainer, {})
+    candidate = resolver.checkpoint(store.last)
+    reference = resolver.checkpoint(plan["reference"])
+    item = dict(plan["offline_scratch"]["arena"], games=2, mcts_simulations=1, id="pair")
+    config = _arena_step(raw, item, candidate, reference, None)["config"]
+    config["arena_config"].update(workers=1, games_per_worker=1, device="cpu",
+                                  inference_batch_rows=1, strict_production=False)
+    request = production_entrypoint._standalone_arena_request(config, resolver)
+    with _test_authority(code_identity=commit):
+        result = ArenaRunner(runs_root=tmp_path, event_sink=RecordingEventSink()).run(request)
+    assert result.output_dir.parent == tmp_path / "torus9/evaluations"
+    assert not list(result.output_dir.rglob("*.pt"))
+    assert result.validity == "VALID" and sum(result.wld) == 2
+
+
+def test_intermediate_arena_recovery_and_checkpoint_integrity(fixture):
+    raw, resolver, _ = fixture
+    raw["offline_scratch"].update(blocks=1, hidden=10)
+    raw["offline_scratch"]["arena"]["every_steps"] = 2
+    plan = compiled(raw, resolver)
+    sink = RecordingEventSink()
+    root, boundary = cpu(plan, resolver, sink)
+    assert boundary["state"] == "ARENA" and boundary["step"] == 2
+    assert cpu(plan, resolver, sink)[1] == boundary
+    with _test_authority():
+        outcome = train(plan, resolver, root, device="cpu", mark=lambda *args: None,
+                        control=lambda: None, sink=sink, completed_arena=2)
+    assert outcome["state"] == "COMPLETED" and outcome["step"] == 4
+    # Only the temporary synthetic fixture is damaged.
+    (root / "checkpoints/S4.pt").write_bytes(b"corrupt")
+    with pytest.raises(ValueError, match="SHA|sha256"):
+        cpu(plan, resolver, sink)

@@ -39,7 +39,7 @@ job**, проверьте реальные артефакты и выполни�
 Не отправляйте тестовое сообщение без запроса.
 
 Публичный JSON имеет `schema: "gocube-operator-job-v1"`. Сейчас поддерживается
-**Torus9 5CH, komi 1.5**, совместимая обученная модель с Adam state, включая
+**Torus9 5CH, komi 1.5**. Для продолжения нужна совместимая обученная модель с Adam state, включая
 завершённую адаптацию M137. Старые 6CH/adaptation checkpoints не являются
 допустимым родителем ordinary training. Checkpoint задаётся селектором
 `lineage/checkpoint_id`, а не путём, скриптом или командой. Resolver ищет единственный
@@ -54,6 +54,7 @@ job**, проверьте реальные артефакты и выполни�
 | Непрерывное training | `training.iterations: null` | Да | Durable run без заданного последнего поколения |
 | Training, затем A/B | Конечное training и `ab_tests` | Да | Все тесты стартуют от общего результата основной части job |
 | Только обычный A/B | `training.iterations: 0`, `ab_tests` с `A`/`B` | Да, в каждой ветке | Две независимые ветки и итоговая арена |
+| Offline с нуля | `offline_scratch`, без `parent` | **Нет** | Одна новая lineage, фиксированный датасет, выбор по validation, опциональная Arena |
 | Offline A/B | `training.iterations: 0`, `offline_replay`, `A`/`B` | **Нет** | Обучение на историческом replay, арена финалов либо каждого финала против reference |
 | Offline A/B/C и больше | То же, `arms` с ≥2 именами | **Нет** | Все ветки и round-robin каждой пары либо арены против reference |
 | Только арены | `arenas`; training и ab_tests отсутствуют либо iterations=0 | **Нет** | Сравнение уже зарегистрированных checkpoint |
@@ -68,7 +69,7 @@ job**, проверьте реальные артефакты и выполни�
 ## Параметры и наследование
 
 Верхний уровень: `schema`, `run_id`, `topology`, `parent`, `training`, `arena`,
-`execution`, `ab_tests`, `arenas`, `self_play`, `winner_selection`. Неизвестные поля
+`execution`, `ab_tests`, `arenas`, `self_play`, `winner_selection`, `offline_scratch`. Неизвестные поля
 отвергаются. `run_id`, id теста/арены и имена arms: буквы, цифры, `_`, `-`, `.`,
 первый символ — буква или цифра. Один run_id нельзя перепрофилировать изменением JSON.
 `topology` по умолчанию `torus9`; остальные значения этим публичным job не поддерживаются.
@@ -169,9 +170,46 @@ A/B принимают поля training **кроме iterations**, наслед
 Каждая обычная ветка генерирует свои игры; этот режим нельзя использовать при
 запрете нового self-play. Именованные `arms` доступны только offline.
 
+## Offline training from scratch
+
+Пример [torus9-offline-scratch-8x128.json](../../configs/operator/torus9-offline-scratch-8x128.json)
+задаёт одну новую сеть 8×128 и фиксированный набор M250–M313. Это шаблон
+эксперимента. Бюджет, LR и выбор судьи требуют научного решения до запуска.
+Проверка доступна отдельно.
+
+```bash
+REPO=/home/codex/projects/gocube-alphazero
+PY="$REPO/.venv/bin/python"
+V2=gocube_golden.orchestrator_v2.production_entrypoint
+JOB=configs/operator/torus9-offline-scratch-8x128.json
+"$PY" -m "$V2" job "$JOB" --runs-root "$REPO/runs" --check
+```
+
+Проверьте `missing_generations`, список исходных lineage, бюджеты и reference.
+Только по разрешению на эксперимент повторите ту же команду без `--check`.
+Используйте `status`, `pause`, `resume` с теми же JOB и runs root. Отдельная
+команда `stop` для работающего `offline_scratch` запрашивает окончание на
+границе шага без дальнейшего обучения. Дождитесь STOPPED через status.
+Для временной остановки используйте pause и дождитесь подтверждения готовности
+к выключению. Загрузка данных, validation и начатая Arena могут увеличить ожидание.
+При resume данные заново проверяются, продолжается сохранённый шаг той же lineage.
+
+Вместе с `offline_scratch` разрешены только schema, run_id, topology. Внутри
+задаются архитектура, оба seed, источники, split, параметры Adam, schedule,
+бюджеты, интервалы и необязательная arena. Подробная
+[спецификация параметров и восстановления](operator-job.md#offline_scratch).
+Источник должен владеть fresh self-play. Для Offline A/B найдите исходную
+lineage по provenance. Self-play выключен, вход 5×81 без коми, выборка uniform.
+Подготовка читает все выбранные learner shards и держит их в оперативной
+памяти. Учитывайте объём RAM и место для checkpoints. Production использует CUDA.
+Валидация проходит по всей validation, по минимуму суммы четырёх потерь
+выбирается checkpoint. Test оценивается только для выбранной модели по окончании.
+В примере единственная Arena сравнивает её с M313, 768 партий, 64 simulations,
+paired starts и color swap, судья Golden, коми 1.5, шум выключен, promotion нет.
+
 ## Offline A/B/C: готовый replay без единой self-play игры
 
-Offline — опция **только эксперимента**, не обычного обучения. Основная часть
+`offline_replay` — опция **только эксперимента**, не обычного обучения. Основная часть
 обязана иметь `training.iterations: 0`. `offline_replay` содержит ровно один
 зарегистрированный source checkpoint на iteration. Цепочка должна последовательно
 продолжать parent; разные поколения могут принадлежать разным lineage.
@@ -642,7 +680,7 @@ experiment state/report/arenas — в `experiments/<run_id>-ab-<test_id>/`.
 [training efficiency monitor](../diagnostics/training-efficiency-monitor.md);
 outputs пишите вне live run. Не профилируйте конкурентной GPU нагрузкой измеряемый job.
 
-В публичном parser нет команд `stop`, `restart`, `migrate`, `set-code-pin` или
+Для обычного training нет команд `stop`, `restart`, `migrate`, `set-code-pin` или
 `resume --force`. Не придумывайте их. Остановку/миграцию выполняйте только по
 явному запросу пользователя и существующей документированной процедуре конкретного
 runner. Изменение кода действующего run требует отдельного разрешения и worktree.
@@ -754,7 +792,7 @@ Telegram config сохраняется как стандартный `BLOCKED_CO
 маркера ломают contract test и блокируют новый запуск. Старые job продолжают
 исполняться на своём прежнем commit; новую инструкцию читайте вместе с этим pin.
 
-<!-- reviewed-interface-sha256: b6e6e1b79a5ac4772ce60a47585e00d2481e40fb4b392bb32faccd8f7c17ecba -->
+<!-- reviewed-interface-sha256: 6ece81332687abd44b8fde8713dbc935781111d031f18fcad941d2d2c20252e8 -->
 
 ## B64 bounded performance audit
 
