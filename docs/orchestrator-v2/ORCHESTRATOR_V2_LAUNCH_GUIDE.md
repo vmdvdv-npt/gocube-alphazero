@@ -40,7 +40,8 @@ job**, проверьте реальные артефакты и выполни�
 
 Публичный JSON имеет `schema: "gocube-operator-job-v1"`. Сейчас поддерживается
 **Torus9 5CH, komi 1.5**. Для продолжения нужна совместимая обученная модель с Adam state, включая
-завершённую адаптацию M137. Старые 6CH/adaptation checkpoints не являются
+завершённую адаптацию M137 или обученный `offline_scratch` с нулевым weight_decay.
+Старые 6CH и незавершённые adaptation checkpoints не являются
 допустимым родителем ordinary training. Checkpoint задаётся селектором
 `lineage/checkpoint_id`, а не путём, скриптом или командой. Resolver ищет единственный
 зарегистрированный checkpoint в `torus9/active` или `torus9/archive` и проверяет
@@ -208,6 +209,31 @@ lineage по provenance. Self-play выключен, вход 5×81 без ко�
 выбирается checkpoint. Test оценивается только для выбранной модели по окончании.
 В примере единственная Arena сравнивает её с M313, 768 партий, 64 simulations,
 paired starts и color swap, судья Golden, коми 1.5, шум выключен, promotion нет.
+
+### Из offline_scratch в обычный self-play
+
+Создайте новый обычный job с другим `run_id`. В `parent` укажите
+`<offline_run_id>/S<step>` из `report.json → best_checkpoint` или другой
+зарегистрированный обученный снимок этой линии. Например, для сохранённого
+шага 2000 из шаблона выше подойдёт
+`"parent": "torus9-offline-scratch-8x128-m250-m313-v1/S2000"`.
+Уберите секцию `offline_scratch`. Сеть 12×128 задаётся при обучении с нуля
+полями `blocks=12`, `hidden=128`. Продолжение автоматически читает их из весов и
+метаданных чекпоинта. Не задавайте их повторно в `training`.
+
+Проверьте новый файл через `production_entrypoint job FILE --check`.
+Проверка читает родительский снимок на CPU, сверяет архитектуру, граф, хеш,
+имена параметров, моменты и шаги Adam. Для перехода требуется `step > 0`,
+`weight_decay=0` и хотя бы две пригодные партии в первом шарде.
+`S0` служит для повторной инициализации offline.
+Счётчики Adam продолжаются с `step`. Online-счётчик начинается с нуля.
+Learning rate, batch и clipping задаёт новый job. Offline-расписание, replay
+и разбиение датасета остаются в исходной линии. Валидация формируется из
+нового self-play. Номер следующего M определяется поколением в графе плюс один.
+
+Для 13×13 и 19×19 доступен [контракт переноса и одиночной генерации](operator-job.md#перенос-на-другую-доску).
+Публичный `job` с автоматической Arena и судья Дао-ци остаются на Torus9.
+Для больших досок предстоит выбрать komi и подготовить профили Arena со стартовыми позициями.
 
 ## Offline A/B/C: готовый replay без единой self-play игры
 
@@ -883,7 +909,7 @@ Policy Surprise weight. This provenance does not change either sampler or Adam.
 маркера ломают contract test и блокируют новый запуск. Старые job продолжают
 исполняться на своём прежнем commit; новую инструкцию читайте вместе с этим pin.
 
-<!-- reviewed-interface-sha256: 9549a8181aa018295b8ded383082821515172fd9babbae9113e8d8b651c1255f -->
+<!-- reviewed-interface-sha256: 6d7e1703c703bf60c074b232a69998d69f26db2e5f692735b3b23aef136c3830 -->
 
 ## B64 bounded performance audit
 

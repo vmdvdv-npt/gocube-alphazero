@@ -9,6 +9,7 @@ the frozen 5×5 line.
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+from functools import partial
 import hashlib
 import importlib
 import json
@@ -24,6 +25,7 @@ torch = importlib.import_module("torch")
 nn = torch.nn
 F = importlib.import_module("torch.nn.functional")
 
+from .board_spec import BoardSpec, TORUS9
 from .arena_contract import SearchSettings
 from .neural import model_hash
 from .provenance import CodeIdentity, capture_code_identity, derive_seed, file_sha256, sha256_fingerprint
@@ -155,9 +157,9 @@ def write_jsonl(path: Path, rows: Sequence[object]) -> None:
     path.write_text("".join(json.dumps(_jsonable(row), sort_keys=True) + "\n" for row in rows), encoding="utf-8")
 
 
-def torus9_state_identity(state: GoldenState) -> dict[str, object]:
-    if state.topology.fingerprint != TORUS9_TOPOLOGY_FINGERPRINT:
-        raise ValueError("Torus 9×9 state identity received another topology")
+def torus9_state_identity(state: GoldenState, *, board: BoardSpec = TORUS9) -> dict[str, object]:
+    if state.topology.fingerprint != board.graph.fingerprint:
+        raise ValueError("Torus state identity received another topology")
     return {
         "stones": [int(stone) for stone in state.stones],
         "side_to_move": int(state.side_to_move),
@@ -176,20 +178,21 @@ def torus9_state_from_identity(
     identity: Mapping[str, object],
     *,
     expected_komi: float | None = None,
+    board: BoardSpec = TORUS9,
 ) -> GoldenState:
-    if identity.get("topology_id") != TORUS9_TOPOLOGY_ID or identity.get("topology_fingerprint") != TORUS9_TOPOLOGY_FINGERPRINT:
-        raise ValueError("Torus 9×9 state topology identity drift")
+    if identity.get("topology_id") != board.graph.topology_id or identity.get("topology_fingerprint") != board.graph.fingerprint:
+        raise ValueError("Torus state topology identity drift")
     komi = float(identity.get("komi", -1.0))
     if expected_komi is not None and komi != float(expected_komi):
-        raise ValueError("Torus 9×9 state komi identity drift")
-    if identity.get("rules_fingerprint") != rules_fingerprint_for(TORUS_9X9, komi):
-        raise ValueError("Torus 9×9 state rules/komi identity drift")
+        raise ValueError("Torus state komi identity drift")
+    if identity.get("rules_fingerprint") != rules_fingerprint_for(board.graph, komi):
+        raise ValueError("Torus state rules/komi identity drift")
     return GoldenState(
         stones=tuple(Stone(int(value)) for value in identity["stones"]),  # type: ignore[index]
         side_to_move=Stone(int(identity["side_to_move"])),  # type: ignore[arg-type]
         superko_history=tuple(tuple(int(value) for value in row) for row in identity["superko_history"]),  # type: ignore[index]
         consecutive_passes=int(identity["consecutive_passes"]),
-        topology=TORUS_9X9,
+        topology=board.graph,
         rules_id=str(identity["rules_id"]),
         rules_fingerprint=str(identity["rules_fingerprint"]),
         komi=komi,
@@ -269,9 +272,9 @@ def build_torus9_observation(state: GoldenState, *, legal_context: LegalActionCo
 
 
 class Torus9GraphMessageLayer(nn.Module):
-    def __init__(self, hidden: int) -> None:
+    def __init__(self, hidden: int, board: BoardSpec = TORUS9) -> None:
         super().__init__()
-        self.register_buffer("neighbors", torch.tensor(TORUS_9X9.adjacency, dtype=torch.long))
+        self.register_buffer("neighbors", torch.tensor(board.graph.adjacency, dtype=torch.long))
         self.self_linear = nn.Linear(hidden, hidden)
         self.neighbor_linear = nn.Linear(hidden, hidden)
 
@@ -281,10 +284,10 @@ class Torus9GraphMessageLayer(nn.Module):
 
 
 class Torus9GraphResidualBlock(nn.Module):
-    def __init__(self, hidden: int) -> None:
+    def __init__(self, hidden: int, board: BoardSpec = TORUS9) -> None:
         super().__init__()
         self.norm = nn.LayerNorm(hidden)
-        self.message = Torus9GraphMessageLayer(hidden)
+        self.message = Torus9GraphMessageLayer(hidden, board)
         self.output = nn.Linear(hidden, hidden)
 
     def forward(self, nodes: torch.Tensor) -> torch.Tensor:
@@ -292,7 +295,7 @@ class Torus9GraphResidualBlock(nn.Module):
 
 
 class Torus9GraphNet(nn.Module):
-    """Eight-hop Torus9 graph network with the policy boundary [81 points + PASS]."""
+    """Graph network with a shared point policy and a pooled PASS logit."""
 
     architecture_id = TORUS9_ARCHITECTURE_ID
 
@@ -302,21 +305,23 @@ class Torus9GraphNet(nn.Module):
         hidden: int = TORUS9_HIDDEN,
         blocks: int = TORUS9_BLOCKS,
         architecture_id: str | None = None,
+        board: BoardSpec = TORUS9,
     ) -> None:
         super().__init__()
         if hidden <= 0 or blocks <= 0:
             raise ValueError("Torus 9×9 hidden and blocks must be positive")
         self.architecture_id = architecture_id or TORUS9_ARCHITECTURE_ID
-        self.topology_id = TORUS9_TOPOLOGY_ID
-        self.topology_fingerprint = TORUS9_TOPOLOGY_FINGERPRINT
+        self.board = board
+        self.topology_id = board.graph.topology_id
+        self.topology_fingerprint = board.graph.fingerprint
         self.hidden = int(hidden)
         self.blocks_count = int(blocks)
         self.input_projection = nn.Linear(6, hidden)
-        self.blocks = nn.ModuleList(Torus9GraphResidualBlock(hidden) for _ in range(blocks))
+        self.blocks = nn.ModuleList(Torus9GraphResidualBlock(hidden, board) for _ in range(blocks))
         self.output_norm = nn.LayerNorm(hidden)
         self.point_policy = nn.Linear(hidden, 1)
         self.pass_policy = nn.Linear(hidden, 1)
-        self.value_head = nn.Sequential(nn.Linear(hidden, hidden), nn.ReLU(), nn.Linear(hidden, 3))
+        self.value_head = nn.Sequential(nn.Linear(hidden, hidden), nn.ReLU(), nn.Linear(hidden, board.wdl_classes))
 
     @property
     def architecture_config(self) -> dict[str, object]:
@@ -325,17 +330,17 @@ class Torus9GraphNet(nn.Module):
             "topology_id": self.topology_id,
             "topology_fingerprint": self.topology_fingerprint,
             "input_channels": 6,
-            "point_count": TORUS9_POINT_COUNT,
+            "point_count": self.board.point_count,
             "hidden": self.hidden,
             "blocks": self.blocks_count,
-            "heads": {"policy": [TORUS9_ACTION_COUNT], "value": [3]},
+            "heads": {"policy": [self.board.action_count], "value": [3]},
         }
 
     def encode(self, observation: torch.Tensor) -> torch.Tensor:
         if observation.ndim == 2:
             observation = observation.unsqueeze(0)
-        if tuple(observation.shape[1:]) != (6, TORUS9_POINT_COUNT):
-            raise ValueError("Torus 9×9 network expects [batch,6,81]")
+        if tuple(observation.shape[1:]) != (6, self.board.point_count):
+            raise ValueError("Legacy network expects [batch,6,points]")
         nodes = self.input_projection(observation.transpose(1, 2))
         for block in self.blocks:
             nodes = block(nodes)
@@ -343,8 +348,8 @@ class Torus9GraphNet(nn.Module):
 
     def policy_value_from_nodes(self, nodes: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Apply the policy/WDL heads to an already encoded node tensor."""
-        if nodes.ndim != 3 or nodes.shape[1:] != (TORUS9_POINT_COUNT, self.hidden):
-            raise ValueError("Torus 9×9 encoded nodes must have shape [batch,81,hidden]")
+        if nodes.ndim != 3 or nodes.shape[1:] != (self.board.point_count, self.hidden):
+            raise ValueError("Encoded nodes must have shape [batch,points,hidden]")
         policy = torch.cat((self.point_policy(nodes).squeeze(-1), self.pass_policy(nodes.mean(dim=1))), dim=1)
         return policy, self.value_head(nodes.mean(dim=1))
 
@@ -364,12 +369,13 @@ class Torus9OwnershipGraphNet(Torus9GraphNet):
     weight used by the Golden auxiliary experiment.
     """
 
-    def __init__(self, *, hidden: int = TORUS9_HIDDEN, blocks: int = TORUS9_BLOCKS) -> None:
-        super().__init__(hidden=hidden, blocks=blocks)
+    def __init__(self, *, hidden: int = TORUS9_HIDDEN, blocks: int = TORUS9_BLOCKS,
+                 board: BoardSpec = TORUS9) -> None:
+        super().__init__(hidden=hidden, blocks=blocks, board=board)
         self.ownership_head = nn.Sequential(
             nn.Linear(hidden, hidden),
             nn.ReLU(),
-            nn.Linear(hidden, 3),
+            nn.Linear(hidden, board.ownership_classes),
         )
 
     @property
@@ -377,9 +383,9 @@ class Torus9OwnershipGraphNet(Torus9GraphNet):
         config = super().architecture_config
         config["auxiliary_variant"] = "wdl+ownership"
         config["heads"] = {
-            "policy": [TORUS9_ACTION_COUNT],
+            "policy": [self.board.action_count],
             "value": [3],
-            "ownership": [TORUS9_POINT_COUNT, 3],
+            "ownership": [self.board.point_count, 3],
         }
         return config
 
@@ -396,8 +402,9 @@ class Torus9OwnershipScoreGraphNet(Torus9OwnershipGraphNet):
     change PUCT, self-play policy targets, or Arena inference semantics.
     """
 
-    def __init__(self, *, hidden: int = TORUS9_HIDDEN, blocks: int = TORUS9_BLOCKS) -> None:
-        super().__init__(hidden=hidden, blocks=blocks)
+    def __init__(self, *, hidden: int = TORUS9_HIDDEN, blocks: int = TORUS9_BLOCKS,
+                 board: BoardSpec = TORUS9) -> None:
+        super().__init__(hidden=hidden, blocks=blocks, board=board)
         self.score_head = nn.Sequential(
             nn.Linear(hidden, hidden),
             nn.ReLU(),
@@ -408,12 +415,7 @@ class Torus9OwnershipScoreGraphNet(Torus9OwnershipGraphNet):
     def architecture_config(self) -> dict[str, object]:
         config = super().architecture_config
         config["auxiliary_variant"] = "wdl+ownership+score"
-        config["heads"] = {
-            "policy": [TORUS9_ACTION_COUNT],
-            "value": [3],
-            "ownership": [TORUS9_POINT_COUNT, 3],
-            "score": [1],
-        }
+        config["heads"] = self.board.heads
         return config
 
     def forward_auxiliary(self, observation: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -600,7 +602,7 @@ class Torus9RootNoiseEvaluator:
         policy = apply_root_dirichlet_noise(
             tuple(float(value) for value in base.policy),
             legal_context.actions,
-            action_index=_action_index,
+            action_index=partial(GoldenSearchAdapter().action_index, state),
             epsilon=0.25,
             alpha=self.alpha,
             generator=self.generator,
@@ -661,7 +663,7 @@ class Torus9SelfPlayPosition:
     search_simulations: int | None = None  # Historical records have no cap metadata.
     training_eligible: bool = True
 
-    def validate(self, expected_model_hash: str | None = None) -> None:
+    def validate(self, expected_model_hash: str | None = None, *, board: BoardSpec = TORUS9) -> None:
         if self.search_mode not in ('fixed', 'full', 'cheap'):
             raise ValueError('Invalid Torus9 position search mode')
         if type(self.training_eligible) is not bool or self.training_eligible != (self.search_mode != 'cheap'):
@@ -670,18 +672,18 @@ class Torus9SelfPlayPosition:
             raise ValueError('Invalid Torus9 position simulation cap')
         if self.search_mode != 'fixed' and self.search_simulations is None:
             raise ValueError('PCR position requires explicit simulation cap')
-        state = torus9_state_from_identity(self.state)
+        state = torus9_state_from_identity(self.state, board=board)
         if self.side_to_move != state.side_to_move.name or self.ply <= 0:
             raise ValueError("Torus 9×9 self-play position provenance drift")
         context = prepare_legal_actions(state)
-        if len(self.root_visits) != TORUS9_ACTION_COUNT or len(self.pi) != TORUS9_ACTION_COUNT:
+        if len(self.root_visits) != board.action_count or len(self.pi) != board.action_count:
             raise ValueError("Torus 9×9 self-play target shape drift")
         if sum(self.root_visits) <= 0 or not math.isclose(sum(self.pi), 1.0, abs_tol=1e-6):
             raise ValueError("Torus 9×9 policy target is not normalized")
         for index, value in enumerate(self.pi):
             if not math.isfinite(float(value)) or value < 0.0:
                 raise ValueError("Torus 9×9 policy target is invalid")
-            action = PASS if index == TORUS9_PASS_INDEX else index
+            action = PASS if index == board.point_count else index
             if action not in context.actions and value != 0.0:
                 raise ValueError("Illegal Torus 9×9 policy target is non-zero")
         if self.selected_action not in context.actions:
@@ -716,8 +718,10 @@ class Torus9SelfPlayGameRecord:
     referee: dict[str, object] | None = None
     formal_area: tuple[int, ...] | None = None
 
-    def validate(self) -> None:
-        if self.profile_id != TORUS9_CURRENT_PROFILE_ID or self.selfplay_contract_id != TORUS9_CURRENT_SELFPLAY_CONTRACT_ID:
+    def validate(self, *, board: BoardSpec = TORUS9) -> None:
+        if board != TORUS9 and (self.referee is not None or self.profile_fingerprint != board.target_fingerprint()):
+            raise ValueError("Self-play board or referee mismatch")
+        if self.profile_id != profile_id_for(board) or self.selfplay_contract_id != search_id_for(board):
             raise ValueError("Torus 9×9 self-play contract identity drift")
         if self.technical_termination is None and self.formal_result not in ("BLACK", "WHITE", "DRAW"):
             raise ValueError("Formal Torus 9×9 game lacks a result")
@@ -735,13 +739,21 @@ class Torus9SelfPlayGameRecord:
         if self.formal_area is not None and (self.referee is None or self.formal_result is None):
             raise ValueError("Formal ownership requires a scored game with a pinned referee")
         for position in self.positions:
-            position.validate(expected_model_hash=self.model_hash)
+            position.validate(expected_model_hash=self.model_hash, board=board)
 
     def to_dict(self) -> dict[str, object]:
         payload = asdict(self)
         if self.referee is None:
             del payload["referee"], payload["formal_area"]
         return _jsonable(payload)  # type: ignore[return-value]
+
+
+def profile_id_for(board: BoardSpec):
+    return TORUS9_CURRENT_PROFILE_ID if board == TORUS9 else f"gocube-{board.name}-5ch-v1"
+
+
+def search_id_for(board: BoardSpec):
+    return TORUS9_CURRENT_SELFPLAY_CONTRACT_ID if board == TORUS9 else f"{board.name}-5ch-search-v1"
 
 
 def torus9_z_target(winner: str, side_to_move: str | Stone) -> tuple[float, float, float]:

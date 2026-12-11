@@ -6,6 +6,7 @@ engine owns only execution; retired training paths are not used here.
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
+from functools import partial
 import math
 import time
 from typing import Any, Mapping, MutableMapping, Sequence
@@ -32,6 +33,7 @@ from .selfplay_engine import (
     run_cooperative_selfplay,
 )
 from .selfplay_policy import sample_action_from_search_result
+from .board_spec import BoardSpec, TORUS9
 from .torus9_contract import (
     TORUS9_ACTION_COUNT,
     TORUS9_ALLOWED_KOMI,
@@ -68,6 +70,7 @@ class Torus9SelfPlayWorkerContext:
     expected_model_hash: str
     referee: dict[str, object] | None = None
     daoqi_oracle: str | None = field(default=None, compare=False)
+    board: BoardSpec = TORUS9
 
 
 def _write_torus9_shared_observation(payload: object, destination: Any) -> None:
@@ -78,10 +81,10 @@ def _write_torus9_shared_observation(payload: object, destination: Any) -> None:
     _t9.build_torus9_observation_into(state, destination, legal_context=legal_context)
 
 
-def _decode_torus9_shared_output(policy: Any, wdl: Any) -> Evaluation:
+def _decode_torus9_shared_output(policy: Any, wdl: Any, *, board: BoardSpec = TORUS9) -> Evaluation:
     policy_values = tuple(float(value) for value in policy.tolist())
     wdl_values = tuple(float(value) for value in wdl.tolist())
-    if len(policy_values) != TORUS9_ACTION_COUNT or len(wdl_values) != 3:
+    if len(policy_values) != board.action_count or len(wdl_values) != board.wdl_classes:
         raise InferenceTransportError("Torus9 shared output head shape drift")
     if any(not math.isfinite(value) or value < 0.0 for value in policy_values + wdl_values):
         raise InferenceTransportError("Torus9 shared output contains invalid probabilities")
@@ -102,8 +105,8 @@ class _Torus9CooperativeGame:
         self.game_id = str(game_id)
         self.game_seed = derive_seed(context.master_seed, context.run_id, self.game_id, "game")
         self.rng = __import__("random").Random(self.game_seed)
-        self.state = _t9.initial_state(topology=_t9.TORUS_9X9, komi=context.contract.komi)
-        self.start_state = _t9.torus9_state_identity(self.state)
+        self.state = _t9.initial_state(topology=context.board.graph, komi=context.contract.komi)
+        self.start_state = _t9.torus9_state_identity(self.state, board=self.context.board)
         self.positions: list[_t9.Torus9SelfPlayPosition] = []
         self.trace: list[int | str] = []
         self.formal: str | None = None
@@ -144,7 +147,7 @@ class _Torus9CooperativeGame:
             referee=self.context.referee,
             formal_area=getattr(self, "formal_area", None),
         )
-        record.validate()
+        record.validate(board=self.context.board)
         return record
 
     def _start_search(self) -> None:
@@ -183,7 +186,7 @@ class _Torus9CooperativeGame:
                         return GameSuspended(self)
                     if len(self.trace) >= self.context.contract.watchdog:
                         self.technical = "TRUNCATED_MOVE_LIMIT"
-                        self.error = "Torus 9×9 self-play watchdog reached 500 actions"
+                        self.error = f"{self.context.board.name} self-play watchdog reached {self.context.contract.watchdog} actions"
                         return GameFinished(self._finish())
                     self._start_search()
                 step = self._session.advance()
@@ -198,11 +201,11 @@ class _Torus9CooperativeGame:
                     step,
                     temperature=1.0 if ply <= self.context.contract.temperature_until_ply else self.context.contract.temperature_after,
                     rng=self.rng,
-                    action_index=_t9._action_index,
+                    action_index=partial(_t9.GoldenSearchAdapter().action_index, self.state),
                 )
                 self.positions.append(_t9.Torus9SelfPlayPosition(
                     ply=ply,
-                    state=_t9.torus9_state_identity(self.state),
+                    state=_t9.torus9_state_identity(self.state, board=self.context.board),
                     side_to_move=self.state.side_to_move.name,
                     root_visits=tuple(int(value) for value in step.root_visits),
                     pi=tuple(float(value) for value in step.pi),

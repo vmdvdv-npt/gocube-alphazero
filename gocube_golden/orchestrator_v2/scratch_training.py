@@ -14,9 +14,10 @@ from ..notifications import operator_event
 from ..ordinary_adam import OrdinaryAdam
 from ..process_supervision import atomic_write_json, read_json
 from ..provenance import file_sha256, sha256_fingerprint
-from ..torus9_adaptation import FINGERPRINT, save_torch
+from ..torus9_adaptation import save_torch
 from ..torus9_five_channel_training import OrdinaryTrainer
-from ..torus9_m137_5ch import ScratchGraphNet
+from ..model_factory import model_metadata, new_model, restore_model
+from ..board_spec import TORUS9
 from .execution_permit import require_engine_execution
 from .pause import sync_directory
 from .scratch_data import immutable_json, prepare
@@ -34,7 +35,7 @@ def notify(sink, root, kind, key, **payload):
 class ScratchTrainer(OrdinaryTrainer):
     """Keep the ordinary sampler, four losses, gradient and Adam clock checks."""
 
-    def __init__(self, cfg, device, *, initial=None):
+    def __init__(self, cfg, device, *, initial=None, board=TORUS9):
         self.batch_size = cfg["batch_size"]
         self.gradient_clip = cfg["gradient_clip"]
         self.seed = cfg["training_seed"]
@@ -42,7 +43,7 @@ class ScratchTrainer(OrdinaryTrainer):
         self.sampling_telemetry = None
         with torch.random.fork_rng(devices=[]):
             torch.random.default_generator.manual_seed(cfg["initialization_seed"])
-            self.model = ScratchGraphNet(hidden=cfg["hidden"], blocks=cfg["blocks"])
+            self.model = new_model(hidden=cfg["hidden"], blocks=cfg["blocks"], board=board)
         if initial is not None:
             raw = torch.load(initial, map_location="cpu", weights_only=True)
             meta = raw["metadata"]
@@ -50,9 +51,7 @@ class ScratchTrainer(OrdinaryTrainer):
                     or meta["initialization_seed"] != cfg["initialization_seed"]
                     or meta["model_hash"] != model_hash(self.model)):
                 raise ValueError("not the requested random initialization")
-            self.model.load_state_dict(raw["model_state_dict"])
-            if model_hash(self.model) != meta["model_hash"]:
-                raise ValueError("initial model hash mismatch")
+            restore_model(self.model, raw)
         self.model.to(device)
         self.update = 0
         self.clock_origin = {name: 0 for name, _ in self.model.named_parameters()}
@@ -73,9 +72,7 @@ class ScratchTrainer(OrdinaryTrainer):
         if (identity != meta["identity"] or self.model.architecture_config != meta["architecture_config"]
                 or raw["sampler"] != [self.seed, meta["optimizer_step"] + 1]):
             raise ValueError("scratch checkpoint identity mismatch")
-        self.model.load_state_dict(raw["model_state_dict"], strict=True)
-        if model_hash(self.model) != meta["model_hash"]:
-            raise ValueError("scratch checkpoint weight hash mismatch")
+        restore_model(self.model, raw)
         self.optimizer.load_state_dict(raw["optimizer_state_dict"])
         self.update = meta["optimizer_step"]
         self.learning_rate = meta["learning_rate"]
@@ -207,10 +204,9 @@ class Checkpoints:
         step = trainer.update
         label = f"S{step}"
         model = trainer.model
-        meta = {"architecture_id": model.architecture_id, "architecture_config": model.architecture_config,
-                "observation_shape": [5, 81], "komi": 1.5, "target_fingerprint": FINGERPRINT,
+        meta = {**model_metadata(model),
                 "initialization_seed": self.cfg["initialization_seed"], "identity": self.identity,
-                "optimizer_step": step, "learning_rate": trainer.learning_rate, "model_hash": model_hash(model)}
+                "optimizer_step": step, "learning_rate": trainer.learning_rate}
         save_torch(self.staged, {"metadata": meta, "model_state_dict": model.state_dict(),
                    "optimizer_state_dict": trainer.optimizer.state_dict(), "progress": progress,
                    "sampler": [trainer.seed, step + 1], "python_rng": random.getstate(),

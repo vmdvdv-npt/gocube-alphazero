@@ -12,6 +12,7 @@ from typing import Mapping
 
 import torch
 
+from .board_spec import BoardSpec, TORUS9
 from .neural import model_hash
 from .provenance import file_sha256
 from .rules import LegalActionContext, prepare_legal_actions
@@ -74,8 +75,8 @@ class Torus9M137FiveChannelGraphNet(Torus9CurrentGraphNet):
     def encode(self, observation: torch.Tensor) -> torch.Tensor:
         if observation.ndim == 2:
             observation = observation.unsqueeze(0)
-        if tuple(observation.shape[1:]) != (5, TORUS9_POINT_COUNT):
-            raise ValueError("M137-derived Torus9 network expects [batch,5,81]")
+        if observation.ndim != 3 or tuple(observation.shape[1:]) != self.board.observation_shape:
+            raise ValueError(f"Expected batched observations of shape {self.board.observation_shape}")
         nodes = self.project_input(observation)
         for block in self.blocks:
             nodes = block(nodes)
@@ -86,8 +87,8 @@ class Torus9M137FiveChannelGraphNet(Torus9CurrentGraphNet):
 
         if observation.ndim == 2:
             observation = observation.unsqueeze(0)
-        if tuple(observation.shape[1:]) != (5, TORUS9_POINT_COUNT):
-            raise ValueError("M137-derived Torus9 network expects [batch,5,81]")
+        if observation.ndim != 3 or tuple(observation.shape[1:]) != self.board.observation_shape:
+            raise ValueError(f"Expected batched observations of shape {self.board.observation_shape}")
         # Keep stored parameters and returned activations in FP32, but use
         # FP64 accumulation for this inference-only folded affine boundary.
         # This removes backend-dependent width/order rounding from the 6->5
@@ -101,17 +102,18 @@ class Torus9M137FiveChannelGraphNet(Torus9CurrentGraphNet):
 
 
 SCRATCH_ARCHITECTURE_ID = "GoldenGraphNetV2-Torus9-5CH"
+BOARD_ARCHITECTURE_ID = "GoldenGraphNetV2-Torus-5CH"
 
 
 class ScratchGraphNet(Torus9OwnershipScoreGraphNet):
     """The same 5CH trunk and four heads, with no M137 conversion provenance."""
 
-    def __init__(self, *, hidden: int, blocks: int):
+    def __init__(self, *, hidden: int, blocks: int, board: BoardSpec = TORUS9):
         if type(hidden) is not int or type(blocks) is not int:
             raise ValueError("Torus9 width and depth must be integers")
-        super().__init__(hidden=hidden, blocks=blocks)
-        self.architecture_id = SCRATCH_ARCHITECTURE_ID
-        self.input_projection = torch.nn.Linear(5, hidden)
+        super().__init__(hidden=hidden, blocks=blocks, board=board)
+        self.architecture_id = SCRATCH_ARCHITECTURE_ID if board == TORUS9 else BOARD_ARCHITECTURE_ID
+        self.input_projection = torch.nn.Linear(board.input_channels, hidden)
 
     encode = Torus9M137FiveChannelGraphNet.encode
     project_input = Torus9M137FiveChannelGraphNet.project_input
@@ -119,19 +121,16 @@ class ScratchGraphNet(Torus9OwnershipScoreGraphNet):
 
     @property
     def architecture_config(self):
-        from .torus9_adaptation import FINGERPRINT
-        return {**super().architecture_config, "input_channels": 5,
-                "explicit_symmetry_augmentation": False, "training_contract": FINGERPRINT,
+        return {**super().architecture_config, "input_channels": self.board.input_channels,
+                "explicit_symmetry_augmentation": False, "training_contract": self.board.target_fingerprint(),
                 "training_ready": True}
 
     @classmethod
     def from_metadata(cls, meta):
-        config = meta["architecture_config"]
-        model = cls(hidden=config["hidden"], blocks=config["blocks"])
-        if (config != model.architecture_config or meta["architecture_id"] != model.architecture_id
-                or meta["observation_shape"] != [5, 81] or meta["komi"] != 1.5
-                or meta["target_fingerprint"] != config["training_contract"]):
-            raise ValueError("incompatible scratch checkpoint metadata")
+        from .model_factory import model_from_metadata
+        model = model_from_metadata(meta)
+        if not isinstance(model, cls):
+            raise ValueError("Expected scratch architecture")
         return model
 
 
@@ -146,17 +145,24 @@ def build_m137_five_channel_observation(
         raise ValueError("Terminal Torus9 states must never be observed")
     if state.topology.fingerprint != TORUS9_TOPOLOGY_FINGERPRINT:
         raise ValueError("M137-derived observation requires canonical Torus9")
+    return build_five_channel_observation(state, TORUS9, legal_context=legal_context)
+
+
+def build_five_channel_observation(state: GoldenState, board: BoardSpec, *, legal_context=None):
+    """Komi is a referee setting and never appears in these five planes."""
+    if state.is_terminal or state.topology.fingerprint != board.graph.fingerprint:
+        raise ValueError("Expected a nonterminal state on the selected board")
     context = legal_context if legal_context is not None else prepare_legal_actions(state)
     context.assert_compatible(state)
     own = state.side_to_move
     other = WHITE if own == BLACK else BLACK
-    observation = torch.zeros((5, TORUS9_POINT_COUNT), dtype=torch.float32)
+    observation = torch.zeros(board.observation_shape, dtype=torch.float32)
     for point, stone in enumerate(state.stones):
         observation[0, point] = float(stone == own)
         observation[1, point] = float(stone == other)
     observation[2].fill_(1.0 if own == BLACK else -1.0)
     observation[3].fill_(1.0 if state.consecutive_passes == 1 else 0.0)
-    observation[4].copy_(torch.tensor(context.action_mask[:TORUS9_POINT_COUNT], dtype=torch.float32))
+    observation[4].copy_(torch.tensor(context.action_mask[:board.point_count], dtype=torch.float32))
     return observation
 
 
@@ -263,11 +269,11 @@ def save_converted_checkpoint(
 
 
 class Torus9M137FiveChannelEvaluator:
-    """Inference boundary for the M137-derived model."""
+    """Five-channel inference boundary, including legacy M137 conversions."""
 
     def __init__(
         self,
-        model: Torus9M137FiveChannelGraphNet,
+        model: Torus9M137FiveChannelGraphNet | ScratchGraphNet,
         *,
         device: str | torch.device = "cpu",
     ) -> None:
@@ -285,7 +291,7 @@ class Torus9M137FiveChannelEvaluator:
     ) -> Evaluation:
         context = legal_context if legal_context is not None else prepare_legal_actions(state)
         context.assert_compatible(state)
-        observation = build_m137_five_channel_observation(state, legal_context=context).to(self.device)
+        observation = build_five_channel_observation(state, self.model.board, legal_context=context).to(self.device)
         with torch.inference_mode():
             policy_logits, value_logits = self.model(observation.unsqueeze(0))
             policy = torch.softmax(policy_logits[0], dim=0)
@@ -293,14 +299,18 @@ class Torus9M137FiveChannelEvaluator:
         self.nn_evaluations += 1
         policy_values = tuple(float(value) for value in policy.detach().cpu())
         wdl_values = tuple(float(value) for value in wdl.detach().cpu())
-        if len(policy_values) != TORUS9_ACTION_COUNT or len(wdl_values) != 3:
-            raise SearchError("M137-derived Torus 9×9 neural head shape drift")
+        if len(policy_values) != self.model.board.action_count or len(wdl_values) != self.model.board.wdl_classes:
+            raise SearchError("Five-channel neural head shape drift")
         if any(not math.isfinite(value) or value < 0.0 for value in policy_values + wdl_values):
-            raise SearchError("M137-derived Torus 9×9 neural output is non-finite")
+            raise SearchError("Five-channel neural output is non-finite")
         return Evaluation(policy=policy_values, wdl=wdl_values)
 
 
 __all__ = [
+    "BOARD_ARCHITECTURE_ID",
+    "SCRATCH_ARCHITECTURE_ID",
+    "ScratchGraphNet",
+    "build_five_channel_observation",
     "M137_FIVE_CHANNEL_ARCHITECTURE_ID",
     "M137_FIVE_CHANNEL_CHANNELS",
     "M137_FIVE_CHANNEL_FORMULA",

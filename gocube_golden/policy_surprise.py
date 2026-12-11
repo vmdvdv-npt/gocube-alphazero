@@ -7,9 +7,10 @@ from pathlib import Path
 
 import torch
 
-from .neural import model_hash
+from .model_factory import load_model
+from .board_spec import TORUS9
 from .provenance import file_sha256, sha256_fingerprint
-from .torus9_adaptation import AdaptationModel, FINGERPRINT, validate_game
+from .torus9_adaptation import FINGERPRINT, validate_game
 
 ALGORITHM = 'historical-actor-legal-kl-frequency-v1'
 
@@ -144,9 +145,8 @@ def build_cache(spec, root, *, device, progress=None):
         if file_sha256(source['path']) != source['checkpoint']['sha256']:
             raise ValueError('Historical actor checkpoint SHA mismatch')
         raw = torch.load(source['path'], map_location='cpu', weights_only=False)
-        model = AdaptationModel().to(device)
-        model.load_state_dict(raw['model_state_dict'], strict=True)
-        if model_hash(model) != actor or raw['metadata']['model_hash'] != actor:
+        model = load_model(raw, device=device, expected_board=TORUS9)
+        if raw['metadata']['model_hash'] != actor:
             raise ValueError('Historical actor network hash mismatch')
         model.eval()
         with torch.inference_mode():

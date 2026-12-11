@@ -402,6 +402,48 @@ lineage целиком через rename в archive (ARCHIVED). Перед во�
 обязательны проверка внешних зависимостей и запись DISCARDED с датой,
 причиной, полезными результатами и PR/commit в `docs/experiments/discarded/`.
 
+### Продолжение scratch через parent
+
+Для обычного online job укажите `parent` в формате `lineage/S<step>`.
+Используйте положительный шаг и отдельный run_id. Выбирайте модель по
+`report.json → best_checkpoint`. Перед запуском выполните
+`production_entrypoint job FILE --check`. Родитель остаётся неизменным.
+Новый job наследует `training_seed`, betas, eps, оба момента и локальные
+шаги каждой именованной группы Adam. Поддерживается `weight_decay=0`.
+Например, после `S2000` первый online update равен 1, шаг Adam равен 2001.
+Шаги продолжения хранятся как `clock_origin[name] + ordinary_update`.
+Веса, порядок параметров и формат четырёх выходов задаёт checkpoint.
+Self-play собирает свежие train и validation, без чтения offline split.
+
+### Перенос на другую доску
+
+`gocube_golden.board_spec.BoardSpec` задаёт ширину, высоту, топологию torus,
+пять каналов без komi, числовое komi и версию нормализации
+`points-plus-half-v1`. Для N точек вход имеет форму [5,N], индекс PASS равен N,
+policy имеет N+1 логитов, WDL — три, ownership — [N,3] с классами свой,
+чужой, нейтральный. Replay хранит индексы классов [N]. Цель score равна
+разнице очков с позиции игрока, делённой на N+0.5. Обратное преобразование
+применяется к MAE. Для исторического Torus9 сохраняются 81.5, хеши моделей,
+контракт replay и правило преобразования M137.
+
+`model_factory.load_model` строго восстанавливает исходную архитектуру.
+Для явного переноса весов используйте `transfer_model(source, board)`.
+Для переноса вместе с Adam у `OrdinaryTrainer` предусмотрен `transfer_to=board`.
+Новая сеть получает все обучаемые параметры, таблицы соседей строятся по
+целевому графу. При смене размера используйте новую линию с исходным
+чекпоинтом на целевой доске, пустыми `replay_buckets` и `validation_buckets`.
+Не связывайте узлы разных топологий отношением parent в графе.
+
+На уровне V2 `GenerationRunner` поддерживает `torus13` и `torus19` для
+одиночной генерации Golden с уже подготовленным родителем на той же доске.
+В `EffectiveConfig.compatibility` передаются `board_spec=asdict(board)`,
+`input_channels=5`, `target_fingerprint=board.target_fingerprint()`.
+Топология должна совпадать с `board.name`, а `self_play.komi` с `board.komi`.
+Смена размера через обычный селектор parent, публикация исходного узла
+новой топологии, публичный continuous job и Arena для больших досок пока
+не поддержаны. Тестовые значения komi не являются рекомендациями для обучения.
+См. [синтетическую проверку переноса и генерации](../../tests/test_five_channel_boards.py).
+
 ## Learning curve on frozen historical replay
 
 The exclusive opt-in `learning_curve` section routes through the same `job`

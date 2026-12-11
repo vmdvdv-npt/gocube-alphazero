@@ -19,6 +19,7 @@ from ..artifact_graph import CheckpointNode, EffectiveConfig
 from ..artifact_resolver import ArtifactResolver
 from ..provenance import file_sha256
 from ..torus9_pcr import resolve_search_mode
+from ..torus9_m137_5ch import SCRATCH_ARCHITECTURE_ID
 from ..torus9_five_channel_training import SCHEMA as DRIVER, validate_config
 from .continuous_training import ContinuousTrainingConfig
 from .experiment_plan import ExperimentConfig
@@ -493,27 +494,50 @@ def _base_config(parent, *, historical_replay=True):
     if effective.extensions.get("training_driver") == DRIVER:
         config = effective.to_dict()
         # Offline replay is an experiment input, never an inherited training mode.
-        for key in ("offline_ab_replay", "policy_surprise_spec", "policy_surprise_cache", "replay_budget"):
+        for key in ("scratch_parent", "offline_ab_replay", "policy_surprise_spec", "policy_surprise_cache", "replay_budget"):
             config["extensions"].pop(key, None)
         config["replay"].pop("sampling", None)
         return config
     root = parent.owner_root
     metadata_path = parent.path.with_suffix(".metadata.json")
     meta = json.loads(metadata_path.read_text())
-    if (
-        meta.get("adaptation_update") != 2400
-        or meta.get("observation_shape") != [5, 81]
-        or meta.get("komi") != 1.5
-        or meta.get("artifact_sha256") != parent.ref.sha256
-    ):
-        raise ValueError("Parent must be a completed komi=1.5 5CH adaptation or ordinary checkpoint")
-    replay_fields = _adaptation_replay(root, meta) if historical_replay else {}
+    scratch = effective.extensions.get("training_driver") == "offline_scratch"
+    if scratch:
+        from ..torus9_five_channel_training import OrdinaryTrainer
+        step = meta.get("optimizer_step")
+        if (type(step) is not int or step <= 0 or parent.ref.checkpoint_id != f"S{step}"
+                or meta.get("artifact_sha256") != parent.ref.sha256
+                or meta.get("architecture_id") != SCRATCH_ARCHITECTURE_ID
+                or meta.get("architecture_config") != effective.to_dict()["compatibility"]
+                or meta.get("identity") != effective.to_dict()["replay"]):
+            raise ValueError("Expected a registered trained scratch checkpoint (S > 0)")
+        seed = effective.training["training_seed"]
+        # Check the actual weights, named Adam state and all clocks during --check.
+        learner = OrdinaryTrainer(parent.path, seed=seed, learning_rate=meta["learning_rate"])
+        if meta != {**learner.parent_metadata, "artifact_sha256": parent.ref.sha256}:
+            raise ValueError("Scratch checkpoint differs from registered metadata")
+        adam = effective.training["adam"]
+        if any(tuple(group["betas"]) != (adam["beta1"], adam["beta2"]) or group["eps"] != adam["eps"]
+               for group in learner.optimizer.param_groups):
+            raise ValueError("Scratch Adam differs from registered training config")
+        replay_fields = {"validation_buckets": []}
+    else:
+        if (
+            meta.get("adaptation_update") != 2400
+            or meta.get("observation_shape") != [5, 81]
+            or meta.get("komi") != 1.5
+            or meta.get("artifact_sha256") != parent.ref.sha256
+        ):
+            raise ValueError("Parent must be a completed komi=1.5 5CH adaptation or ordinary checkpoint")
+        replay_fields = _adaptation_replay(root, meta) if historical_replay else {}
+        seed = int(json.loads((root / "config.json").read_text())["seed"])
     return EffectiveConfig(
         topology="torus9",
         compatibility={
             "input_channels": 5,
             "observation_shape": [5, 81],
             "architecture_id": meta["architecture_id"],
+            **({"board_spec": meta["board_spec"]} if "board_spec" in meta else {}),
             "target_fingerprint": meta["target_fingerprint"],
         },
         self_play={"komi": 1.5},
@@ -531,14 +555,12 @@ def _base_config(parent, *, historical_replay=True):
             "active_games_per_worker": 4,
             "inference_batch_cap": 64,
             "inference_batch_wait_ms": 1.0,
-            "training_master_seed": int(
-                json.loads((root / "config.json").read_text())["seed"]
-            ),
+            "training_master_seed": seed,
             "selfplay_master_seed": 2026092901,
         },
         extensions={
             "training_driver": DRIVER,
-            "adaptation_parent": parent.ref.to_dict(),
+            **({"scratch_parent": parent.ref.to_dict()} if scratch else {"adaptation_parent": parent.ref.to_dict()}),
             **replay_fields,
         },
     ).to_dict()
@@ -611,6 +633,8 @@ def _effective(base, training, arena, self_play=None, offline=None, *, daoqi):
         "gating": False,
         **({"tree_reuse": arena["tree_reuse"]} if "tree_reuse" in arena else {}),
     }
+    if "scratch_parent" in cfg["extensions"] and (offline is not None or training["games_per_iteration"] < 2):
+        raise ValueError("Starting from scratch requires at least two fresh self-play games")
     if offline is not None:
         cfg["extensions"]["offline_ab_replay"] = offline
     if daoqi and offline is None:
@@ -954,7 +978,8 @@ def compile_job(value, *, runs_root=None, resolver=None, default_daoqi=True, exe
         step = _arena_step(job, item, candidate, reference, previous,
                            daoqi=default_daoqi, execution_commit=execution_commit)
         if not isinstance(reference, DaoqiPlayer) and (
-                reference.effective_config.config.extensions.get("training_driver") == "offline_scratch"):
+                reference.effective_config.config.extensions.get("training_driver") == "offline_scratch"
+                or reference.effective_config.config.compatibility.get("architecture_id") == SCRATCH_ARCHITECTURE_ID):
             # A historical candidate's runtime predates scratch metadata.
             step["config"]["execution_code_commit"] = execution_commit or resolve_execution_commit(Path(__file__).resolve().parents[2], "HEAD")
         steps.append(step)

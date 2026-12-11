@@ -1,9 +1,8 @@
 """Ordinary 5CH generations behind the existing V2 production boundary.
 
-The adaptation checkpoint is an immutable parent. Named Adam states (including
-unequal per-parameter clocks) survive the transition; all parameters now train
-at the run LR, without the adaptation anchor penalty. Replay contains only the
-komi=1.5 target contract and retains whole-generation buckets.
+An immutable adaptation, scratch or ordinary checkpoint supplies the network
+and named Adam states. Per-parameter clocks survive the transition. Replay
+retains whole-generation buckets with the selected board and referee contract.
 """
 from __future__ import annotations
 
@@ -21,6 +20,9 @@ import time
 
 import torch
 from .ordinary_adam import OrdinaryAdam
+from .board_spec import BoardSpec, TORUS9
+from .model_factory import load_model, model_metadata, transfer_model
+from .torus9_m137_5ch import ScratchGraphNet
 
 from .training_profile import span, measured, sampled, transfer
 
@@ -29,7 +31,7 @@ from .neural import model_hash
 from .process_supervision import atomic_write_json, atomic_write_text
 from .provenance import file_sha256
 from .torus9_adaptation import (
-    AdaptationModel, AdaptationTrainer, FINGERPRINT, activation,
+    AdaptationTrainer, FINGERPRINT, activation,
     game_targets, save_torch, selfplay, target_fingerprint, validate_game,
 )
 from .torus9_pcr import position_telemetry, resolve_search_mode, search_description
@@ -39,25 +41,32 @@ SCHEMA = 'torus9-five-channel-ordinary-training-v1'
 
 
 class OrdinaryTrainer(AdaptationTrainer):
-    def __init__(self, checkpoint, *, learning_rate, seed, gradient_clip=None, batch_size=None, device='cpu', replay_sampling=None, allow_seed_change=False):
+    def __init__(self, checkpoint, *, learning_rate, seed, gradient_clip=None, batch_size=None,
+                 device='cpu', replay_sampling=None, allow_seed_change=False, transfer_to=None):
         from .policy_surprise import sampling_setting
         self.replay_sampling = sampling_setting(replay_sampling)
         self.sampling_telemetry = None
         if type(allow_seed_change) is not bool:
             raise ValueError('allow_seed_change must be a boolean')
-        raw = torch.load(checkpoint, map_location='cpu', weights_only=False)
+        raw = torch.load(checkpoint, map_location='cpu', weights_only=True)
         meta = raw['metadata']
+        self.parent_metadata = meta
         assert_new_komi_training_checkpoint_metadata(meta)
-        from tools.arena_profiles.daoqi_referee import referee_contract
-        if meta.get('target_fingerprint') not in (FINGERPRINT, target_fingerprint(referee_contract(1.5))) or meta.get('komi') != 1.5:
-            raise ValueError('Ordinary 5CH target/komi mismatch')
-        self.model = AdaptationModel().to(device)
-        self.model.load_state_dict(raw['model_state_dict'], strict=True)
-        if model_hash(self.model) != meta['model_hash']:
-            raise ValueError('Parent model hash mismatch')
+        self.model = load_model(raw, device=device)
+        if not self.model.architecture_config.get('training_ready') or meta.get('evaluation_only') or meta.get('diagnostic_only'):
+            raise ValueError('Parent checkpoint is not training ready')
+        if meta.get('referee') is not None:
+            from tools.arena_profiles.daoqi_referee import referee_contract
+            if meta['referee'] != referee_contract(TORUS9.komi):
+                raise ValueError('Ordinary 5CH referee mismatch')
+        scratch = isinstance(self.model, ScratchGraphNet)
+        if transfer_to is not None:
+            self.model = transfer_model(self.model, transfer_to)
         names = list(dict(self.model.named_parameters()))
         groups = raw['optimizer_state_dict']['param_groups']
-        if [g.get('name') for g in groups] != names or any(len(g['params']) != 1 for g in groups):
+        if ([g.get('name') for g in groups] != names
+                or any(g['params'] != [i] for i, g in enumerate(groups))
+                or set(raw['optimizer_state_dict']['state']) != set(range(len(names)))):
             raise ValueError('Named Adam group order mismatch')
         self.optimizer = OrdinaryAdam([
             {'params': [p], 'name': n} for n, p in self.model.named_parameters()])
@@ -78,18 +87,35 @@ class OrdinaryTrainer(AdaptationTrainer):
             group['lr'] = self.learning_rate
             if group['weight_decay'] != 0:
                 raise ValueError('Expected unregularized Adam')
+            if (len(group['betas']) != 2 or not all(0 <= b < 1 for b in group['betas'])
+                    or not math.isfinite(group['eps']) or group['eps'] <= 0):
+                raise ValueError('Invalid Adam hyperparameters')
             group['params'][0].requires_grad_(True)
-        self.update = int(raw.get('ordinary_update', 0))
+        self.update = raw.get('ordinary_update', 0)
+        if type(self.update) is not int or self.update < 0 or meta.get('ordinary_update', self.update) != self.update:
+            raise ValueError('Invalid ordinary update count')
         if meta.get('ordinary_schema') == SCHEMA:
+            if 'optimizer_step' in meta:
+                raise ValueError('Ambiguous scratch and ordinary checkpoint')
             self.clock_origin = raw['clock_origin']
             if int(raw['seed']) != int(seed) and not allow_seed_change:
                 raise ValueError('Training seed changed across resume')
+        elif scratch:
+            # The learner counter starts at zero. Adam bias correction continues
+            # from S<step>, independently of the checkpoint graph generation.
+            step = meta.get('optimizer_step')
+            if (type(step) is not int or step <= 0 or self.update or 'ordinary_schema' in meta
+                    or raw.get('sampler') != [seed, step + 1]):
+                raise ValueError('Expected a trained scratch checkpoint with matching seed and step')
+            self.clock_origin = dict.fromkeys(names, step)
         else:
-            if int(raw.get('update', -1)) != 2400:
+            if 'ordinary_schema' in meta or self.update or raw.get('update') != 2400:
                 raise ValueError('Ordinary training requires completed adaptation')
             self.clock_origin = {
                 n: (0 if n == 'input_projection.bias' else 15520) + 2400 - activation(n)
                 for n in names}
+        if set(self.clock_origin) != set(names) or any(type(v) is not int or v < 0 for v in self.clock_origin.values()):
+            raise ValueError('Invalid Adam clock origins')
         self.seed = int(seed)
         self.validate_clocks()
 
@@ -103,7 +129,7 @@ class OrdinaryTrainer(AdaptationTrainer):
             state = self.optimizer.state[p]
             with span('validate.step'):
                 try:
-                    clock = int(state['step'])
+                    clock = float(state['step'])
                 except (KeyError, TypeError, ValueError, OverflowError, RuntimeError):
                     return self._validate_clocks_detailed()
                 if clock != self.clock_origin[n] + self.update:
@@ -134,7 +160,7 @@ class OrdinaryTrainer(AdaptationTrainer):
     def _validate_clocks_detailed(self):
         for n, p in self.model.named_parameters():
             state = self.optimizer.state[p]
-            if measured('validate.step', lambda: int(state['step']) != self.clock_origin[n] + self.update):
+            if measured('validate.step', lambda: float(state['step']) != self.clock_origin[n] + self.update):
                 raise ValueError('Adam clock mismatch: ' + n)
             for key in ('exp_avg', 'exp_avg_sq'):
                 if measured('validate.' + key, lambda: state[key].shape != p.shape or not torch.isfinite(state[key]).all()):
@@ -188,7 +214,7 @@ class OrdinaryTrainer(AdaptationTrainer):
     def step(self, games):
         from .orchestrator_v2.execution_permit import require_engine_execution
         with span('execution_permit'):
-            require_engine_execution(__name__, action='training', topology='torus9')
+            require_engine_execution(__name__, action='training', topology=self.model.board.name)
         with span('validate.pre'):
             self.validate_clocks()
         with span('model.train'):
@@ -225,19 +251,14 @@ class OrdinaryTrainer(AdaptationTrainer):
 
     def save(self, path, *, config_hash, parent, replay_buckets, referee=None, validation_buckets=None):
         self.validate_clocks()
-        meta = {'architecture_id': self.model.architecture_id,
-                'architecture_config': self.model.architecture_config, 'observation_shape': [5,81],
-                'model_hash': model_hash(self.model), 'komi': 1.5, 'training_ready': True,
-                'target_fingerprint': target_fingerprint(referee), 'ordinary_schema': SCHEMA,
+        meta = {**model_metadata(self.model, referee=referee), 'ordinary_schema': SCHEMA,
                 'ordinary_update': self.update, 'config_hash': config_hash,
                 'parent_checkpoint': parent, 'learning_rate': self.learning_rate,
                 'gradient_clip': self.gradient_clip, 'batch_size': self.batch_size}
-        if referee is not None:
-            meta['referee'] = referee
         save_torch(path, {'metadata': meta, 'model_state_dict': self.model.state_dict(),
             'optimizer_state_dict': self.optimizer.state_dict(), 'ordinary_update': self.update,
             'clock_origin': self.clock_origin, 'seed': self.seed, 'replay_buckets': replay_buckets,
-            **({'validation_buckets': validation_buckets} if referee is not None else {})})
+            **({'validation_buckets': validation_buckets} if validation_buckets is not None else {})})
         atomic_write_json(path.with_suffix('.metadata.json'), {**meta, 'artifact_sha256': file_sha256(path)})
 
 
@@ -323,7 +344,9 @@ def read_replay_shard(path, sha, *, contract=FINGERPRINT):
     return raw
 
 
-def load_replay(buckets, *, split, contract=FINGERPRINT):
+def load_replay(buckets, *, split, contract=None, board=TORUS9):
+    if contract is None:
+        contract = board.target_fingerprint()
     games, seen = [], set()
     for bucket in buckets:
         for ref in bucket['shards']:
@@ -331,7 +354,7 @@ def load_replay(buckets, *, split, contract=FINGERPRINT):
             for game in raw['games']:
                 if game.get('split') != split:
                     continue
-                validate_game(game, contract=contract)
+                validate_game(game, contract=contract, board=board)
                 if game['actor_hash'] != raw['actor_hash']:
                     raise ValueError('Replay actor mismatch')
                 if game['game_id'] in seen:
@@ -361,8 +384,14 @@ def validate_config(config):
                 'l2_sp': False}
     if any(config.training.get(k) != v for k,v in expected.items()):
         raise ValueError('Unsupported ordinary training contract')
-    if config.self_play.get('komi') != 1.5 or config.replay.get('cap') is not None:
-        raise ValueError('Ordinary training requires komi=1.5 and uncapped replay')
+    board = BoardSpec(**config.compatibility['board_spec']) if 'board_spec' in config.compatibility else TORUS9
+    if (config.topology != board.name or config.self_play.get('komi') != board.komi
+            or config.replay.get('cap') is not None
+            or tuple(config.compatibility.get('observation_shape', board.observation_shape)) != board.observation_shape):
+        raise ValueError('Ordinary training requires a matching topology, komi, observation and uncapped replay')
+    if board != TORUS9 and (config.compatibility.get('target_fingerprint') != board.target_fingerprint()
+                            or config.extensions.get('offline_ab_replay') or config.extensions.get('replay_budget')):
+        raise ValueError('Expected board-specific targets and fresh self-play')
     if 'referee' in config.self_play:
         from tools.arena_profiles.daoqi_referee import referee_contract
         referee = referee_contract(1.5)
@@ -399,6 +428,7 @@ def validate_config(config):
             raise ValueError('Unsupported 5CH search/execution override')
     if config.training.get('lr_scheduler') is not None:
         raise ValueError('Ordinary block requires a fixed LR')
+    return board
 
 
 def publish_selfplay_shard(path, result, model, cfg, caps, *, expected, generation,
@@ -406,7 +436,8 @@ def publish_selfplay_shard(path, result, model, cfg, caps, *, expected, generati
     """Publish one production shard, including its raw games and durable identity."""
     identity_path = path.with_suffix('.identity.json')
     referee = cfg.to_dict()['self_play'].get('referee') if 'referee' in cfg.self_play else None
-    contract = target_fingerprint(referee)
+    board = model.board
+    contract = board.target_fingerprint(referee)
     if any(getattr(record, 'referee', None) != referee for record in result.records):
         raise ValueError('Mixed referee contracts in self-play results')
     raw_path = path.with_suffix('.games.jsonl.gz')
@@ -424,15 +455,15 @@ def publish_selfplay_shard(path, result, model, cfg, caps, *, expected, generati
         mark('target-build', offset+i,games_count)
         if referee is not None and record.technical_termination == 'TRUNCATED_MOVE_LIMIT':
             continue
-        game = game_targets(record)
+        game = game_targets(record, board=board)
         if game is None:
             continue
         game['split'] = 'validation' if game['game_id'] in heldout_ids else 'train'
-        validate_game(game, contract=contract)
+        validate_game(game, contract=contract, board=board)
         games.append(game)
     if new_validation:
         if len(games) < 2:
-            raise ValueError('First Daoqi shard needs at least two games with learner targets')
+            raise ValueError('First validation shard needs at least two games with learner targets')
         for game in games[:max(1, min(8, len(games) // 8))]:
             game['split'] = 'validation'
     if len(result.records) != number:
@@ -449,7 +480,7 @@ def publish_selfplay_shard(path, result, model, cfg, caps, *, expected, generati
                        if referee is not None and record.technical_termination is not None for p in record.positions)
         if pcr_telemetry['training_positions'] - excluded != sum(len(g['score']) for g in games):
             raise ValueError('PCR learner position count drift')
-        if referee is not None or heldout_ids:
+        if referee is not None or heldout_ids or new_validation:
             heldout = sum(len(g['score']) for g in games if g['split'] == 'validation')
             pcr_telemetry['validation_positions'] = heldout
             pcr_telemetry['training_positions'] -= excluded + heldout
@@ -464,9 +495,11 @@ def run_generation(resolved):
     from .orchestrator_v2.execution_permit import require_engine_execution
     from .orchestrator_v2.generation_runner import GenerationExecutionResult
     from .orchestrator_v2.pause import GenerationPaused, PausePaths, Snapshot
-    require_engine_execution(__name__, action='training', topology='torus9')
     cfg = resolved.effective_config.config
-    validate_config(cfg)
+    require_engine_execution(__name__, action='training', topology=cfg.topology)
+    board = validate_config(cfg)
+    if resolved.output_lineage.topology != board.name or resolved.parent_checkpoint.ref.topology != board.name:
+        raise ValueError('Generation topology mismatch')
     budget = cfg.to_dict()['extensions'].get('replay_budget')
     if budget:
         from .orchestrator_v2.replay_budget import parameters, frozen_split, read_snapshot, save_snapshot, publish_snapshots
@@ -475,7 +508,7 @@ def run_generation(resolved):
         raise ValueError('5CH execution overrides are not supported')
     caps = resolve_search_mode(cfg.self_play)
     referee = cfg.to_dict()['self_play'].get('referee') if 'referee' in cfg.self_play else None
-    contract = target_fingerprint(referee)
+    contract = board.target_fingerprint(referee)
     referee_options = {}
     if referee is not None:
         from tools.arena_profiles.daoqi_referee import prepare_oracle
@@ -503,15 +536,23 @@ def run_generation(resolved):
                                batch_size=cfg.training['batch_size'],
                                seed=seed, device=device, replay_sampling=cfg.replay.get("sampling"),
                                allow_seed_change=allow_seed_change)
-    raw_parent = torch.load(parent.path, map_location='cpu', weights_only=False)
+    raw_parent = torch.load(parent.path, map_location='cpu', weights_only=True)
+    if trainer.model.board != board:
+        raise ValueError('Generation requires a matching checkpoint board')
     parent_contract = raw_parent['metadata']['target_fingerprint']
-    if referee is not None:
+    if 'optimizer_step' in raw_parent['metadata']:
+        declared = cfg.to_dict()['extensions'].get('scratch_parent')
+        if declared is not None and declared != parent.ref.to_dict():
+            raise ValueError('Scratch parent identity mismatch')
+        # Offline partitions are never eligible as online training or validation.
+        buckets, validation_buckets = [], []
+    elif referee is not None:
         compatible = parent_contract == contract and raw_parent['metadata'].get('referee') == referee
         if not compatible and (parent.ref.lineage_id == root.name or parent_contract != FINGERPRINT):
             raise ValueError('Incompatible Daoqi parent replay contract')
         buckets = raw_parent['replay_buckets'] if compatible else []
         validation_buckets = raw_parent['validation_buckets'] if compatible else []
-    elif parent_contract != FINGERPRINT:
+    elif parent_contract != contract:
         raise ValueError('Golden training cannot consume Daoqi replay')
     elif raw_parent['metadata'].get('ordinary_schema') == SCHEMA:
         buckets = raw_parent['replay_buckets']
@@ -521,13 +562,17 @@ def run_generation(resolved):
         buckets = cfg.to_dict()['extensions']['initial_replay_buckets']
         if {s['sha'] for b in buckets for s in b['shards']} != set(raw_parent['metadata']['replay_ids']):
             raise ValueError('Adaptation replay differs from parent checkpoint')
-    if referee is None:
-        validation_buckets = cfg.extensions['validation_buckets']
+    if referee is None and 'optimizer_step' not in raw_parent['metadata']:
+        validation_buckets = raw_parent.get('validation_buckets', cfg.to_dict()['extensions'].get('validation_buckets'))
+        if validation_buckets is None:
+            raise ValueError('Missing historical validation buckets')
     new_validation = not validation_buckets
-    validation = None if new_validation else load_replay(validation_buckets, split='validation', contract=contract)
+    if new_validation and (offline is not None or cfg.self_play['games_per_iteration'] < 2):
+        raise ValueError('A new validation split requires at least two fresh self-play games')
+    validation = None if new_validation else load_replay(validation_buckets, split='validation', contract=contract, board=board)
     # Validate inherited data before allocating self-play workers.
     if buckets:
-        inherited = load_replay(buckets, split='train', contract=contract)
+        inherited = load_replay(buckets, split='train', contract=contract, board=board)
         if validation is not None and {g['game_id'] for g in inherited} & {g['game_id'] for g in validation}:
             raise ValueError('Validation leaked into replay')
         del inherited
@@ -598,12 +643,12 @@ def run_generation(resolved):
         fresh_bucket = {'generation': generation, 'shards': fresh_shards}
         if new_validation:
             validation_buckets = [{'generation': generation, 'shards': fresh_shards[:1]}]
-            validation = load_replay(validation_buckets, split='validation', contract=contract)
+            validation = load_replay(validation_buckets, split='validation', contract=contract, board=board)
             baseline = trainer.evaluate(validation)
         atomic_write_json(fresh_path, fresh_bucket)
         buckets = (offline['buckets'] if offline is not None else
                    (list(buckets)+[fresh_bucket])[-int(cfg.replay['generations']):])
-        games = load_replay(buckets, split='train', contract=contract)
+        games = load_replay(buckets, split='train', contract=contract, board=board)
         if {g['game_id'] for g in games} & {g['game_id'] for g in validation}:
             raise ValueError('Validation leaked into training')
         rolling_path = root / 'replay' / f'rolling-after-{generation:02d}.jsonl'
@@ -771,7 +816,7 @@ def run_generation(resolved):
         marker_path = root / f'generation-{generation:02d}.complete.json'
         marker_text = json.dumps(marker,indent=2,sort_keys=True)+'\n'
         marker_ref = ArtifactRef(marker_path.name,'sha256:'+hashlib.sha256(marker_text.encode()).hexdigest())
-        checkpoint_ref = CheckpointRef('torus9',root.name,f'M{generation}',generation,
+        checkpoint_ref = CheckpointRef(board.name,root.name,f'M{generation}',generation,
                                       identities['checkpoint']['path'],identities['checkpoint']['sha256'])
         fresh_ref = ArtifactRef(identities['fresh_replay']['path'],identities['fresh_replay']['sha256'])
         publish_checkpoint_graph(root=root,parent=parent.ref,checkpoint=checkpoint_ref,fresh_replay=fresh_ref,
@@ -803,7 +848,7 @@ def write_block_report(result):
     payload = {'state': result.state, 'parent': result.original_parent.ref.to_dict(),
                'checkpoint': result.final_checkpoint.ref.to_dict(), 'iterations': rows, 'arenas': arenas}
     atomic_write_json(root / 'reports' / 'block-report.json', payload)
-    lines = ['# Обычное обучение Torus9 5CH', '',
+    lines = [f'# Обычное обучение {result.final_checkpoint.ref.topology} 5CH', '',
              f'Статус: {result.state}. Итераций: {len(rows)}.',
              f"LR: {rows[-1]['learning_rate']}. Новых игр: {sum(r['games'] for r in rows)}. "
              f"Updates: {sum(r['updates'] for r in rows)}.", '',
