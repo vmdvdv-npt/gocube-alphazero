@@ -713,6 +713,8 @@ class Torus9SelfPlayGameRecord:
     technical_termination: str | None
     error: str | None = None
     nn_evaluations: int = 0
+    referee: dict[str, object] | None = None
+    formal_area: tuple[int, ...] | None = None
 
     def validate(self) -> None:
         if self.profile_id != TORUS9_CURRENT_PROFILE_ID or self.selfplay_contract_id != TORUS9_CURRENT_SELFPLAY_CONTRACT_ID:
@@ -723,11 +725,23 @@ class Torus9SelfPlayGameRecord:
             raise ValueError("Technical Torus 9×9 game cannot have WDL result")
         if len(self.positions) != len(self.final_action_trace) and self.technical_termination is None:
             raise ValueError("Torus 9×9 trace length drift")
+        if self.referee is not None:
+            from tools.arena_profiles.daoqi_referee import referee_contract, score_from_area
+            komi = self.start_state["komi"]
+            if self.referee != referee_contract(komi):
+                raise ValueError("Torus9 game referee contract mismatch")
+            if self.formal_result is not None and score_from_area(komi, self.formal_area).winner != self.formal_result:
+                raise ValueError("Daoqi ownership and result disagree")
+        if self.formal_area is not None and (self.referee is None or self.formal_result is None):
+            raise ValueError("Formal ownership requires a scored game with a pinned referee")
         for position in self.positions:
             position.validate(expected_model_hash=self.model_hash)
 
     def to_dict(self) -> dict[str, object]:
-        return _jsonable(asdict(self))  # type: ignore[return-value]
+        payload = asdict(self)
+        if self.referee is None:
+            del payload["referee"], payload["formal_area"]
+        return _jsonable(payload)  # type: ignore[return-value]
 
 
 def torus9_z_target(winner: str, side_to_move: str | Stone) -> tuple[float, float, float]:
@@ -741,6 +755,8 @@ def torus9_z_target(winner: str, side_to_move: str | Stone) -> tuple[float, floa
 
 def torus9_build_replay_samples(game: Torus9SelfPlayGameRecord) -> tuple[dict[str, object], ...]:
     game.validate()
+    if game.referee is not None:
+        raise ValueError("Daoqi records require the five-channel referee-aware replay writer")
     if game.technical_termination is not None or game.formal_result is None:
         raise ValueError("Technical Torus 9×9 self-play games are excluded from replay")
     state = torus9_state_from_identity(game.start_state)

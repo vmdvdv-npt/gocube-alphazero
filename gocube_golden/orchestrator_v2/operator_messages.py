@@ -43,6 +43,7 @@ def format_training_started(*, topology: str, lineage_id: str, parent_label: str
     _line(lines, "Parent", parent_label)
     _line(lines, "Network", network)
     _line(lines, "Komi", _pick(self_play, "komi"))
+    _line(lines, "Судья", _pick(_pick(self_play, "referee"), "name") or "Golden GoCube")
     offline = execution_mode == "offline" or bool(getattr(effective_config, "extensions", {}).get("offline_ab_replay"))
     _line(lines, "Mode", "offline replay" if offline else "online training")
     lines.extend(["", "Self-play:"])

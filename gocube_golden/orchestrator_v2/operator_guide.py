@@ -19,6 +19,8 @@ INTERFACE_PATHS = (
     "gocube_golden/orchestrator_v2/scratch_data.py",
     "gocube_golden/torus9_m137_5ch.py",
     "tools/arena_profiles/torus9.py",
+    "tools/arena_profiles/daoqi_referee.py",
+    "tools/katago_reference/oracle.cpp",
     "gocube_golden/orchestrator_v2/operator_guide.py",
     "gocube_golden/orchestrator_v2/operator_pause.py",
     "gocube_golden/orchestrator_v2/operator_pause_audit.py",

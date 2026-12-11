@@ -218,6 +218,14 @@ def run_stage(output, stage):
     if file_sha256(path) != request["sha256"]:
         raise ValueError("CUDA pause audit checkpoint changed")
     cfg = EffectiveConfig.from_dict(request["config"])
+    referee = request["config"]["self_play"].get("referee")
+    referee_options = {}
+    if referee is not None:
+        from tools.arena_profiles.daoqi_referee import prepare_oracle
+        oracle, actual = prepare_oracle(cfg.self_play["komi"])
+        if any(actual.get(key) != value for key, value in referee.items()):
+            raise ValueError("CUDA audit referee differs from the registered rules")
+        referee_options = {"referee": referee, "daoqi_oracle": str(oracle)}
     caps = resolve_search_mode(cfg.self_play)
     torch.set_num_threads(1)
     paths = PausePaths(output / "interrupt" if stage in {"interrupt", "resume"} else stage_root)
@@ -262,7 +270,7 @@ def run_stage(output, stage):
                                  search_mode=cfg.self_play.get("search_mode", "fixed"),
                                  pcr=cfg.self_play.get("pcr"), tree_reuse=cfg.self_play["tree_reuse"],
                                  progress=progress, pause_signal=signal, snapshot_factory=lambda: snapshot,
-                                 recovering=stage == "resume")
+                                 recovering=stage == "resume", **referee_options)
             except GenerationPaused as paused:
                 if stage != "interrupt":
                     raise

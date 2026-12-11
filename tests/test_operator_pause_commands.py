@@ -19,9 +19,10 @@ from test_orchestrator_operator_job import parent
 from test_orchestrator_v2_continuous_training import _runner
 
 
-@pytest.mark.parametrize(("late", "controller_loss"), [(False, False), (True, False), (False, True)])
+@pytest.mark.parametrize(("late", "controller_loss", "legacy"),
+                         [(False, False, False), (True, False, False), (False, True, False), (False, False, True)])
 def test_public_commands_pause_at_arena_boundary_and_resume_same_workflow(
-        parent, tmp_path, monkeypatch, capsys, late, controller_loss):
+        parent, tmp_path, monkeypatch, capsys, late, controller_loss, legacy):
     monkeypatch.setattr(pause, "POLL_SECONDS", .01)
     events = RecordingEventSink()
     runner, train, arena, resolver, _ = _runner(tmp_path, generations=2, cadence=1, notifier=events)
@@ -70,7 +71,22 @@ def test_public_commands_pause_at_arena_boundary_and_resume_same_workflow(
     monkeypatch.setattr(entry, "_launch_durable_workflow_controller",
                         lambda path, **kw: launched.append(path) or {"state": "STARTED"})
     args = [str(file), "--runs-root", str(resolver.runs_root)]
+    if legacy:
+        from gocube_golden.provenance import canonical_json
+        registration = workflow.parent.parent / "jobs" / runner.config.lineage_id
+        registration.mkdir(parents=True)
+        for name, value in (
+            ("parameters.json", operator_job.parse_job(params, legacy_referee=True)),
+            ("resolved.json", operator_job.compile_job(params, runs_root=resolver.runs_root, default_daoqi=False)),
+            ("execution-commit.json", {"commit": "test"}),
+        ):
+            (registration / name).write_text(canonical_json(value) + "\n")
     assert entry.main(["job", *args, "--check"]) == 0
+    checked = json.loads(capsys.readouterr().out)
+    referee = checked["resolved"]["workflow"]["steps"][0]["config"]["effective_config"]["self_play"].get("referee")
+    assert (referee is None) == legacy
+    if not legacy:
+        assert referee["name"] == "Дао-ци (Daoqi)"
     assert entry.main(["job", *args]) == 0
     assert len(launched) == 1
 

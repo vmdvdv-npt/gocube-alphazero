@@ -105,7 +105,7 @@ def _finish_game(game: _WorkerGame, *, referee: str = "golden") -> dict[str, obj
     if referee == "daoqi" and game.technical is None:
         actions = [*task["trace"], *(step["action"] for step in game.trace)]
         try:
-            score = daoqi_referee.score_trace(Path(str(task["daoqi_oracle"])), state, actions)
+            score = daoqi_referee.score_game(str(task["daoqi_oracle"]), state, actions)
         except daoqi_referee.DaoqiRefereeError as exc:
             game.technical = "ERROR_REFEREE"
             game.error = str(exc)
@@ -142,6 +142,8 @@ def _finish_game(game: _WorkerGame, *, referee: str = "golden") -> dict[str, obj
     }
     if referee == "daoqi":
         row["referee"] = task["referee"]
+        if score is not None:
+            row["formal_area"] = list(score.ownership)
     if task.get("external_reference"):
         row["golden_rescore"] = game.golden_result
         row["golden_rescore_margin_black"] = game.golden_margin_black
@@ -506,7 +508,8 @@ class Torus9ArenaProfile:
         response_queues: Any,
         start_event: Any,
     ) -> None:
-        search_adapter = GoldenSearchAdapter()
+        search_adapter = (daoqi_referee.DaoqiSearchAdapter(daoqi_referee.installed_oracle())
+                          if self.referee == "daoqi" else GoldenSearchAdapter())
 
         def apply_action_result(game: _WorkerGame, action: int | str, visits: int | None = None) -> bool:
             state = game.state
@@ -585,6 +588,7 @@ class Torus9ArenaProfile:
             if game.technical is not None:
                 return
             game.technical = (
+                "ERROR_REFEREE" if isinstance(exc, daoqi_referee.DaoqiRefereeError) else
                 "ERROR_EXTERNAL_SEARCH" if game.task.get("external_reference") and not _candidate_turn(game)
                 else "ERROR_SEARCH"
             )
@@ -717,7 +721,8 @@ class Torus9ArenaProfile:
             **({"tree_reuse": True} if self.tree_reuse else {}),
             "input_channels": 5 if self._five_channel else 6,
             "komi_observation_channel": not self._five_channel,
-            **({"referee": self._daoqi_contract} if self._daoqi_contract else {}),
+            **({"referee": self._daoqi_contract,
+                "rules_fingerprint": self._daoqi_contract["rules_fingerprint"]} if self._daoqi_contract else {}),
         }
 
 

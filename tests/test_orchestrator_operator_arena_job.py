@@ -208,21 +208,26 @@ def test_cross_lineage_arena_keeps_checkpoint_references_not_copies(monkeypatch)
     assert "output_dir" not in config
 
 
-def test_standalone_daoqi_pins_evaluation_code_without_changing_other_arenas(monkeypatch):
+def test_new_standalone_arenas_default_to_pinned_daoqi_and_explicit_golden_is_preserved(monkeypatch):
     from gocube_golden.orchestrator_v2.production_entrypoint import _torus_profile_with_search
     from tools.arena_profiles import get_profile
 
     raw = _ladder()
     raw["arenas"][0]["referee"] = "daoqi"
+    raw["arenas"][2]["referee"] = "golden"
     normalized = job.parse_job(raw)
     assert job.parse_job(normalized) == normalized
     monkeypatch.setattr(job, "resolve_checkpoint",
                         lambda selector, **_: _node("lineage", selector.split("/")[1], 206, "a"))
     monkeypatch.setattr(job, "resolve_execution_commit", lambda *_: "a" * 40)
-    first, second, _ = job.compile_job(raw, resolver=SimpleNamespace())["workflow"]["steps"]
+    first, second, third = job.compile_job(raw, resolver=SimpleNamespace())["workflow"]["steps"]
     assert first["config"]["execution_code_commit"] == "a" * 40
     profile = _torus_profile_with_search(first["config"]["profile"], {})
     assert get_profile(profile).referee == "daoqi"
     assert get_profile(profile).komi == 1.5
-    assert get_profile(second["config"]["profile"]).referee == "golden"
-    assert "execution_code_commit" not in second["config"]
+    assert get_profile(second["config"]["profile"]).referee == "daoqi"
+    assert second["config"]["execution_code_commit"] == "a" * 40
+    assert get_profile(third["config"]["profile"]).referee == "golden"
+    assert "execution_code_commit" not in third["config"]
+    legacy = job.compile_job(raw, resolver=SimpleNamespace(), default_daoqi=False)["workflow"]["steps"]
+    assert get_profile(legacy[1]["config"]["profile"]).referee == "golden"
