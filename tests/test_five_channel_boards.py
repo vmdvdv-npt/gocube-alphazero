@@ -224,3 +224,44 @@ def test_online_scratch_architecture_loads_through_serving_catalog(tmp_path):
     _, playable = GoldenCheckpointLoader(catalog).load("online@2")
     assert model_hash(playable.network) == model_hash(learner.model)
     assert not playable.network.training
+
+
+@pytest.mark.parametrize("size", [9, 13, 19])
+def test_replay_corruption(size):
+    board = BoardSpec(size, size, 1.5 if size == 9 else 2.5)
+    n = board.point_count
+    obs = torch.zeros(2, 5, n)
+    obs[0, 2] = 1
+    obs[1, 2] = -1
+    obs[:, 4] = 1
+    score = (n + board.komi) / board.score_scale
+    game = dict(contract=board.target_fingerprint(), observation=obs,
+                legal=torch.ones(2, n + 1, dtype=torch.bool),
+                visits=torch.ones(2, n + 1, dtype=torch.long),
+                pi=torch.full((2, n + 1), 1 / (n + 1)),
+                z=torch.tensor([[0., 0., 1.], [1., 0., 0.]]),
+                ownership=torch.stack([torch.ones(n, dtype=torch.long), torch.zeros(n, dtype=torch.long)]),
+                score=torch.tensor([-score, score]))
+    validate_game(game, board=board)  # all white, legal absolute score above one
+    for key, value in game.items():
+        if isinstance(value, torch.Tensor):
+            with pytest.raises(ValueError, match="dtype"):
+                validate_game({**game, key: value.double()}, board=board)
+    for channel, value in enumerate([.5, -1, 0, 2, .5]):
+        bad = obs.clone()
+        bad[0, channel, 0] = value
+        with pytest.raises(ValueError, match="observation"):
+            validate_game(dict(game, observation=bad), board=board)
+    for channel, value in [(2, -1), (3, 1), (4, 0), (0, 1)]:
+        bad = obs.clone()
+        bad[0, channel, 0] = value
+        with pytest.raises(ValueError, match="observation"):
+            validate_game(dict(game, observation=bad), board=board)
+    for bad in [100., -100., 0., -.1, score]:
+        with pytest.raises(ValueError, match="Score"):
+            validate_game(dict(game, score=torch.tensor([bad, score])), board=board)
+    with pytest.raises(ValueError, match="WDL"):
+        validate_game(dict(game, z=game["z"].flip(0)), board=board)
+    draw = replace(board, komi=0.)
+    validate_game(dict(game, contract=draw.target_fingerprint(), ownership=torch.full_like(game["ownership"], 2),
+                       z=torch.tensor([[0., 1., 0.]] * 2), score=torch.zeros(2)), board=draw)

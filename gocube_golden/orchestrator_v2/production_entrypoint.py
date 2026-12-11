@@ -1596,6 +1596,12 @@ def main(argv: list[str] | None = None) -> int:
     pause_audit.add_argument("--output", type=Path, required=True)
     pause_audit.add_argument("--repeat-capture", type=Path, help="repeat only capture/resume after natural drain")
     pause_audit.set_defaults(kind="pause-audit")
+    for name in ("dataset-audit", "synthetic-benchmark"):
+        diagnostic = subparsers.add_parser(name, help="offline_scratch diagnostic without publication")
+        diagnostic.add_argument("config", type=Path)
+        if name == "dataset-audit":
+            diagnostic.add_argument("--runs-root", type=Path, default=RUNS_ROOT)
+        diagnostic.set_defaults(kind=name)
     audit = subparsers.add_parser("b64-perf-audit", help="bounded in-memory B64 diagnostic; no artifact publication")
     audit.add_argument("config", type=Path)
     audit.set_defaults(kind="b64-perf-audit")
@@ -1651,7 +1657,16 @@ def main(argv: list[str] | None = None) -> int:
         )
     payload = load_v2_config(args.config)
     result: object
-    if args.kind == 'experiment-summary':
+    if args.kind == "dataset-audit":
+        from .scratch_audit import audit_dataset
+        result = audit_dataset(payload, ArtifactResolver(args.runs_root))
+        print(json.dumps(result, indent=2, sort_keys=True))
+        return int(bool(result["invalid_games"]))
+    elif args.kind == "synthetic-benchmark":
+        from .scratch_benchmark import benchmark
+        with _authority(mode="performance-tuning", topology="torus9", run_id=args.kind):
+            result = benchmark(payload)
+    elif args.kind == 'experiment-summary':
         from .experiment_summary import publish_experiment_summary
         if not args.check:
             _require_committed_job_code()
