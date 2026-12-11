@@ -62,7 +62,9 @@ def benchmark(payload):
         raise ValueError("synthetic-benchmark requires offline_scratch and CUDA")
     window = synthetic_window()
     rows = []
-    for blocks, hidden, batch in ((8, 80, 128), (8, 128, 128), (12, 128, 64), (12, 128, 128), (12, 128, 256)):
+    cases = ((8, 80, 128), (8, 128, 128), (12, 128, 64),
+             (12, 128, 128), (16, 128, 128), (12, 128, 256))
+    for blocks, hidden, batch in cases:
         gc.collect()
         torch.cuda.empty_cache()
         row = {"blocks": blocks, "hidden": hidden, "batch_size": batch}

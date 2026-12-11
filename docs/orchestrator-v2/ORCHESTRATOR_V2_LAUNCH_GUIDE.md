@@ -211,8 +211,8 @@ dataset-audit читает каждый уникальный SHA learner-шар�
 entropy_nats_tenths соответствует интервалу [k/10, (k+1)/10).
 
 synthetic-benchmark использует только синтетические данные и CUDA, создаёт
-временные сети и Adam в памяти. Запускайте на свободной GPU. Для 8×80 и
-8×128 используется B128, для 12×128 B64, B128 и B256. После 10 прогревочных
+временные сети и Adam в памяти. Запускайте на свободной GPU. Для 8×80,
+8×128 и 16×128 используется B128, для 12×128 B64, B128 и B256. После 10 прогревочных
 вызовов замеряются 100 шагов ScratchTrainer и отдельно 200 вызовов
 policy/value на GPU с тем же batch. Пики памяти относятся к аллокатору
 PyTorch при обучении. Прогноз на 100 000 шагов исключает подготовку,
@@ -939,7 +939,7 @@ Policy Surprise weight. This provenance does not change either sampler or Adam.
 маркера ломают contract test и блокируют новый запуск. Старые job продолжают
 исполняться на своём прежнем commit; новую инструкцию читайте вместе с этим pin.
 
-<!-- reviewed-interface-sha256: 477cdab1ebd04a4e2c2b04c642a685fc5bd22b85141a99cd3a9f08149305acd5 -->
+<!-- reviewed-interface-sha256: 6473c7237bb19ef824ebcbcae7e7d9020db37a98b3a1727a28303f785c5a3cec -->
 
 ## B64 bounded performance audit
 
