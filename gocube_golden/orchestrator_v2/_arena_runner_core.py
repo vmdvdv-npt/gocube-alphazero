@@ -17,6 +17,7 @@ import subprocess
 import sys
 from typing import Callable, Mapping
 
+from .. import run_storage
 from ..arena_identity import (
     EVALUATION_IDENTITY_HASH_PREFIX,
     evaluation_fingerprint,
@@ -520,7 +521,9 @@ class ArenaRunner:
             if self.runs_root is None:
                 output = evaluation_dir(request.candidate.topology, run_id).resolve()
             else:
-                output = evaluation_dir(request.candidate.topology, run_id, runs_root=self.runs_root).resolve()
+                output = run_storage.evaluation_dir(
+                    request.candidate.topology, run_id, runs_root=self.runs_root,
+                ).resolve()
 
         reclaimed_output = False
         supervised_runtime = output / "runtime"

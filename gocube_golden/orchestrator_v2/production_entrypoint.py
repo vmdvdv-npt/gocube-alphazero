@@ -484,7 +484,10 @@ def run_arena_from_config(payload: Mapping[str, object], *, runs_root: str | Pat
         raise ValueError("arena/evaluation config must be an object")
     resolver = ArtifactResolver(runs_root)
     request = _standalone_arena_request(raw, resolver)
-    runner = arena_runner or ArenaRunnerV2(runs_root=resolver.runs_root)
+    if arena_runner is None:
+        kwargs = {"runs_root": resolver.runs_root} if isinstance(raw.get("external_player"), Mapping) else {}
+        arena_runner = ArenaRunnerV2(**kwargs)
+    runner = arena_runner
     if hasattr(runner, "supervisor_policy"):
         setattr(runner, "supervisor_policy", supervision_policy_for(raw, "arena"))
     evaluation_id = runner._evaluation_id(request) if isinstance(runner, ArenaRunnerV2) else str(raw.get("evaluation_id", "evaluation"))
