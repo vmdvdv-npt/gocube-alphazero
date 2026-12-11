@@ -553,10 +553,8 @@ def _run_locked(config, output, identities, dispatcher, trainer_factory):
 
 def run_supervised(config):
     """Controller adapter: use the existing process supervisor and child permit."""
-    import subprocess
     import sys
-    from ..process_supervision import start_owned_child
-    from .execution_permit import _child_execution_permit
+    from .production_generation import launch_learning_curve_worker
     from .immutable_runtime import ImmutableRuntimeManager
     from .supervisor import SupervisorV2
 
@@ -589,13 +587,8 @@ def run_supervised(config):
     heartbeat = output / ('runtime/heartbeats/generation-%04d.json' % config['replay']['generation'])
 
     def launch(child_request):
-        with _child_execution_permit(action_type='training', topology='torus9', run_id=config['run_id'],
-                                     code_identity=runtime.commit, attempt=int(child_request.attempt)):
-            env = runtime.environment(os.environ)
-            with (output / 'worker.log').open('ab') as log:
-                def popen(*args, **kwargs):
-                    return subprocess.Popen(*args, stdout=log, stderr=subprocess.STDOUT, **kwargs)
-                return start_owned_child(command, cwd=runtime.path, env=env, popen=popen)
+        return launch_learning_curve_worker(command=command, runtime=runtime, output=output,
+                                            run_id=config['run_id'], attempt=int(child_request.attempt))
 
     supervisor = SupervisorV2(output, execution_id=config['run_id'] + ':learning-curve',
         liveness_path=heartbeat, progress_path=heartbeat, launcher=launch,
