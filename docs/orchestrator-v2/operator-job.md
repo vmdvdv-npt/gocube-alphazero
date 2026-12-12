@@ -449,6 +449,12 @@ lineage целиком через rename в archive (ARCHIVED). Перед во�
 
 ### Продолжение scratch через parent
 
+Для V3 16×128 есть [два последовательных задания с проверками](ORCHESTRATOR_V2_LAUNCH_GUIDE.md#v3-16128-от-исторических-партий-до-трёх-досок).
+В заданиях с `self_play.board_mix` селектор `parent: "<lineage>/best-validation"`
+закрепляет зарегистрированную модель с минимальной потерей validation из
+исходного завершённого `offline_scratch`. Результат продолжения в этом
+выборе не участвует. В `final_arena.reference` допустим тот же селектор родителя.
+
 Для обычного online job укажите `parent` в формате `lineage/S<step>`.
 Используйте положительный шаг и отдельный run_id. Выбирайте модель по
 `report.json → best_checkpoint`. Перед запуском выполните

@@ -148,6 +148,36 @@ def verified(root, ref):
     return json.loads(path.read_text())
 
 
+def validation_winner(lineage, resolver):
+    """Pin the original completed scratch run's winner, even after a continuation."""
+    base = resolver.runs_root / "torus9"
+    roots = [base / state / lineage for state in ("active", "archive")
+             if (base / state / lineage).is_dir()]
+    if len(roots) != 1:
+        raise ValueError(f"best-validation requires one completed offline_scratch lineage: {lineage}")
+    root, = roots
+    try:
+        manifest = json.loads(owned(root, "manifest.json").read_text())
+        report = json.loads(owned(root, "report.json").read_text())
+        state_file = "runtime/original-state.json" if manifest.get("continuation") else "runtime/state.json"
+        state = json.loads(owned(root, state_file).read_text())
+        winner = report["best_checkpoint"]
+        row = min(report["validation"], key=lambda item: number(item["total"], "validation loss", zero=True))
+        step = _integer(row["step"], "validation step")
+        if (manifest["mode"] != "offline_scratch" or report["state"] != "COMPLETED"
+                or state["state"] != "COMPLETED" or state["checkpoint"] != winner
+                or report["checkpoint"] != winner or winner["lineage_id"] != lineage
+                or winner["topology"] != "torus9" or winner["checkpoint_id"] != f"S{step}"
+                or report["best"] != {"step": step, "loss": row["total"]}):
+            raise ValueError("inconsistent scratch winner")
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        raise ValueError(f"best-validation requires a consistent completed offline_scratch report: {lineage}") from exc
+    node = resolver.checkpoint(winner)
+    if node.effective_config.config.extensions.get("training_driver") != "offline_scratch":
+        raise ValueError("best-validation requires a registered offline_scratch checkpoint")
+    return node
+
+
 def source_record(resolver, lineage, generation):
     base = resolver.runs_root / "torus9"
     roots = [base / state / lineage for state in ("active", "archive")

@@ -302,7 +302,9 @@ class ContinuousTrainingRunnerV2(_core.ContinuousTrainingRunnerV2):
         manifest_path = parent.owner_root / "manifest.json"
         manifest = json.loads(manifest_path.read_text()) if manifest_path.exists() else {}
         parent_training = {
-            "seed": parent_effective.execution.get("training_master_seed"),
+            "seed": (parent_effective.training.get("training_seed")
+                     if parent_effective.extensions.get("training_driver") == "offline_scratch"
+                     else parent_effective.execution.get("training_master_seed")),
             "sampling": dict(parent_effective.replay.get("sampling") or {"mode": "uniform"}),
             "arm": manifest.get("experiment", {}).get("arm"),
         }
