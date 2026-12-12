@@ -582,7 +582,7 @@ class WorkflowRunner:
 
     @staticmethod
     def _select(config: Mapping[str, object], outputs: Mapping[str, object]) -> dict[str, object]:
-        if config.get("rule") == "arena-winner":
+        if config.get("rule") in {"arena-winner", "arena-series-winner"}:
             return WorkflowRunner._select_arena_winner(config, outputs)
         source_raw = config.get("source", config.get("candidates"))
         if source_raw is None:
@@ -662,7 +662,7 @@ class WorkflowRunner:
                     or choice.get("checkpoint") != arena.get(role + "_checkpoint")
                     or not isinstance(choice.get("effective_config"), Mapping)):
                 raise WorkflowDecisionRequired("Winner selection checkpoint identity does not match the Arena")
-        if wins == losses:
+        if wins == losses and config.get("rule") != "arena-series-winner":
             raise WorkflowDecisionRequired("Arena is tied; operator decision required before training")
         role = "candidate" if wins > losses else "reference"
         choice = choices[role]
@@ -672,7 +672,7 @@ class WorkflowRunner:
             "selected_key": role,
             "selected_score": wins if role == "candidate" else losses,
             "selected_effective_config": _jsonable(choice["effective_config"]),
-            "rule": "arena-winner:strict-wins-majority;tie=stop",
+            "rule": ("arena-series-winner:score-majority;tie=reference" if config.get("rule") == "arena-series-winner" else "arena-winner:strict-wins-majority;tie=stop"),
             "evaluation_id": arena.get("evaluation_id"),
             "evaluation_fingerprint": arena.get("evaluation_fingerprint"),
             "metrics": _jsonable(metrics),

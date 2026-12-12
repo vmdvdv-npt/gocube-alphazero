@@ -72,7 +72,7 @@ job**, проверьте реальные артефакты и выполни�
 ## Параметры и наследование
 
 Верхний уровень: `schema`, `run_id`, `topology`, `parent`, `training`, `arena`,
-`execution`, `ab_tests`, `arenas`, `self_play`, `winner_selection`, `offline_scratch`, `replay_budget`, `final_arena`, `policy_target_mix`, `learning_curve`. Неизвестные поля
+`execution`, `ab_tests`, `arenas`, `self_play`, `winner_selection`, `offline_scratch`, `replay_budget`, `final_arena`, `policy_target_mix`, `learning_curve`, `arena_series`. Неизвестные поля
 отвергаются. `run_id`, id теста/арены и имена arms: буквы, цифры, `_`, `-`, `.`,
 первый символ — буква или цифра. Один run_id нельзя перепрофилировать изменением JSON.
 `topology` по умолчанию `torus9`; остальные значения этим публичным job не поддерживаются.
@@ -947,7 +947,7 @@ Policy Surprise weight. This provenance does not change either sampler or Adam.
 маркера ломают contract test и блокируют новый запуск. Старые job продолжают
 исполняться на своём прежнем commit; новую инструкцию читайте вместе с этим pin.
 
-<!-- reviewed-interface-sha256: 6b16a77f77cda405f4cd38129f91a45ed446b79e6f8ad7fe19692989cc65ff85 -->
+<!-- reviewed-interface-sha256: 4b52e2cb7d6d6db7d39838ad6bfc7773e0ea5250d49cd9bd1dedd762da970169 -->
 
 ## B64 bounded performance audit
 
@@ -1273,3 +1273,17 @@ confirmation split and short budget before running that second job.
 на чтение checkpoint относятся к Torus9. Партии и результаты находятся
 в `runs/torus16/evaluations/<evaluation-id>/`. Страты стартов содержат
 2, 4, …, 16 случайных легальных ходов без пасов, цвета меняются в паре.
+
+## Sequential Arena selection
+
+The exclusive `arena_series` operator section runs registered checkpoints in order without training or self-play. Example:
+
+```json
+{"schema":"gocube-operator-job-v1", "run_id":"arena-series-example",
+ "arena_series":{"leader":"lineage/S122000", "challengers":["lineage/S118000","lineage/S114000","lineage/S104000"],
+ "games":768, "mcts_simulations":64, "master_seed":2026092902,
+ "tree_reuse":false, "execution":{"workers":16,"games_per_worker":12,
+ "inference_batch_rows":64,"inference_batch_wait_ms":4}}}
+```
+
+All selectors are resolved and SHA-verified before launch. Each challenger is the candidate against the current leader as reference; candidate replaces the leader only with more than half the points. A tie retains the reference. A complete VALID Arena with zero technical games and matching checkpoint identities is required before selection and the next Arena. The final `winner-N` workflow output contains the winner and the metrics of the final comparison. Each Arena uses the same seed and number of pairs, so it receives the same generated starting positions and color swaps. Each uses Golden, CUDA central inference, standard notifications, path resolver, and strict production checks. `execution` accepts workers (must be 16), games_per_worker, inference_batch_rows and inference_batch_wait_ms. Defaults are 8 contexts, cap 64 and wait 4 ms. Run the normal `job --check` and `job` commands; no other sections can accompany `arena_series`.

@@ -1,0 +1,22 @@
+{
+  "schema": "gocube-operator-job-v1",
+  "run_id": "arena-16x128-sequential-20261212-v1",
+  "arena_series": {
+    "leader": "torus9-offline-scratch-16x128-m250-m313-v1/S122000",
+    "challengers": [
+      "torus9-offline-scratch-16x128-m250-m313-v1/S118000",
+      "torus9-offline-scratch-16x128-m250-m313-v1/S114000",
+      "torus9-offline-scratch-16x128-m250-m313-v1/S104000"
+    ],
+    "games": 768,
+    "mcts_simulations": 64,
+    "master_seed": 2026092902,
+    "tree_reuse": false,
+    "execution": {
+      "workers": 16,
+      "games_per_worker": 12,
+      "inference_batch_rows": 64,
+      "inference_batch_wait_ms": 4
+    }
+  }
+}
