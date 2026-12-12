@@ -275,10 +275,8 @@ def game_targets(game, *, board=TORUS9) -> dict | None:
     final = game.validate(board=board)
     if game.technical_termination or not game.formal_result:
         raise ValueError('Technical game cannot enter adaptation replay')
-    if final is None:
-        final = core.torus9_state_from_identity(game.start_state, expected_komi=board.komi, board=board)
-        for action in game.final_action_trace:
-            final = core.apply_action(final, action).after
+    if board == TORUS9 and final.komi != board.komi:
+        raise ValueError("Torus state komi identity drift")
     if not final.is_terminal:
         raise ValueError('Terminal result/trace mismatch')
     if game.referee is None:

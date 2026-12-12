@@ -679,9 +679,10 @@ class Torus9SelfPlayPosition:
                 raise ValueError("Position differs from the rule-state trace")
             state = rule_state
             context = state.context()
-        elif rule_state is not None and board != TORUS9:
+        elif rule_state is not None:
             state = rule_state
-            if self.state != {"trace_prefix": self.ply - 1} and self.state != torus9_state_identity(state, board=board):
+            compact = board != TORUS9 and self.state == {"trace_prefix": self.ply - 1}
+            if not compact and self.state != torus9_state_identity(state, board=board):
                 raise ValueError("Board position differs from the trace")
             context = prepare_legal_actions(state)
         else:
@@ -745,16 +746,8 @@ class Torus9SelfPlayGameRecord:
         if board == TORUS9_RULES:
             from .torus9_rules import validate_record
             return validate_record(self)
-        if board != TORUS9:
-            state = torus9_state_from_identity(self.start_state, expected_komi=board.komi, board=board)
-            for ply, (position, action) in enumerate(zip(self.positions, self.final_action_trace), 1):
-                if position.ply != ply or position.selected_action != action:
-                    raise ValueError("Board action differs from the trace")
-                position.validate(expected_model_hash=self.model_hash, board=board, rule_state=state)
-                state = apply_action(state, action).after
-            if self.formal_area is not None:
-                raise ValueError("Unexpected external area for Golden board")
-            return state
+        if board != TORUS9 and self.formal_area is not None:
+            raise ValueError("Unexpected external area for Golden board")
         if self.referee is not None:
             from tools.arena_profiles.daoqi_referee import referee_contract, score_from_area
             komi = self.start_state["komi"]
@@ -764,8 +757,23 @@ class Torus9SelfPlayGameRecord:
                 raise ValueError("Daoqi ownership and result disagree")
         if self.formal_area is not None and (self.referee is None or self.formal_result is None):
             raise ValueError("Formal ownership requires a scored game with a pinned referee")
-        for position in self.positions:
-            position.validate(expected_model_hash=self.model_hash, board=board)
+        if board == TORUS9 and self.technical_termination is not None:
+            # Failed games can have partial traces and never produce targets.
+            for position in self.positions:
+                position.validate(expected_model_hash=self.model_hash, board=board)
+            return None
+
+        # Legacy 9x9 records also support komi 0.5. The target writer checks
+        # the requested training komi separately.
+        state = torus9_state_from_identity(
+            self.start_state, expected_komi=None if board == TORUS9 else board.komi, board=board,
+        )
+        for ply, (position, action) in enumerate(zip(self.positions, self.final_action_trace), 1):
+            if position.ply != ply or position.selected_action != action:
+                raise ValueError("Board action differs from the trace")
+            position.validate(expected_model_hash=self.model_hash, board=board, rule_state=state)
+            state = apply_action(state, action).after
+        return state
 
     def to_dict(self) -> dict[str, object]:
         payload = asdict(self)
@@ -796,14 +804,11 @@ def torus9_z_target(winner: str, side_to_move: str | Stone) -> tuple[float, floa
 
 
 def torus9_build_replay_samples(game: Torus9SelfPlayGameRecord) -> tuple[dict[str, object], ...]:
-    game.validate()
+    state = game.validate()
     if game.referee is not None:
         raise ValueError("Daoqi records require the five-channel referee-aware replay writer")
     if game.technical_termination is not None or game.formal_result is None:
         raise ValueError("Technical Torus 9×9 self-play games are excluded from replay")
-    state = torus9_state_from_identity(game.start_state)
-    for action in game.final_action_trace:
-        state = apply_action(state, action).after
     if not state.is_terminal:
         raise ValueError("Torus 9×9 replay did not reach DOUBLE_PASS")
     samples: list[dict[str, object]] = []
