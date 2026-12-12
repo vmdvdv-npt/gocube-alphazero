@@ -809,6 +809,19 @@ def run_arena(
             f"Arena profile {profile.profile_id!r} produced {len(tasks)} tasks "
             f"for requested games={config.games}"
         )
+    startset_artifact = {}
+    if external_player is not None:
+        startset = {
+            "schema": f"{external_player.topology}-frozen-startset-v1",
+            "master_seed": master_seed,
+            "pairs": [
+                {"start_id": task["start_id"], "state": task["state"], "trace": task["trace"]}
+                for task in tasks if task["candidate_black"]
+            ],
+        }
+        startset_path = output_dir / "startset.json"
+        _write_json(startset_path, {**startset, "fingerprint": sha256_fingerprint(startset)})
+        startset_artifact = {"startset_artifact": {"path": str(startset_path), "sha256": file_sha256(startset_path)}}
     if device.type == "cuda":
         measure_startup_phase("cuda_context_init", torch.cuda.init)
     candidate_model = measure_startup_phase(
@@ -2025,27 +2038,21 @@ def run_arena(
         "healthy_minimum": mean_batch_policy["healthy_minimum"],
     }
 
-    startset_artifact = {}
     if external_player is not None:
         from tools.arena_profiles.daoqi_report import external_report
 
-        startset = {
-            "schema": "torus9-frozen-startset-v1",
-            "master_seed": master_seed,
-            "pairs": [
-                {"start_id": task["start_id"], "state": task["state"], "trace": task["trace"]}
-                for task in tasks if task["candidate_black"]
-            ],
-        }
-        startset_path = output_dir / "startset.json"
-        _write_json(startset_path, {**startset, "fingerprint": sha256_fingerprint(startset)})
-        startset_artifact = {"startset_artifact": {"path": str(startset_path), "sha256": file_sha256(startset_path)}}
         summary["external_player"] = external_player.to_dict()
         summary["external_comparison"] = external_report(
             records, wall_time=wall_time, simulations=profile.simulations,
             go_rows=sum(batch_rows), daoqi=analysis.measurements(), gpu_memory=gpu_memory,
             gpu_utilization=gpu_utilization,
         )
+        if profile.profile_id == "torus16":
+            comparison_stats = summary["external_comparison"]
+            comparison_stats["search_scoring_limitation"] = "Daoqi scores terminal search leaves and final traces"
+            comparison_stats["system_peak_ram_gib"] = _hardware_metric("ram_used_gib").get("max")
+            completed = sum(step.get("simulations", 0) for row in records for step in row["action_trace"])
+            comparison_stats["gocube"].update(simulations=completed, simulations_per_second=completed / wall_time)
         if summary["valid_games"] and not summary["external_comparison"]["daoqi"]["precision_confirmed"]:
             telemetry["performance_failures"].append("daoqi_precision_unverified")
             telemetry["performance_status"] = "CRITICAL"

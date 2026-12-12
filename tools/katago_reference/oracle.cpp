@@ -36,10 +36,10 @@ struct OracleGame {
 #ifdef DAOQI_TORUS_REFERENCE
       history(board, P_BLACK, Rules(Rules::KO_POSITIONAL, Rules::SCORING_AREA, Rules::TAX_NONE,
                                      false, false, Rules::WHB_ZERO, false, komi), 0) {
-    if(x != 9 || y != 9)
-      throw std::runtime_error("Daoqi rule oracle requires 9x9");
+    if(x != y || (x != 9 && x != 16))
+      throw std::runtime_error("Daoqi rule oracle requires 9x9 or 16x16");
     if(komi != 0.5f && komi != 1.5f && komi != 2.5f && komi != 3.5f && komi != 4.5f)
-      throw std::runtime_error("Unsupported Daoqi Torus9 komi");
+      throw std::runtime_error("Unsupported Daoqi komi");
 #else
       history(board, P_BLACK, RULES, 0, BoardHistoryModes()) {
     if(komi != KOMI)
@@ -183,22 +183,22 @@ struct OracleGame {
 
 #ifdef DAOQI_TORUS_REFERENCE
   json scoreBoard(const json& colors) {
-    if(!colors.is_array() || colors.size() != 81)
-      throw std::runtime_error("Expected 81 terminal board colors");
+    if(!colors.is_array() || colors.size() != xSize*ySize)
+      throw std::runtime_error("Expected all terminal board colors");
     auto stones = colors.get<std::vector<int>>();
     // Install each chain starting at a permanent liberty. This keeps every
     // partial chain live while using the pinned engine's normal board API.
-    std::vector<bool> seen(81, false);
-    auto neighbors = [](int i) {
-      int x = i % 9, y = i / 9;
-      return std::array<int,4>{y*9+(x+8)%9, y*9+(x+1)%9, ((y+8)%9)*9+x, ((y+1)%9)*9+x};
+    std::vector<bool> seen(xSize*ySize, false);
+    auto neighbors = [this](int i) {
+      int x = i % xSize, y = i / xSize;
+      return std::array<int,4>{y*xSize+(x+xSize-1)%xSize, y*xSize+(x+1)%xSize, ((y+xSize-1)%xSize)*xSize+x, ((y+1)%xSize)*xSize+x};
     };
-    for(int i = 0; i < 81; i++)
+    for(int i = 0; i < xSize*ySize; i++)
       if(!colors.at(i).is_number_integer() || stones[i] < 0 || stones[i] > 2)
         throw std::runtime_error("Invalid terminal board color");
     for(Color color : {C_BLACK, C_WHITE}) {
       std::vector<int> queue;
-      for(int i = 0; i < 81; i++)
+      for(int i = 0; i < xSize*ySize; i++)
         if(stones[i] == color)
           for(int adj : neighbors(i))
             if(stones[adj] == C_EMPTY) {
@@ -208,7 +208,7 @@ struct OracleGame {
             }
       for(size_t cursor = 0; cursor < queue.size(); cursor++) {
         int i = queue[cursor];
-        board.setStone(point(i % 9, i / 9), color);
+        board.setStone(point(i % xSize, i / xSize), color);
         for(int adj : neighbors(i))
           if(stones[adj] == color && !seen[adj]) {
             seen[adj] = true;
@@ -216,16 +216,16 @@ struct OracleGame {
           }
       }
     }
-    for(int i = 0; i < 81; i++)
-      if(board.colors[point(i % 9, i / 9)] != stones[i])
+    for(int i = 0; i < xSize*ySize; i++)
+      if(board.colors[point(i % xSize, i / xSize)] != stones[i])
         throw std::runtime_error("Terminal board contains a chain without liberties");
     Color area[Board::MAX_ARR_SIZE];
     history.clear(board, P_BLACK, history.rules, 0);
     history.endAndScoreGameNow(board, area);
     json formalArea = json::array();
-    for(int i = 0; i < 81; i++)
-      formalArea.push_back((int)area[point(i % 9, i / 9)]);
-    return {{"ok", true}, {"protocol", BOARD_SCORE_PROTOCOL}, {"katago_commit", PINNED_COMMIT},
+    for(int i = 0; i < xSize*ySize; i++)
+      formalArea.push_back((int)area[point(i % xSize, i / xSize)]);
+    return {{"ok", true}, {"protocol", xSize == 9 ? BOARD_SCORE_PROTOCOL : "daoqi-torus16-score-board-v1"}, {"katago_commit", PINNED_COMMIT},
             {"rules", history.rules.toJson()}, {"board", colors}, {"formal_area", formalArea},
             {"final_score", history.finalWhiteMinusBlackScore},
             {"winner", history.winner == P_BLACK ? "black" : history.winner == P_WHITE ? "white" : "draw"}};
@@ -255,7 +255,7 @@ struct OracleGame {
        history.consecutiveEndingPasses != 2)
       throw std::runtime_error("Trace did not finish with two passes");
     json result = snapshot();
-    result["protocol"] = REFEREE_PROTOCOL;
+    result["protocol"] = xSize == 9 ? REFEREE_PROTOCOL : "daoqi-torus16-score-trace-v1";
     result["rules"] = history.rules.toJson();
     return result;
   }
@@ -296,10 +296,12 @@ int main() {
           std::cout << game->snapshot().dump() << std::endl;
 #ifdef DAOQI_TORUS_REFERENCE
         } else if(op == "score_trace") {
-          OracleGame scoringGame(9, 9, command.at("komi").get<float>());
+          int size = command.value("size", 9);
+          OracleGame scoringGame(size, size, command.at("komi").get<float>());
           std::cout << scoringGame.scoreTrace(command.at("actions")).dump() << std::endl;
         } else if(op == "score_board") {
-          OracleGame scoringGame(9, 9, command.at("komi").get<float>());
+          int size = command.value("size", 9);
+          OracleGame scoringGame(size, size, command.at("komi").get<float>());
           std::cout << scoringGame.scoreBoard(command.at("board")).dump() << std::endl;
 #endif
         } else if(op == "setup") {

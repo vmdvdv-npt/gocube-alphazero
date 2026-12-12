@@ -14,8 +14,13 @@ case "${1:-}" in
     mkdir -p "$ROOT/external/daoqi"
     exec 9>"$ROOT/external/daoqi/oracle-build.lock"
     flock 9
-    "$ROOT/tools/daoqi/install.sh" --source-only
-    SOURCE="$ROOT/external/daoqi/KataGo"
+    if [[ -n ${2:-} ]]; then
+      SOURCE="$2"
+      [[ $(git -C "$SOURCE" rev-parse HEAD) == "$SHA" && -z $(git -C "$SOURCE" status --porcelain) ]] || exit 3
+    else
+      "$ROOT/tools/daoqi/install.sh" --source-only
+      SOURCE="$ROOT/external/daoqi/KataGo"
+    fi
     BUILD="$ROOT/external/daoqi/build/oracle-$SHA"
     DEFINES+=("-DDAOQI_TORUS_REFERENCE")
     ;;

@@ -315,7 +315,7 @@ def run_arena(
         external_player = DaoqiPlayer.verify(raw_reference)
     if isinstance(candidate_path, Mapping):
         if candidate_identity is None:
-            candidate_identity = resolve_checkpoint(candidate_path, topology=topology)
+            candidate_identity = resolve_checkpoint(candidate_path, topology="torus9" if topology == "torus16" else topology)
         candidate_path = candidate_identity.path
     else:
         candidate_path = Path(candidate_path).resolve()

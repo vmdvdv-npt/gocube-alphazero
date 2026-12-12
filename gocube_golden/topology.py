@@ -239,3 +239,13 @@ def permute_topology(
 TORUS_5X5 = torus_5x5()
 TORUS_9X9 = torus_9x9()
 TORUS_9X9_TOPOLOGY_FINGERPRINT = TORUS_9X9.fingerprint
+
+# Evaluation-only graph. No training binding or lineage is registered.
+_T16_ID = "torus-16x16-row-major-v1"
+TORUS_16X16 = GoldenTopology(
+    topology_id=_T16_ID,
+    adjacency=_torus_adjacency(16, 16),
+    fingerprint=_fingerprint(_torus_identity_payload(_T16_ID, 16, 16)),
+    kind="torus",
+    dimensions=(16, 16),
+)

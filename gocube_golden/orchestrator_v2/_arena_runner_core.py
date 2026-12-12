@@ -60,18 +60,22 @@ def torus9_startset_ref(*, master_seed: int, games: int) -> StartsetRef:
     seed and pair count.  The artifact reference is an identity descriptor,
     not a checkpoint or a file to be copied into the run.
     """
+    return _paired_starts("torus9", master_seed, games)
+
+
+def _paired_starts(topology, master_seed, games):
     if games <= 0 or games % 2:
         raise ValueError("Arena games must be a positive even number")
     descriptor = {
-        "generator": "torus9-evaluation-starts-v2",
+        "generator": f"{topology}-evaluation-starts-v2",
         "master_seed": int(master_seed),
         "pairs": int(games) // 2,
         "schema": "golden-evaluation-startset-v2",
     }
     fingerprint = sha256_fingerprint(descriptor)
     return StartsetRef(
-        id="torus9-evaluation-starts-v2",
-        artifact=ArtifactRef("startsets/torus9-evaluation-starts-v2.json", fingerprint),
+        id=f"{topology}-evaluation-starts-v2",
+        artifact=ArtifactRef(f"startsets/{topology}-evaluation-starts-v2.json", fingerprint),
         fingerprint=fingerprint,
     )
 
@@ -103,13 +107,20 @@ class ArenaRunRequest:
             raise TypeError("candidate must be resolved by ArtifactResolver")
         if not isinstance(self.reference, (ResolvedCheckpointNode, DaoqiPlayer)):
             raise TypeError("reference must be a resolved checkpoint or pinned external player")
-        if self.candidate.topology != self.reference.topology:
+        if self.profile == "torus16":
+            from tools.arena_profiles.torus16 import M313
+            if (not isinstance(self.reference, DaoqiPlayer) or self.reference.topology != "torus16"
+                    or self.candidate.topology != "torus9" or self.candidate.ref.sha256 != M313
+                    or self.reference.options.visits != 64 or self.reference.options.precision != "fp32"
+                    or self.scientific_contract is not None):
+                raise ValueError("Torus16 requires a Torus9 source and Daoqi16")
+        elif self.candidate.topology != self.reference.topology:
             raise ValueError("Arena players must share topology")
         if isinstance(self.reference, DaoqiPlayer):
             profile = get_profile(self.profile)
             if (self.output_dir is not None or profile.referee != "daoqi" or profile.komi != 1.5
-                    or profile.watchdog != 1000 or self.config.device not in ("cuda", "cuda:0")):
-                raise ValueError("External Daoqi requires canonical CUDA Torus9 Arena with Daoqi referee, komi 1.5, and 1000-move limit")
+                    or profile.watchdog != (3160 if self.profile == "torus16" else 1000) or self.config.device not in ("cuda", "cuda:0")):
+                raise ValueError("External Daoqi requires canonical CUDA Arena with Daoqi referee, komi 1.5 and profile move limit")
         if int(self.config.games) <= 0 or int(self.config.games) % 2:
             raise ValueError("Arena games must be a positive even number")
         if self.output_dir is not None:
@@ -519,10 +530,10 @@ class ArenaRunner:
             )
         else:
             if self.runs_root is None:
-                output = evaluation_dir(request.candidate.topology, run_id).resolve()
+                output = evaluation_dir(request.reference.topology, run_id).resolve()
             else:
                 output = run_storage.evaluation_dir(
-                    request.candidate.topology, run_id, runs_root=self.runs_root,
+                    request.reference.topology, run_id, runs_root=self.runs_root,
                 ).resolve()
 
         reclaimed_output = False

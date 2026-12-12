@@ -388,7 +388,9 @@ def _standalone_arena_request(raw: Mapping[str, object], resolver: ArtifactResol
         reference = DaoqiPlayer.verify(external_raw)
     else:
         reference = resolver.checkpoint(reference_raw)  # type: ignore[arg-type]
-    if candidate.topology != reference.topology:
+    transfer = (isinstance(external_raw, Mapping) and reference.topology == "torus16"
+                and candidate.topology == "torus9" and raw.get("profile") == "torus16")
+    if candidate.topology != reference.topology and not transfer:
         raise ValueError("Arena candidate/reference topologies differ")
     binding = get_topology_binding(candidate.topology)
     raw_config = raw.get("arena_config", raw.get("config"))
@@ -411,7 +413,10 @@ def _standalone_arena_request(raw: Mapping[str, object], resolver: ArtifactResol
             if key in raw_config and key not in search_source:
                 search_source[key] = raw_config[key]
     search = _arena_search(search_source, config)
-    if candidate.topology == "torus9":
+    if transfer:
+        if search or "startset" in raw:
+            raise ValueError("Fixed Torus16 protocol does not accept overrides")
+    elif candidate.topology == "torus9":
         profile = _torus_profile_with_search(profile, search)
     elif search:
         if "komi" in search:
@@ -440,7 +445,8 @@ def _standalone_arena_request(raw: Mapping[str, object], resolver: ArtifactResol
             size=int(getattr(default_profile, "size")),
             search_config=cube_search,
         ).profile_id
-    binding.validate_arena_profile(profile, candidate.effective_config.config)
+    if not transfer:
+        binding.validate_arena_profile(profile, candidate.effective_config.config)
     requested_execution_commit = raw.get("execution_code_commit")
     if requested_execution_commit is None:
         execution_code_commit = execution_commit_from_lineage(candidate.owner_root)
@@ -459,6 +465,9 @@ def _standalone_arena_request(raw: Mapping[str, object], resolver: ArtifactResol
         if startset_raw is None
         else StartsetRef.from_dict(startset_raw)  # type: ignore[arg-type]
     )
+    if transfer:
+        from ._arena_runner_core import _paired_starts
+        startset = _paired_starts("torus16", seed, config.games)
     return ArenaRunRequest(
         candidate=candidate,
         reference=reference,
