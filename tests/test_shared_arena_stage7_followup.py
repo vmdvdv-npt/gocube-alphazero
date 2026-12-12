@@ -314,6 +314,8 @@ def test_cube_four_games_use_four_real_lanes_and_central_batching(
     assert sum(telemetry["worker_blocked_on_inference_calls"]) == telemetry["inference_requests"]
     assert telemetry["end_to_end_inference_ms"]["count"] == telemetry["inference_requests"]
     assert int(telemetry["max_inference_batch_rows"]) > 1
+    assert telemetry["inference"]["cuda_graph_replays"] == 0
+    assert telemetry["inference"]["cuda_graph_rows"] == 0
 
     rows = [
         json.loads(line)
