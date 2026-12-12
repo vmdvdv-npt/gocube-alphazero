@@ -679,6 +679,11 @@ class Torus9SelfPlayPosition:
                 raise ValueError("Position differs from the rule-state trace")
             state = rule_state
             context = state.context()
+        elif rule_state is not None and board != TORUS9:
+            state = rule_state
+            if self.state != {"trace_prefix": self.ply - 1} and self.state != torus9_state_identity(state, board=board):
+                raise ValueError("Board position differs from the trace")
+            context = prepare_legal_actions(state)
         else:
             state = torus9_state_from_identity(self.state, board=board)
             context = prepare_legal_actions(state)
@@ -735,11 +740,21 @@ class Torus9SelfPlayGameRecord:
             raise ValueError("Formal Torus 9×9 game lacks a result")
         if self.technical_termination is not None and self.formal_result is not None:
             raise ValueError("Technical Torus 9×9 game cannot have WDL result")
-        if len(self.positions) != len(self.final_action_trace) and self.technical_termination is None:
+        if len(self.positions) != len(self.final_action_trace) and (self.technical_termination is None or board not in (TORUS9, TORUS9_RULES)):
             raise ValueError("Torus 9×9 trace length drift")
         if board == TORUS9_RULES:
             from .torus9_rules import validate_record
             return validate_record(self)
+        if board != TORUS9:
+            state = torus9_state_from_identity(self.start_state, expected_komi=board.komi, board=board)
+            for ply, (position, action) in enumerate(zip(self.positions, self.final_action_trace), 1):
+                if position.ply != ply or position.selected_action != action:
+                    raise ValueError("Board action differs from the trace")
+                position.validate(expected_model_hash=self.model_hash, board=board, rule_state=state)
+                state = apply_action(state, action).after
+            if self.formal_area is not None:
+                raise ValueError("Unexpected external area for Golden board")
+            return state
         if self.referee is not None:
             from tools.arena_profiles.daoqi_referee import referee_contract, score_from_area
             komi = self.start_state["komi"]

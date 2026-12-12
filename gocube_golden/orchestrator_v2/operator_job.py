@@ -24,6 +24,7 @@ from ..torus9_m137_5ch import SCRATCH_ARCHITECTURE_ID, RULES_ARCHITECTURE_ID
 from ..board_spec import TORUS9_RULES
 from ..torus9_rules import MODES, contract as rule_contract
 from ..torus9_five_channel_training import SCHEMA as DRIVER, validate_config
+from .board_mix import BOARDS, BoardMix
 from .continuous_training import ContinuousTrainingConfig
 from .experiment_plan import ExperimentConfig
 from .immutable_runtime import resolve_execution_commit
@@ -287,7 +288,7 @@ def parse_job(value, *, legacy_referee=False):
 
     self_play = None
     if 'self_play' in raw:
-        self_play = _object(raw['self_play'], {'search_mode', 'pcr', 'master_seed', 'tree_reuse', 'rules'}, 'self_play')
+        self_play = _object(raw['self_play'], {'search_mode', 'pcr', 'master_seed', 'tree_reuse', 'rules', 'board_mix'}, 'self_play')
         if 'rules' in self_play and (legacy_referee or self_play['rules'] not in MODES):
             raise ValueError('self_play.rules requires chinese, japanese or mixed on the current Daoqi runtime')
         if 'tree_reuse' in self_play:
@@ -429,6 +430,11 @@ def parse_job(value, *, legacy_referee=False):
 
     parent = raw.get("parent")
     training_requested = training["iterations"] != 0
+    if self_play and "board_mix" in self_play:
+        if (legacy_referee or not training_requested or normalized_tests or winner_selection
+                or "replay_budget" in raw or "rules" in self_play):
+            raise ValueError("board_mix requires ordinary online training without rules or A/B")
+        BoardMix.parse(self_play["board_mix"], training["games_per_iteration"], training["updates_per_iteration"])
     if self_play and "rules" in self_play:
         if not training_requested or normalized_tests or winner_selection or "replay_budget" in raw:
             raise ValueError("self_play.rules requires ordinary online training with an explicit parent")
@@ -523,7 +529,22 @@ def _require_five_channel_checkpoint(node, label, *, rules=None):
         raise ValueError(f"{label} must use the current 5-channel Torus9 network")
 
 
-def _base_config(parent, *, historical_replay=True):
+def _check_board_models(learner, sizes):
+    """Preflight each geometry against the real parent on CPU, without games."""
+    import torch
+    with torch.no_grad():
+        for size in sizes:
+            board = BOARDS[size]
+            model = learner.board_model(board)
+            sample = torch.zeros(1, *board.observation_shape)
+            sample[:, 2] = sample[:, 4] = 1
+            heads = model.forward_auxiliary(sample)
+            expected = [(1, board.action_count), (1, 3), (1, board.point_count, 3), (1,)]
+            if [tuple(y.shape) for y in heads] != expected or not all(torch.isfinite(y).all() for y in heads):
+                raise ValueError(f"Invalid board_mix model output for {board.name}")
+
+
+def _base_config(parent, *, historical_replay=True, board_sizes=None):
     """Inherit ordinary config, or bind the completed adaptation's replay."""
     effective = parent.effective_config.config
     if effective.compatibility.get("evaluation_only"):
@@ -532,6 +553,13 @@ def _base_config(parent, *, historical_replay=True):
         raise ValueError("Diagnostic checkpoints are evaluation-only; training promotion requires a separate contract")
     if effective.extensions.get("training_driver") == DRIVER:
         config = effective.to_dict()
+        if board_sizes and "board_mix" in config["self_play"]:
+            from ..torus9_five_channel_training import OrdinaryTrainer
+            learner = OrdinaryTrainer(parent.path, seed=effective.execution["training_master_seed"],
+                                      learning_rate=effective.training["learning_rate"])
+            if learner.parent_metadata.get("board_targets") != config["replay"].get("board_targets"):
+                raise ValueError("Checkpoint disagrees with board_mix targets")
+            _check_board_models(learner, board_sizes)
         # Offline replay is an experiment input, never an inherited training mode.
         for key in ("scratch_parent", "offline_ab_replay", "policy_surprise_spec", "policy_surprise_cache", "replay_budget"):
             config["extensions"].pop(key, None)
@@ -555,6 +583,8 @@ def _base_config(parent, *, historical_replay=True):
         learner = OrdinaryTrainer(parent.path, seed=seed, learning_rate=meta["learning_rate"])
         if meta != {**learner.parent_metadata, "artifact_sha256": parent.ref.sha256}:
             raise ValueError("Scratch checkpoint differs from registered metadata")
+        if board_sizes:
+            _check_board_models(learner, board_sizes)
         adam = effective.training["adam"]
         if any(tuple(group["betas"]) != (adam["beta1"], adam["beta2"]) or group["eps"] != adam["eps"]
                for group in learner.optimizer.param_groups):
@@ -677,7 +707,17 @@ def _effective(base, training, arena, self_play=None, offline=None, *, daoqi):
     if offline is not None:
         cfg["extensions"]["offline_ab_replay"] = offline
     mode = (self_play or {}).get("rules")
-    if mode is not None:
+    if "board_mix" in cfg["self_play"]:
+        if (offline is not None or cfg["compatibility"].get("architecture_id") != SCRATCH_ARCHITECTURE_ID
+                or "board_mix" not in (self_play or {})):
+            raise ValueError("board_mix requires an explicit mix and online 5CH scratch parent")
+        mix = BoardMix.parse(self_play["board_mix"], training["games_per_iteration"], training["updates_per_iteration"])
+        if "board_mix" in base["self_play"] and set(base["self_play"]["board_mix"]) != set(mix.games):
+            raise ValueError("Changing the set of board_mix sizes requires a fresh scratch parent")
+        if "board_mix" not in base["self_play"] and "scratch_parent" not in cfg["extensions"]:
+            raise ValueError("Start board_mix from a trained offline scratch checkpoint")
+        cfg["replay"]["board_targets"] = mix.targets
+    elif mode is not None:
         if (offline is not None or not daoqi or cfg["compatibility"].get("architecture_id")
                 not in (SCRATCH_ARCHITECTURE_ID, RULES_ARCHITECTURE_ID)):
             raise ValueError("Rule conditioning requires an online Torus9 scratch or derived ordinary checkpoint")
@@ -886,6 +926,7 @@ def compile_job(value, *, runs_root=None, resolver=None, default_daoqi=True, exe
     # Historical replay-budget panels use Golden targets and Golden evaluation.
     if job.get("replay_budget"):
         default_daoqi = False
+    mixed_boards = "board_mix" in job.get("self_play", {})
     selection = job.get("winner_selection")
     if selection is not None:
         item = {"id": "winner-selection", **selection}
@@ -924,7 +965,10 @@ def compile_job(value, *, runs_root=None, resolver=None, default_daoqi=True, exe
         else:
             parent = resolve_parent(job["parent"], resolver=resolver)
             need_history = not default_daoqi or any("offline_replay" in test for test in job["ab_tests"])
-            base = _base_config(parent, historical_replay=need_history)
+            if mixed_boards:
+                base = _base_config(parent, historical_replay=False, board_sizes=job["self_play"]["board_mix"])
+            else:
+                base = _base_config(parent, historical_replay=need_history)
             if base["compatibility"].get("input_channels") not in (5, TORUS9_RULES.input_channels):
                 raise ValueError("Simple jobs cannot launch retired 6-channel training")
             if training_requested:
@@ -942,7 +986,7 @@ def compile_job(value, *, runs_root=None, resolver=None, default_daoqi=True, exe
                 "arena_reference_gap": arena["every_iterations"],
                 "arena_reference_parent": arena.get("compare_to_parent", False),
                 "arena_config": _arena_execution(arena),
-                "arena_profile": _arena_profile(arena, daoqi=default_daoqi, rules=job.get("self_play", {}).get("rules")),
+                "arena_profile": _arena_profile(arena, daoqi=default_daoqi and not mixed_boards, rules=job.get("self_play", {}).get("rules")),
                 "arena_master_seed": ARENA_RUN_MASTER_SEED,
                 "arena_workload": {
                     "mode": "diagnostic-only",
@@ -1050,7 +1094,7 @@ def compile_job(value, *, runs_root=None, resolver=None, default_daoqi=True, exe
         if 'rules' in job.get('self_play', {}):
             item['referee'] = job['self_play']['rules']
         _require_five_channel_checkpoint(reference, 'Final Arena reference', rules=item.get('referee'))
-        step = _arena_step(job, item, parent, reference, previous, daoqi=default_daoqi, execution_commit=execution_commit)
+        step = _arena_step(job, item, parent, reference, previous, daoqi=default_daoqi and not mixed_boards, execution_commit=execution_commit)
         step['config']['candidate_checkpoint'] = {'$ref': 'training.outputs.checkpoint'}
         step['config']['candidate_label'] = 'training-final'
         steps.append(step)

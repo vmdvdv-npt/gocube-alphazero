@@ -215,7 +215,10 @@ class _Torus9CooperativeGame:
                 )
                 self.positions.append(_t9.Torus9SelfPlayPosition(
                     ply=ply,
-                    state=_t9.torus9_state_identity(self.state, board=self.context.board),
+                    # Large boards reconstruct superko from the trace. Copying the
+                    # full history at every ply would cost O(area * moves²) per game.
+                    state=(_t9.torus9_state_identity(self.state, board=self.context.board)
+                           if self.context.board in (TORUS9, TORUS9_RULES) else {"trace_prefix": ply - 1}),
                     side_to_move=self.state.side_to_move.name,
                     root_visits=tuple(int(value) for value in step.root_visits),
                     pi=tuple(float(value) for value in step.pi),

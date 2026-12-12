@@ -76,6 +76,12 @@ def format_training_started(*, topology: str, lineage_id: str, parent_label: str
         lines.append(f"replay={replay_generations} generations / {cap_text}")
     sampling = dict(replay.get("sampling") or {"mode": "uniform"})
     sampling_text = str(sampling["mode"]) + (" (offline)" if offline else " (online)")
+    if "board_mix" in self_play:
+        from .board_mix import BoardMix
+        mix = BoardMix.parse(self_play["board_mix"], games, steps)
+        sampling_text = ", ".join(f"{size}×{size} {mix.games[size]} games / {mix.updates[size]} updates"
+                                  for size in mix.games)
+        sampling_text += " (uniform positions per size, Arena 9×9)"
     if self_play.get("rules") == "mixed":
         sampling_text = "50% chinese / 50% japanese, uniform positions within each profile"
     parent_sampling = _pick(parent_training, "sampling")

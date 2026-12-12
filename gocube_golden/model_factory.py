@@ -136,6 +136,20 @@ def transfer_model(source, board: BoardSpec):
     return target.to(next(source.parameters()).device)
 
 
+def shared_board_model(source, board: BoardSpec):
+    """Keep canonical graph buffers per size and one set of live Adam parameters."""
+    if not isinstance(source, ScratchGraphNet) or source.board != TORUS9 or board.input_channels != 5:
+        raise ValueError("Expected a five-channel Torus9 scratch model")
+    if board == TORUS9:
+        return source
+    target = transfer_model(source, board)
+    parameters = dict(source.named_parameters())
+    target.load_state_dict({**dict(target.named_buffers()), **parameters}, strict=True, assign=True)
+    if any(p is not parameters[name] for name, p in target.named_parameters()):
+        raise RuntimeError("Board view lost shared parameters")
+    return target
+
+
 def extend_rule_inputs(source):
     """Zero-initialize only the additional input columns for a fresh lineage."""
     if source.board != TORUS9 or not isinstance(source, ScratchGraphNet):

@@ -95,14 +95,20 @@ class BoardSearchContract(RunOwnedTorus9SelfPlaySearchContract):
     board: BoardSpec = TORUS9
     pcr: PlayoutCapRandomization | None = None
 
+    @staticmethod
+    def move_limit(board):
+        return max(500, (500 * board.point_count + 80) // 81)
+
     def validate(self):
+        if self.watchdog != self.move_limit(self.board):
+            raise ValueError("Board move limit mismatch")
         if self.contract_id != core.search_id_for(self.board) or self.komi != self.board.komi:
             raise ValueError("Self-play contract differs from selected board")
         if self.pcr is not None and not isinstance(self.pcr, PlayoutCapRandomization):
             raise ValueError("Invalid playout caps")
         RunOwnedTorus9SelfPlaySearchContract(**{
             f.name: getattr(self, f.name) for f in fields(RunOwnedTorus9SelfPlaySearchContract)
-            if f.name != "contract_id"
+            if f.name not in ("contract_id", "watchdog")
         }).validate()
 
     @property
@@ -129,7 +135,8 @@ class AdaptationSelfPlayAdapter(Torus9SelfPlayAdapter):
         else:
             if referee is not None and board != TORUS9_RULES:
                 raise ValueError('Daoqi requires Torus9')
-            contract = BoardSearchContract(**settings, board=board, contract_id=core.search_id_for(board), pcr=caps)
+            contract = BoardSearchContract(**settings, board=board, contract_id=core.search_id_for(board),
+                                           watchdog=BoardSearchContract.move_limit(board), pcr=caps)
         contract.validate()
         if (referee is None) != (daoqi_oracle is None):
             raise ValueError('Daoqi self-play requires both the pinned rules and a prepared oracle')
@@ -196,10 +203,18 @@ class _GameUnpickler(pickle.Unpickler):
 def selfplay(model, *, checkpoint, run_id, ids, seed, device='cuda', workers=16,
              simulations=200, progress=None, search_mode='fixed', pcr=None, tree_reuse=False,
              pause_signal=None, snapshot_factory=None, recovering=False, offset=0,
-             referee=None, daoqi_oracle=None):
+             referee=None, daoqi_oracle=None, board_model=None):
     from gocube_golden.orchestrator_v2.execution_permit import require_engine_execution
     require_engine_execution('gocube_golden/torus9_adaptation.py:selfplay', action='selfplay',
                              topology=getattr(model, 'board', TORUS9).name)
+    if board_model is not None:
+        from .orchestrator_v2.board_mix import BOARDS
+        source = dict(model.named_parameters())
+        if (model.board != TORUS9 or board_model.board not in BOARDS.values()
+                or source.keys() != dict(board_model.named_parameters()).keys()
+                or any(source[name] is not p for name, p in board_model.named_parameters())):
+            raise ValueError("Mixed self-play requires a board view of the authorized actor")
+        model = board_model
     adapter = AdaptationSelfPlayAdapter(model, run_id=run_id, checkpoint=checkpoint,
                                         seed=seed, device=device, simulations=simulations,
                                         search_mode=search_mode, pcr=pcr, tree_reuse=tree_reuse,
@@ -260,7 +275,7 @@ def game_targets(game, *, board=TORUS9) -> dict | None:
     final = game.validate(board=board)
     if game.technical_termination or not game.formal_result:
         raise ValueError('Technical game cannot enter adaptation replay')
-    if board != TORUS9_RULES:
+    if final is None:
         final = core.torus9_state_from_identity(game.start_state, expected_komi=board.komi, board=board)
         for action in game.final_action_trace:
             final = core.apply_action(final, action).after
@@ -283,8 +298,15 @@ def game_targets(game, *, board=TORUS9) -> dict | None:
         from tools.arena_profiles.daoqi_referee import installed_oracle
         oracle = installed_oracle()
         phase_moves = [0, 0, 0]
+    replay = (core.torus9_state_from_identity(game.start_state, expected_komi=board.komi, board=board)
+              if board not in (TORUS9, TORUS9_RULES) else None)
     for p in game.positions:
-        if board == TORUS9_RULES:
+        if replay is not None:
+            state = replay
+            replay = core.apply_action(state, p.selected_action).after
+            if p.training_eligible:
+                context = core.prepare_legal_actions(state)
+        elif board == TORUS9_RULES:
             state = read_state(oracle, final.profile, p.state["trace"])
             phase_moves[state.phase] += 1
             p.validate(expected_model_hash=game.model_hash, board=board, rule_state=state)
@@ -503,17 +525,18 @@ class AdaptationTrainer:
         return {k: torch.stack([g[k][j] for g, j in zip(chosen, indices)]).to(device)
                 for k in ('observation', 'pi', 'z', 'ownership', 'score')}
 
-    def losses(self, batch, *, evaluation_metrics=False):
+    def losses(self, batch, *, evaluation_metrics=False, model=None):
+        model = self.model if model is None else model
         from .training_profile import measured
-        policy, value, ownership, score = measured('forward', lambda: self.model.forward_auxiliary(batch['observation']))
+        policy, value, ownership, score = measured('forward', lambda: model.forward_auxiliary(batch['observation']))
         losses = {
             'policy': measured('loss.policy', lambda: -(batch['pi'] * F.log_softmax(policy, 1)).sum(1).mean()),
             'wdl': measured('loss.wdl', lambda: -(batch['z'] * F.log_softmax(value, 1)).sum(1).mean()),
-            'ownership': measured('loss.ownership', lambda: F.cross_entropy(ownership.reshape(-1, self.model.board.ownership_classes), batch['ownership'].reshape(-1))),
+            'ownership': measured('loss.ownership', lambda: F.cross_entropy(ownership.reshape(-1, model.board.ownership_classes), batch['ownership'].reshape(-1))),
             'score': measured('loss.score', lambda: F.mse_loss(score, batch['score'])),
         }
         metrics = {'brier': measured('metric.brier', lambda: ((value.softmax(1) - batch['z']) ** 2).sum(1).mean()),
-                   'score_mae_points': measured('metric.score_mae_points', lambda: ((score - batch['score']).abs() * self.model.board.score_scale).mean()),
+                   'score_mae_points': measured('metric.score_mae_points', lambda: ((score - batch['score']).abs() * model.board.score_scale).mean()),
                    'policy_entropy': measured('metric.policy_entropy', lambda: -(policy.softmax(1) * policy.log_softmax(1)).sum(1).mean())}
         if evaluation_metrics:
             metrics['policy_kl'] = F.kl_div(policy.log_softmax(1), batch['pi'], reduction='batchmean')
