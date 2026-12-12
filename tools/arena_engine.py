@@ -10,6 +10,7 @@ Game/topology semantics live in ArenaProfile adapters under tools/arena_profiles
 from __future__ import annotations
 
 from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import json
@@ -633,6 +634,34 @@ class _WorkerTaskQueue:
             return self.global_queue.get_nowait()
 
 
+def _batch_slots(
+    segments: Sequence[Mapping[str, object]], workers: int, lanes: int
+) -> torch.Tensor:
+    """Map request order to distinct rows in the worker-major shared tensors."""
+    slots: list[int] = []
+    for segment in segments:
+        worker = int(segment["worker_id"])
+        lane = int(segment["lane_id"])
+        rows = int(segment["rows"])
+        if not (0 <= worker < workers and 0 <= lane < lanes and 0 < rows <= lanes - lane):
+            raise RuntimeError("Arena inference segment outside worker slots")
+        first = worker * lanes + lane
+        slots.extend(range(first, first + rows))
+    if len(set(slots)) != len(slots):
+        raise RuntimeError("Arena inference batch has overlapping worker slots")
+    return torch.tensor(slots, dtype=torch.long)
+
+
+def _scatter_heads(
+    shared_policy: torch.Tensor, shared_wdl: torch.Tensor,
+    slots: torch.Tensor, policy: torch.Tensor, wdl: torch.Tensor,
+) -> None:
+    # Publish both heads before waking any lane. Each lane has at most one
+    # outstanding ticket and cannot reuse its slot until it reads the reply.
+    for shared, head in ((shared_policy, policy), (shared_wdl, wdl)):
+        shared.flatten(0, 1).index_copy_(0, slots, head.to(dtype=shared.dtype))
+
+
 def _terminate(processes: Sequence[Any]) -> None:
     for process in processes:
         if process.is_alive():
@@ -883,27 +912,16 @@ def run_arena(
             for _ in range(config.workers)
         ]
         start_event = ctx.Event()
-        shared_inputs = [
-            torch.empty(
-                (config.games_per_worker, *profile.observation_shape),
-                dtype=torch.float32,
+        # Workers still receive their own lane views. The broker can gather
+        # and scatter a whole batch across workers without per-row slicing.
+        def shared_slots(*shape: int) -> torch.Tensor:
+            return torch.empty(
+                (config.workers, config.games_per_worker, *shape), dtype=torch.float32
             ).share_memory_()
-            for _ in range(config.workers)
-        ]
-        shared_policy = [
-            torch.empty(
-                (config.games_per_worker, profile.policy_size),
-                dtype=torch.float32,
-            ).share_memory_()
-            for _ in range(config.workers)
-        ]
-        shared_wdl = [
-            torch.empty(
-                (config.games_per_worker, profile.wdl_size),
-                dtype=torch.float32,
-            ).share_memory_()
-            for _ in range(config.workers)
-        ]
+
+        shared_inputs = shared_slots(*profile.observation_shape)
+        shared_policy = shared_slots(profile.policy_size)
+        shared_wdl = shared_slots(profile.wdl_size)
         return (
             request_queue,
             global_task_queue,
@@ -985,6 +1003,10 @@ def run_arena(
     startup_deadline = time.monotonic() + 60.0
     ingress: _ArenaBrokerIngress | None = None
     analysis = DaoqiAnalysis(external_player, output_dir / "daoqi-analysis") if external_player else None
+    # Keep one CPU delivery in flight while the broker runs the next
+    # forward. No CUDA work or model state crosses the thread boundary.
+    delivery_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="arena-delivery")
+    delivery: Future[None] | None = None
     try:
         ready_barrier_started_at = time.perf_counter()
         while len(ready) < config.workers:
@@ -1281,6 +1303,7 @@ def run_arena(
                 raise RuntimeError(f"Unexpected Arena control message: {message}")
 
         def dispatch_model_batch(model_hash: str) -> None:
+            nonlocal delivery
             nonlocal cap_hits
             nonlocal inference_request_count
             nonlocal first_worker_request_at
@@ -1357,15 +1380,10 @@ def run_arena(
                     max(0.0, broker_received_at - worker_enqueued_at) * 1000.0
                 )
                 broker_queue_wait_ms_by_model[model_hash].append(wait_ms)
-            cpu_batch = torch.cat(
-                [
-                    shared_inputs[int(segment["worker_id"])][
-                        int(segment["lane_id"]): int(segment["lane_id"]) + int(segment["rows"])
-                    ]
-                    for segment in segments
-                ],
-                dim=0,
-            )
+            slots = _batch_slots(segments, config.workers, config.games_per_worker)
+            if slots.numel() != sum(int(request["rows"]) for request in requests):
+                raise RuntimeError("Arena inference segment row count mismatch")
+            cpu_batch = shared_inputs.flatten(0, 1).index_select(0, slots)
             forward_started = time.perf_counter()
             if first_cuda_forward_at is None:
                 first_cuda_forward_at = forward_started
@@ -1386,46 +1404,44 @@ def run_arena(
             model_forward_time_sec[model_hash].append(
                 forward_finished - forward_started
             )
-            offset = 0
-            response_sent_at = time.perf_counter()
-            for segment in segments:
-                wid = int(segment["worker_id"])
-                rows = int(segment["rows"])
-                lane_id = int(segment["lane_id"])
-                shared_policy[wid][lane_id:lane_id + rows].copy_(
-                    policy[offset : offset + rows]
-                )
-                shared_wdl[wid][lane_id:lane_id + rows].copy_(
-                    wdl[offset : offset + rows]
-                )
-                response_queues[wid][lane_id].put(
-                    {
-                        "worker_id": wid,
-                        "lane_id": lane_id,
-                        "ticket": int(segment["ticket"]),
-                        "generation": int(segment["generation"]),
-                        "game_id": str(segment.get("game_id", "")),
-                        "model_role": str(segment["model_role"]),
-                        "model_hash": str(segment["model_hash"]),
-                        "error": None,
-                        "worker_enqueued_at": segment["worker_enqueued_at"],
-                        "broker_received_at": segment["broker_received_at"],
-                        "dispatch_started_at": dispatch_started,
-                        "forward_started_at": forward_started,
-                        "forward_finished_at": forward_finished,
-                        "response_sent_at": response_sent_at,
-                    }
-                )
-                segment_worker_enqueued_at = float(
-                    segment.get("worker_enqueued_at", requests[0]["worker_enqueued_at"])
-                )
-                end_to_end_inference_ms.append(
-                    max(0.0, response_sent_at - segment_worker_enqueued_at) * 1000.0
-                )
-                end_to_end_inference_ms_by_model[model_hash].append(
-                    max(0.0, response_sent_at - segment_worker_enqueued_at) * 1000.0
-                )
-                offset += rows
+            if delivery is not None:
+                delivery.result()
+
+            def deliver() -> None:
+                _scatter_heads(shared_policy, shared_wdl, slots, policy, wdl)
+                for segment in segments:
+                    wid = int(segment["worker_id"])
+                    lane_id = int(segment["lane_id"])
+                    response_sent_at = time.perf_counter()
+                    response_queues[wid][lane_id].put(
+                        {
+                            "worker_id": wid,
+                            "lane_id": lane_id,
+                            "ticket": int(segment["ticket"]),
+                            "generation": int(segment["generation"]),
+                            "game_id": str(segment.get("game_id", "")),
+                            "model_role": str(segment["model_role"]),
+                            "model_hash": str(segment["model_hash"]),
+                            "error": None,
+                            "worker_enqueued_at": segment["worker_enqueued_at"],
+                            "broker_received_at": segment["broker_received_at"],
+                            "dispatch_started_at": dispatch_started,
+                            "forward_started_at": forward_started,
+                            "forward_finished_at": forward_finished,
+                            "response_sent_at": response_sent_at,
+                        }
+                    )
+                    segment_worker_enqueued_at = float(
+                        segment.get("worker_enqueued_at", requests[0]["worker_enqueued_at"])
+                    )
+                    end_to_end_inference_ms.append(
+                        max(0.0, response_sent_at - segment_worker_enqueued_at) * 1000.0
+                    )
+                    end_to_end_inference_ms_by_model[model_hash].append(
+                        max(0.0, response_sent_at - segment_worker_enqueued_at) * 1000.0
+                    )
+
+            delivery = delivery_pool.submit(deliver)
             rows_this_call = int(cpu_batch.shape[0])
             worker_count = len({int(segment["worker_id"]) for segment in segments})
             batch_rows.append(rows_this_call)
@@ -1515,6 +1531,9 @@ def run_arena(
         }
         while len(done) < config.workers:
             ingress.raise_if_failed()
+            if delivery is not None and delivery.done():
+                delivery.result()
+                delivery = None
             with scheduler.condition:
                 if control_pending:
                     message = control_pending.popleft()
@@ -1546,6 +1565,8 @@ def run_arena(
                 check_early_performance_gate()
                 continue
 
+        if delivery is not None:
+            delivery.result()
         wall_time = time.perf_counter() - started
         inference_wall = time.perf_counter() - inference_started
     except BaseException:
@@ -1554,6 +1575,7 @@ def run_arena(
         _terminate(processes)
         raise
     finally:
+        delivery_pool.shutdown(wait=True)
         start_event.set()
         if ingress is not None:
             ingress.stop()
