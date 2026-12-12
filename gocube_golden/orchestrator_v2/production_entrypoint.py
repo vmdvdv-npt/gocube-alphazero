@@ -44,7 +44,7 @@ from .komi_calibration import KomiCalibrationConfig
 from ..scenarios.komi.runner import ProductionKomiCalibrationRunnerV2
 from .run_spec import RunMode, RunSpecV2, supervision_policy_for
 from .supervisor import SupervisorPolicy
-from .topology_binding import get_topology_binding
+from .topology_binding import TORUS_ARENA, evaluation_topology, get_topology_binding
 from .version import mark_v2_process
 from .workflow import WorkflowRunner, WorkflowSpec
 from .torus9_production import Torus9ProductionLineage
@@ -372,8 +372,9 @@ def _torus_profile_with_search(profile: str, search: Mapping[str, object]) -> st
     referee_suffix = f"|referee={parsed.referee}" if parsed.referee != "golden" else ""
     if getattr(parsed, "wdl_only", False):
         referee_suffix += "|utility=wdl"
+    name = parsed.board.name if hasattr(parsed, "board") else "torus9"
     return (
-        f"torus9|komi={komi:g}|simulations={simulations}"
+        f"{name}|komi={komi:g}|simulations={simulations}"
         f"|cpuct={cpuct:g}|fpu={fpu:g}|watchdog={watchdog}{channel_suffix}{reuse_suffix}{referee_suffix}"
     )
 
@@ -418,7 +419,9 @@ def _standalone_arena_request(raw: Mapping[str, object], resolver: ArtifactResol
     if transfer:
         if search or "startset" in raw:
             raise ValueError("Fixed Torus16 protocol does not accept overrides")
-    elif candidate.topology == "torus9":
+    elif candidate.topology in TORUS_ARENA:
+        if profile == "torus16":
+            raise ValueError("Bare torus16 is reserved for the fixed external Daoqi comparison")
         profile = _torus_profile_with_search(profile, search)
     elif search:
         if "komi" in search:
@@ -463,13 +466,11 @@ def _standalone_arena_request(raw: Mapping[str, object], resolver: ArtifactResol
         )
     startset_raw = raw.get("startset")
     startset = (
-        binding.arena_startset(master_seed=seed, games=int(config.games))
+        get_topology_binding(evaluation_topology(profile, candidate.topology)).arena_startset(
+            master_seed=seed, games=int(config.games))
         if startset_raw is None
         else StartsetRef.from_dict(startset_raw)  # type: ignore[arg-type]
     )
-    if transfer:
-        from ._arena_runner_core import _paired_starts
-        startset = _paired_starts("torus16", seed, config.games)
     return ArenaRunRequest(
         candidate=candidate,
         reference=reference,
@@ -501,7 +502,7 @@ def run_arena_from_config(payload: Mapping[str, object], *, runs_root: str | Pat
     if hasattr(runner, "supervisor_policy"):
         setattr(runner, "supervisor_policy", supervision_policy_for(raw, "arena"))
     evaluation_id = runner._evaluation_id(request) if isinstance(runner, ArenaRunnerV2) else str(raw.get("evaluation_id", "evaluation"))
-    root = resolver.runs_root / request.candidate.topology / "evaluations" / evaluation_id
+    root = resolver.runs_root / request.evaluation_topology / "evaluations" / evaluation_id
     notifier = TelegramNotifier(_notification_paths(root))
     if hasattr(runner, "notifier"):
         setattr(runner, "notifier", notifier)
@@ -612,7 +613,7 @@ def run_calibration_from_config(payload: Mapping[str, object], *, runs_root: str
         if hasattr(runner, "supervisor_policy"):
             setattr(runner, "supervisor_policy", supervision_policy_for(raw, "calibration"))
         evaluation_id = runner._evaluation_id(request) if isinstance(runner, ArenaRunnerV2) else f"{calibration_id}-arm-{index}"
-        root = resolver.runs_root / request.candidate.topology / "evaluations" / evaluation_id
+        root = resolver.runs_root / request.evaluation_topology / "evaluations" / evaluation_id
         notifier = TelegramNotifier(_notification_paths(root))
         if hasattr(runner, "notifier"):
             setattr(runner, "notifier", notifier)

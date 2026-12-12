@@ -9,6 +9,12 @@ JSON и передаёт исполнение существующим continuou
 
 Базовый пример находится в `configs/operator/torus9-five-iterations.json`.
 
+Для Arena двух моделей 5CH на 13×13, 16×16 и 19×19 используйте
+[`arenas[].board_size`](ORCHESTRATOR_V2_LAUNCH_GUIDE.md#arena-на-больших-досках).
+[Пример трёх матчей](../../configs/operator/arena-torus-13-16-19-v1.json)
+оставляет обе исходные модели в Torus9. Размер периодической Arena задаёт
+`arena.board_size`. На больших досках используется Golden, коми 1,5.
+
 Для обучения одной сети на нескольких размерах тора возьмите
 [задание S118000 с приоритетом 19×19](../../configs/operator/torus9-s118-board-mix-v1.json).
 Параметр `self_play.board_mix` задаёт относительные веса размеров.
@@ -373,7 +379,7 @@ self-play settings. See the launch guide for the full configuration and paths.
 | max_steps, max_passes | Хотя бы один положительный лимит. Первый целый. Используется меньший бюджет, число полных batches по лимиту проходов округляется вниз. |
 | validate_every, save_every | Положительные интервалы в optimizer steps. Дополнительные checkpoints на новом минимуме, смене LR, паузе, остановке, перед Arena и при завершении. |
 | schedule | Обязательный rates и опциональные warmup, stage_steps, patience, min_steps, min_delta, stop_on_plateau. |
-| arena | Опциональная финальная Arena. reference обязателен. games (по умолчанию 192, чётное ≥192), mcts_simulations (128), master_seed, tree_reuse и referee (golden либо daoqi) как у отдельной Arena. every_steps добавляет промежуточные сравнения текущих весов. |
+| arena | Опциональная финальная Arena. reference обязателен. games (по умолчанию 192, чётное ≥192), mcts_simulations (128), master_seed, tree_reuse, board_size и referee как у отдельной Arena. На больших досках доступен только Golden. every_steps добавляет промежуточные сравнения текущих весов. |
 
 Один элемент rates задаёт постоянный LR. Несколько положительных значений
 должны строго убывать. Первые warmup шагов (по умолчанию 0) линейно повышают
@@ -471,8 +477,9 @@ policy имеет N+1 логитов, WDL — три, ownership — [N,3] с к�
 `input_channels=5`, `target_fingerprint=board.target_fingerprint()`.
 Топология должна совпадать с `board.name`, а `self_play.komi` с `board.komi`.
 Смена размера через обычный селектор parent, публикация исходного узла
-новой топологии, публичный continuous job и Arena для больших досок пока
-не поддержаны. Тестовые значения komi не являются рекомендациями для обучения.
+новой топологии и публичный continuous job с отдельной линией большого
+размера пока не поддержаны. Для V2 Arena на уже зарегистрированных снимках
+одной большой топологии доступен профиль этой доски с суффиксом `|5ch`. Тестовые значения komi не являются рекомендациями для обучения.
 См. [синтетическую проверку переноса и генерации](../../tests/test_five_channel_boards.py).
 
 ## Learning curve on frozen historical replay
@@ -501,5 +508,5 @@ resume and whole-game exclusion interface. Example:
 меняется с 82 на 170 и 362. Данные self-play и validation собираются отдельно
 на каждой доске. Дообучение каждой копии создаёт отдельную линию весов.
 
-Публичный job выполняет только этап 9×9. Совместное обучение на нескольких
-размерах и автоматический запуск больших досок в это задание не входят.
+Этот пример выполняет обучение на 9×9. Для совместного обучения на нескольких
+размерах предусмотрен отдельный job с `self_play.board_mix`.

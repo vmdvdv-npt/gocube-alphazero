@@ -1,17 +1,17 @@
 """Zero-shot M313 and S118000 evaluation. Only the graph buffers depend on board size."""
-import random
 from statistics import mean
 
 import torch
 
 from gocube_golden.board_spec import BoardSpec
-from gocube_golden.provenance import derive_seed, sha256_fingerprint
-from gocube_golden.rules import apply_action, legal_actions
-from gocube_golden.state import BLACK, PASS, initial_state
+from gocube_golden.provenance import sha256_fingerprint
+from gocube_golden.rules import apply_action
+from gocube_golden.state import BLACK, initial_state
 from gocube_golden.topology import TORUS_16X16
 from gocube_golden.torus9_m137_5ch import ScratchGraphNet, Torus9M137FiveChannelGraphNet
 from tools.arena_engine import ArenaExecutionConfig
 from tools.arena_profiles import daoqi_referee
+from tools.arena_profiles.torus_board import paired_starts
 from tools.arena_profiles.torus9 import Torus9ArenaProfile
 
 M313 = "sha256:85dc950373f2484a4eff601ab93c49ac36febc4b74ea9086e962dadcc124d30c"
@@ -76,29 +76,9 @@ class TransferredNet(Torus9M137FiveChannelGraphNet):
 
 
 def starts(master_seed, pairs, *, komi=1.5, offset_pairs=0):
-    """Interleave eight uniform legal non-pass strata, two through sixteen plies."""
     if komi != 1.5 or offset_pairs:
         raise ValueError("Torus16 requires komi 1.5 and the complete generated corpus")
-    seen = set()
-    indices = [0] * 8
-    for pair in range(pairs):
-        stratum = pair % 8
-        length = 2 * (stratum + 1)
-        while True:
-            rng = random.Random(derive_seed(master_seed, length, indices[stratum]))
-            indices[stratum] += 1
-            state = initial_state(topology=TORUS_16X16, komi=1.5)
-            trace = []
-            for _ in range(length):
-                action = rng.choice([a for a in legal_actions(state) if a != PASS])
-                trace.append(action)
-                state = apply_action(state, action).after
-            if state.board_key not in seen:
-                seen.add(state.board_key)
-                break
-        yield {"start_id": f"prefix-{length:02d}-accepted-{pair // 8:02d}", "trace": trace,
-               "state": {"stones": list(state.board_key), "komi": 1.5,
-                         "topology_fingerprint": TORUS_16X16.fingerprint, "side_to_move": int(state.side_to_move)}}
+    return paired_starts(TORUS_16X16, komi, master_seed, pairs)
 
 
 class Torus16ArenaProfile(Torus9ArenaProfile):

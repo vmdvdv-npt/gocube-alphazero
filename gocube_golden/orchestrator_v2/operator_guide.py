@@ -34,6 +34,8 @@ INTERFACE_PATHS = (
     "tools/arena_profiles/__init__.py",
     "tools/arena_profiles/torus9.py",
     "tools/arena_profiles/torus16.py",
+    "tools/arena_profiles/torus_board.py",
+    "gocube_golden/run_storage.py",
     "tools/arena_profiles/daoqi_referee.py",
     "tools/katago_reference/oracle.cpp",
     "gocube_golden/orchestrator_v2/replay_budget.py",
