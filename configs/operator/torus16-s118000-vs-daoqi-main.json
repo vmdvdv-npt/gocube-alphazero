@@ -1,0 +1,30 @@
+{
+  "schema": "gocube-operator-job-v1",
+  "run_id": "torus16-s118000-daoqi-main-20261212-v1",
+  "arenas": [
+    {
+      "id": "paired",
+      "candidate": "torus9-offline-scratch-16x128-m250-m313-v1/S118000",
+      "games": 64,
+      "mcts_simulations": 64,
+      "master_seed": 2026121202,
+      "referee": "daoqi",
+      "external_player": {
+        "engine": "daoqi",
+        "installation": "/home/codex/.codex/worktrees/daoqi-stage1/gocube-alphazero/external/daoqi",
+        "visits": 64,
+        "precision": "fp32",
+        "capacity": 64,
+        "analysis_workers": 64,
+        "timeout_seconds": 60,
+        "board_size": 16
+      },
+      "execution": {
+        "workers": 16,
+        "games_per_worker": 4,
+        "inference_batch_rows": 64,
+        "inference_batch_wait_ms": 4.0
+      }
+    }
+  ]
+}
