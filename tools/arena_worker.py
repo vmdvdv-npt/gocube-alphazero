@@ -11,7 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import math
 import os
-from queue import Empty
+from queue import Empty, SimpleQueue
 import resource
 import time
 import traceback
@@ -95,6 +95,39 @@ class _ImmediateInferenceTransport:
 
     def close(self) -> None:
         self._closed = True
+
+
+class _WorkerReplies:
+    """One IPC inbox per worker. Only the worker touches its local lane queues."""
+
+    def __init__(self, inbox: Any, worker_id: int, lanes: int) -> None:
+        self.inbox = inbox
+        self.worker_id = worker_id
+        self.lanes = [SimpleQueue() for _ in range(lanes)]
+
+    def __getitem__(self, lane_id: int) -> SimpleQueue:
+        return self.lanes[lane_id]
+
+    def receive(self, *, wait: bool) -> None:
+        # Only block when every active lane is suspended. Wake on ANY reply,
+        # with a bounded timeout so lost replies still reach the ticket timeout.
+        try:
+            batch = self.inbox.get(timeout=0.05) if wait else self.inbox.get_nowait()
+            while True:
+                if not isinstance(batch, list) or not batch:
+                    raise RuntimeError("Malformed Arena reply batch")
+                for reply in batch:
+                    if not isinstance(reply, dict) or reply.get("worker_id") != self.worker_id:
+                        raise RuntimeError("Arena reply worker mismatch")
+                    lane = reply.get("lane_id")
+                    if type(lane) is not int or not 0 <= lane < len(self.lanes):
+                        raise RuntimeError("Arena reply lane out of range")
+                    if not self.lanes[lane].empty():
+                        raise RuntimeError("Duplicate Arena reply for a pending lane")
+                    self.lanes[lane].put(reply)
+                batch = self.inbox.get_nowait()
+        except Empty:
+            return
 
 
 class _RemoteEvaluator:
@@ -209,6 +242,7 @@ class _RemoteEvaluator:
             "lane_id": self.lane_id,
             "ticket": int(pending["ticket"]),
             "generation": int(pending["generation"]),
+            "game_id": pending["game_id"],
             "model_role": self.model_role,
             "model_hash": self.model_hash,
         }
@@ -493,13 +527,18 @@ def run_cooperative_arena_worker(
                 finish_with_search_error(lane_id, exc)
                 return True
 
+        inbox = response_queues if isinstance(response_queues, _WorkerReplies) else None
+        progress = True
         while True:
+            if inbox is not None:
+                inbox.receive(wait=not progress)
             fill_lanes()
             if not active:
                 task = take_task(block=True)
                 if task is None:
                     break
                 start_lane(task, 0)
+                progress = True
                 continue
 
             progress = False
@@ -536,9 +575,8 @@ def run_cooperative_arena_worker(
                 start_or_advance_lane(lane_id)
                 progress = True
 
-            if not progress:
-                # Every active lane is suspended. Poll again quickly instead
-                # of blocking on one lane and starving the others.
+            if not progress and inbox is None:
+                # In-process callers can still supply independent lane queues.
                 time.sleep(0.0005)
 
         transport.close()
