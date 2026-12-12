@@ -21,7 +21,7 @@ from gocube_golden.arena_contract import SearchSettings
 from gocube_golden.neural import model_hash
 from gocube_golden.provenance import derive_seed, file_sha256, sha256_fingerprint
 from gocube_golden.result import result_from_terminal
-from gocube_golden.rules import IllegalMoveError
+from gocube_golden.rules import IllegalMoveError, apply_action
 from gocube_golden import torus9_rules as rule_play
 from gocube_golden.board_spec import TORUS9_RULES
 from gocube_golden.scoring import score_terminal
@@ -578,7 +578,10 @@ class Torus9ArenaProfile:
                 if simulations != self.simulations:
                     raise ValueError("Incomplete GoCube search budget")
             try:
-                next_state = search_adapter.apply_action(state, action)
+                if self.referee in rule_play.MODES:
+                    next_state = search_adapter.apply_action(state, action)
+                else:
+                    next_state = apply_action(state, action).after
             except IllegalMoveError as exc:
                 game.technical = "ERROR_ILLEGAL_PLAYER_ACTION"
                 game.error = f"{type(exc).__name__}: {exc}"
