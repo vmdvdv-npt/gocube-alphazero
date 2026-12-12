@@ -494,8 +494,7 @@ def run_arena_from_config(payload: Mapping[str, object], *, runs_root: str | Pat
     resolver = ArtifactResolver(runs_root)
     request = _standalone_arena_request(raw, resolver)
     if arena_runner is None:
-        kwargs = {"runs_root": resolver.runs_root} if isinstance(raw.get("external_player"), Mapping) else {}
-        arena_runner = ArenaRunnerV2(**kwargs)
+        arena_runner = ArenaRunnerV2(runs_root=resolver.runs_root)
     runner = arena_runner
     if hasattr(runner, "supervisor_policy"):
         setattr(runner, "supervisor_policy", supervision_policy_for(raw, "arena"))
