@@ -1067,6 +1067,7 @@ def run_arena(
         broker_collection_wait_ms: list[float] = []
         end_to_end_inference_ms: list[float] = []
         inference_request_count = 0
+        graph_replays = graph_rows = 0
         h2d_ms: list[float] = []
         model_forward_ms: list[float] = []
         d2h_ms: list[float] = []
@@ -1302,7 +1303,7 @@ def run_arena(
         def dispatch_model_batch(model_hash: str) -> None:
             nonlocal delivery
             nonlocal cap_hits
-            nonlocal inference_request_count
+            nonlocal inference_request_count, graph_replays, graph_rows
             nonlocal first_worker_request_at
             nonlocal first_cuda_forward_at
             with scheduler.condition:
@@ -1390,6 +1391,9 @@ def run_arena(
                 forward_finished = time.perf_counter()
             timing = getattr(profile, "last_infer_timing", {})
             if isinstance(timing, Mapping):
+                if timing.get("cuda_graph_replayed"):
+                    graph_replays += 1
+                    graph_rows += int(cpu_batch.shape[0])
                 for values, key in (
                     (h2d_ms, "h2d_ms"),
                     (model_forward_ms, "forward_ms"),
@@ -1904,6 +1908,8 @@ def run_arena(
             "requests": inference_request_count,
             "rows": sum(batch_rows),
             "forward_calls": len(batch_rows),
+            "cuda_graph_replays": graph_replays,
+            "cuda_graph_rows": graph_rows,
             "batch_rows": _batch_summary(batch_rows),
             "workers_per_batch": workers_per_batch_summary,
             "rows_pending_at_dispatch": _numeric_summary(rows_pending_at_dispatch),

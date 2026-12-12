@@ -36,7 +36,7 @@ from gocube_golden.torus9 import (
     torus9_state_from_identity,
 )
 from gocube_golden.torus9_m137_5ch import (
-    M137_FIVE_CHANNEL_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_ID,
+    M137_FIVE_CHANNEL_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_ID, ScratchGraphNet,
     build_m137_five_channel_observation,
 )
 from gocube_golden.torus9_contract import (
@@ -704,6 +704,11 @@ class Torus9ArenaProfile:
             wdl_size=self.wdl_size,
             forward_key=self.profile_id,
             forward_policy_wdl_logits=self.forward_policy_wdl_logits,
+            cuda_graph_rows=64 if (
+                self._five_channel and type(model) is ScratchGraphNet
+                and model.architecture_id == SCRATCH_ARCHITECTURE_ID
+                and model.hidden == 128 and model.blocks_count == 16
+            ) else 0,
         )
         self.last_infer_timing = inferred.timing
         return inferred.policy, inferred.wdl
