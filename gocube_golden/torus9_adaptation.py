@@ -348,7 +348,9 @@ def validate_game(g, *, contract=None, board=TORUS9):
 
     # Both referees use area. Counting the owned points enforces the exact
     # [-points, points] lattice before komi, including legitimate |score| > 1.
-    area = (g['ownership'] == 0).sum(1) - (g['ownership'] == 1).sum(1)
+    # Encode own/opponent/neutral as +1/-1/0 so changing color preserves neutral points.
+    ownership = (g['ownership'] == 0).float() - (g['ownership'] == 1).float()
+    area = ownership.sum(1)
     color = side[:, 0].double()
     margin = area.double() - color * board.komi
     if not torch.equal(g['score'], (margin / board.score_scale).float()):
@@ -358,6 +360,9 @@ def validate_game(g, *, contract=None, board=TORUS9):
     black_margin = color * margin
     if not (black_margin == black_margin[0]).all():
         raise ValueError('Inconsistent terminal score within game')
+    black_ownership = ownership * side
+    if not (black_ownership == black_ownership[0]).all():
+        raise ValueError('Inconsistent terminal ownership within game')
 
 
 def activation(name):
@@ -441,7 +446,7 @@ class AdaptationTrainer:
         return {k: torch.stack([g[k][j] for g, j in zip(chosen, indices)]).to(device)
                 for k in ('observation', 'pi', 'z', 'ownership', 'score')}
 
-    def losses(self, batch):
+    def losses(self, batch, *, evaluation_metrics=False):
         from .training_profile import measured
         policy, value, ownership, score = measured('forward', lambda: self.model.forward_auxiliary(batch['observation']))
         losses = {
@@ -453,6 +458,9 @@ class AdaptationTrainer:
         metrics = {'brier': measured('metric.brier', lambda: ((value.softmax(1) - batch['z']) ** 2).sum(1).mean()),
                    'score_mae_points': measured('metric.score_mae_points', lambda: ((score - batch['score']).abs() * self.model.board.score_scale).mean()),
                    'policy_entropy': measured('metric.policy_entropy', lambda: -(policy.softmax(1) * policy.log_softmax(1)).sum(1).mean())}
+        if evaluation_metrics:
+            metrics['policy_kl'] = F.kl_div(policy.log_softmax(1), batch['pi'], reduction='batchmean')
+            metrics['ownership_accuracy'] = (ownership.argmax(-1) == batch['ownership']).float().mean()
         return losses, metrics
 
     def step(self, games):
