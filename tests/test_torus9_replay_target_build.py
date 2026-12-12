@@ -32,12 +32,12 @@ def _one_visit_action(action: int | str) -> tuple[int, ...]:
     return tuple(values)
 
 
-def _four_ply_double_pass_record() -> g.Torus9SelfPlayGameRecord:
+def _four_ply_double_pass_record(*, komi: float = 0.5) -> g.Torus9SelfPlayGameRecord:
     profile = load_torus9_current_profile()
     profile_fp = current_torus9_profile_fingerprint(profile)
     contract_fp = current_torus9_selfplay_contract_fingerprint()
     model_hash = "test-model-hash"
-    state = g.initial_state(topology=g.TORUS_9X9, komi=0.5)
+    state = g.initial_state(topology=g.TORUS_9X9, komi=komi)
     start_state = _core.torus9_state_identity(state)
     actions: tuple[int | str, ...] = (0, 1, g.PASS, g.PASS)
     positions: list[g.Torus9SelfPlayPosition] = []
@@ -79,6 +79,41 @@ def _four_ply_double_pass_record() -> g.Torus9SelfPlayGameRecord:
         technical_termination=None,
         nn_evaluations=4,
     )
+
+
+@pytest.mark.parametrize("change_selection", [False, True])
+def test_torus9_rejects_substituted_opening_before_building_targets(change_selection) -> None:
+    from gocube_golden.torus9_adaptation import game_targets
+
+    game = _four_ply_double_pass_record(komi=1.5)
+    assert game_targets(game)["ownership"][0, :3].tolist() == [0, 1, 2]
+    first, *rest = game.positions
+    if change_selection:
+        first = replace(first, selected_action=2, pi=_one_hot_action(2), root_visits=_one_visit_action(2))
+    bad = replace(game, positions=(first, *rest), final_action_trace=(2, *game.final_action_trace[1:]))
+    with pytest.raises(ValueError, match="trace"):
+        bad.validate()
+    with pytest.raises(ValueError, match="trace"):
+        game_targets(bad)
+    with pytest.raises(ValueError, match="trace"):
+        _core.torus9_build_replay_samples(bad)
+
+
+def test_torus9_adaptation_still_rejects_legacy_komi() -> None:
+    from gocube_golden.torus9_adaptation import game_targets
+
+    with pytest.raises(ValueError, match="komi"):
+        game_targets(_four_ply_double_pass_record())
+
+
+def test_torus9_checks_ply_and_full_history_even_for_cheap_positions() -> None:
+    game = _four_ply_double_pass_record()
+    first, second, *rest = game.positions
+    cheap = replace(second, search_mode="cheap", search_simulations=1, training_eligible=False)
+    for bad in (replace(cheap, ply=3), replace(cheap, state={"trace_prefix": 1}),
+                replace(cheap, state={**cheap.state, "superko_history": []})):
+        with pytest.raises(ValueError, match="trace"):
+            replace(game, positions=(first, bad, *rest)).validate()
 
 
 def test_adapter_fused_auxiliary_build_is_exactly_legacy_equivalent() -> None:
