@@ -25,7 +25,7 @@ torch = importlib.import_module("torch")
 nn = torch.nn
 F = importlib.import_module("torch.nn.functional")
 
-from .board_spec import BoardSpec, TORUS9
+from .board_spec import BoardSpec, TORUS9, TORUS9_RULES
 from .arena_contract import SearchSettings
 from .neural import model_hash
 from .provenance import CodeIdentity, capture_code_identity, derive_seed, file_sha256, sha256_fingerprint
@@ -158,6 +158,8 @@ def write_jsonl(path: Path, rows: Sequence[object]) -> None:
 
 
 def torus9_state_identity(state: GoldenState, *, board: BoardSpec = TORUS9) -> dict[str, object]:
+    if board == TORUS9_RULES:
+        return state.identity()
     if state.topology.fingerprint != board.graph.fingerprint:
         raise ValueError("Torus state identity received another topology")
     return {
@@ -663,7 +665,7 @@ class Torus9SelfPlayPosition:
     search_simulations: int | None = None  # Historical records have no cap metadata.
     training_eligible: bool = True
 
-    def validate(self, expected_model_hash: str | None = None, *, board: BoardSpec = TORUS9) -> None:
+    def validate(self, expected_model_hash: str | None = None, *, board: BoardSpec = TORUS9, rule_state=None) -> None:
         if self.search_mode not in ('fixed', 'full', 'cheap'):
             raise ValueError('Invalid Torus9 position search mode')
         if type(self.training_eligible) is not bool or self.training_eligible != (self.search_mode != 'cheap'):
@@ -672,10 +674,16 @@ class Torus9SelfPlayPosition:
             raise ValueError('Invalid Torus9 position simulation cap')
         if self.search_mode != 'fixed' and self.search_simulations is None:
             raise ValueError('PCR position requires explicit simulation cap')
-        state = torus9_state_from_identity(self.state, board=board)
+        if board == TORUS9_RULES:
+            if rule_state is None or rule_state.identity() != self.state:
+                raise ValueError("Position differs from the rule-state trace")
+            state = rule_state
+            context = state.context()
+        else:
+            state = torus9_state_from_identity(self.state, board=board)
+            context = prepare_legal_actions(state)
         if self.side_to_move != state.side_to_move.name or self.ply <= 0:
             raise ValueError("Torus 9×9 self-play position provenance drift")
-        context = prepare_legal_actions(state)
         if len(self.root_visits) != board.action_count or len(self.pi) != board.action_count:
             raise ValueError("Torus 9×9 self-play target shape drift")
         if sum(self.root_visits) <= 0 or not math.isclose(sum(self.pi), 1.0, abs_tol=1e-6):
@@ -718,8 +726,8 @@ class Torus9SelfPlayGameRecord:
     referee: dict[str, object] | None = None
     formal_area: tuple[int, ...] | None = None
 
-    def validate(self, *, board: BoardSpec = TORUS9) -> None:
-        if board != TORUS9 and (self.referee is not None or self.profile_fingerprint != board.target_fingerprint()):
+    def validate(self, *, board: BoardSpec = TORUS9):
+        if board not in (TORUS9, TORUS9_RULES) and (self.referee is not None or self.profile_fingerprint != board.target_fingerprint()):
             raise ValueError("Self-play board or referee mismatch")
         if self.profile_id != profile_id_for(board) or self.selfplay_contract_id != search_id_for(board):
             raise ValueError("Torus 9×9 self-play contract identity drift")
@@ -729,6 +737,9 @@ class Torus9SelfPlayGameRecord:
             raise ValueError("Technical Torus 9×9 game cannot have WDL result")
         if len(self.positions) != len(self.final_action_trace) and self.technical_termination is None:
             raise ValueError("Torus 9×9 trace length drift")
+        if board == TORUS9_RULES:
+            from .torus9_rules import validate_record
+            return validate_record(self)
         if self.referee is not None:
             from tools.arena_profiles.daoqi_referee import referee_contract, score_from_area
             komi = self.start_state["komi"]
@@ -749,10 +760,14 @@ class Torus9SelfPlayGameRecord:
 
 
 def profile_id_for(board: BoardSpec):
+    if board == TORUS9_RULES:
+        return "gocube-torus9-rules-v1"
     return TORUS9_CURRENT_PROFILE_ID if board == TORUS9 else f"gocube-{board.name}-5ch-v1"
 
 
 def search_id_for(board: BoardSpec):
+    if board == TORUS9_RULES:
+        return "torus9-rules-search-v1"
     return TORUS9_CURRENT_SELFPLAY_CONTRACT_ID if board == TORUS9 else f"{board.name}-5ch-search-v1"
 
 

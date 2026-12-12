@@ -69,6 +69,8 @@ def _torus_profile_id(config: EffectiveConfig) -> str:
         raise ValueError("arena.tree_reuse must be a boolean")
     if reuse:
         profile += "|tree_reuse=true"
+    if channels == 12:
+        profile += "|referee=" + config.self_play["rules"]
     return profile
 
 

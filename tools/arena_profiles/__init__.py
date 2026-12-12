@@ -37,7 +37,6 @@ class _RunOwnedTorus9ProfileMixin(_RunOwnedExecutionMixin):
             raise ValueError("Torus9 Arena komi must be a finite number")
         if isinstance(simulations, bool) or not isinstance(simulations, int) or simulations <= 0:
             raise ValueError("Torus9 Arena simulations must be a positive integer")
-        from tools.arena_profiles.torus9 import TORUS9_POINT_COUNT
         self.komi = float(komi)
         self.profile_id = str(profile_id)
         self.simulations = int(simulations)
@@ -55,7 +54,7 @@ class _RunOwnedTorus9ProfileMixin(_RunOwnedExecutionMixin):
         self._configure_referee(referee)
         self.watchdog = int(watchdog)
         self._five_channel = bool(five_channel)
-        self.observation_shape = (5 if self._five_channel else 6, TORUS9_POINT_COUNT)
+        self._set_observation_shape()
 
 
 def _torus_profile(
@@ -139,10 +138,10 @@ def _parse_torus_fields(value: str) -> tuple[float, int, float, float, int, bool
                 if raw_reuse not in {"true", "false"}:
                     raise ValueError("tree_reuse must be true or false")
                 tree_reuse = raw_reuse == "true"
-            elif field == "referee=daoqi":
+            elif field in ("referee=daoqi", "referee=chinese", "referee=japanese", "referee=mixed"):
                 if referee != "golden":
                     raise ValueError("duplicate referee field")
-                referee = "daoqi"
+                referee = field.split("=", 1)[1]
             elif field.startswith("watchdog=") or field.startswith("technical_move_limit="):
                 watchdog = int(field.split("=", 1)[1])
             elif field:

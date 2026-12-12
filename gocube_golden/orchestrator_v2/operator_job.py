@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 import copy
+from dataclasses import asdict
 import json
 import math
 from pathlib import Path
@@ -19,7 +20,9 @@ from ..artifact_graph import CheckpointNode, EffectiveConfig
 from ..artifact_resolver import ArtifactResolver
 from ..provenance import file_sha256
 from ..torus9_pcr import resolve_search_mode
-from ..torus9_m137_5ch import SCRATCH_ARCHITECTURE_ID
+from ..torus9_m137_5ch import SCRATCH_ARCHITECTURE_ID, RULES_ARCHITECTURE_ID
+from ..board_spec import TORUS9_RULES
+from ..torus9_rules import MODES, contract as rule_contract
 from ..torus9_five_channel_training import SCHEMA as DRIVER, validate_config
 from .continuous_training import ContinuousTrainingConfig
 from .experiment_plan import ExperimentConfig
@@ -201,8 +204,10 @@ def _arena_runs(value, *, defaults, legacy_referee=False):
         referee = item.get("referee", "daoqi" if external is not None else "golden")
         if external is not None and referee != "daoqi":
             raise ValueError("External Daoqi comparisons require referee=daoqi")
-        if referee not in ("golden", "daoqi"):
-            raise ValueError(f"arenas[{index}].referee must be golden or daoqi")
+        if legacy_referee and referee in MODES:
+            raise ValueError("Rule-conditioned Arena requires a new job")
+        if referee not in ("golden", "daoqi", *MODES):
+            raise ValueError(f"arenas[{index}].referee must be golden, daoqi, chinese, japanese or mixed")
         normalized.append(
             {
                 "id": arena_id,
@@ -279,7 +284,9 @@ def parse_job(value, *, legacy_referee=False):
 
     self_play = None
     if 'self_play' in raw:
-        self_play = _object(raw['self_play'], {'search_mode', 'pcr', 'master_seed', 'tree_reuse'}, 'self_play')
+        self_play = _object(raw['self_play'], {'search_mode', 'pcr', 'master_seed', 'tree_reuse', 'rules'}, 'self_play')
+        if 'rules' in self_play and (legacy_referee or self_play['rules'] not in MODES):
+            raise ValueError('self_play.rules requires chinese, japanese or mixed on the current Daoqi runtime')
         if 'tree_reuse' in self_play:
             _tree_reuse(self_play['tree_reuse'], 'self_play.tree_reuse')
         if 'master_seed' in self_play:
@@ -419,6 +426,11 @@ def parse_job(value, *, legacy_referee=False):
 
     parent = raw.get("parent")
     training_requested = training["iterations"] != 0
+    if self_play and "rules" in self_play:
+        if not training_requested or normalized_tests or winner_selection or "replay_budget" in raw:
+            raise ValueError("self_play.rules requires ordinary online training with an explicit parent")
+        if training["games_per_iteration"] < (4 if self_play["rules"] == "mixed" else 2):
+            raise ValueError("Need fresh training and validation games for each rules profile")
     policy_mix = None
     if raw.get("policy_target_mix") is not None:
         from .policy_target_mixture import validate_operator_payload
@@ -498,10 +510,12 @@ def resolve_parent(selector, *, resolver):
     return resolve_checkpoint(selector, resolver=resolver)
 
 
-def _require_five_channel_checkpoint(node, label):
+def _require_five_channel_checkpoint(node, label, *, rules=None):
     config = node.effective_config.config
     if config.topology != "torus9":
         raise ValueError(f"{label} must be a Torus9 checkpoint")
+    if rules in MODES and config.compatibility.get("architecture_id") == RULES_ARCHITECTURE_ID:
+        return
     if config.compatibility.get("input_channels") != 5:
         raise ValueError(f"{label} must use the current 5-channel Torus9 network")
 
@@ -659,7 +673,21 @@ def _effective(base, training, arena, self_play=None, offline=None, *, daoqi):
         raise ValueError("Starting from scratch requires at least two fresh self-play games")
     if offline is not None:
         cfg["extensions"]["offline_ab_replay"] = offline
-    if daoqi and offline is None:
+    mode = (self_play or {}).get("rules")
+    if mode is not None:
+        if (offline is not None or not daoqi or cfg["compatibility"].get("architecture_id")
+                not in (SCRATCH_ARCHITECTURE_ID, RULES_ARCHITECTURE_ID)):
+            raise ValueError("Rule conditioning requires an online Torus9 scratch or derived ordinary checkpoint")
+        referee = rule_contract(mode)
+        cfg["compatibility"].update(architecture_id=RULES_ARCHITECTURE_ID,
+            input_channels=TORUS9_RULES.input_channels, observation_shape=list(TORUS9_RULES.observation_shape),
+            board_spec=asdict(TORUS9_RULES), target_fingerprint=TORUS9_RULES.target_fingerprint(referee))
+        cfg["self_play"]["referee"] = cfg["arena"]["referee"] = referee
+        for field in ("initial_replay_buckets", "validation_buckets"):
+            cfg["extensions"].pop(field, None)
+    elif cfg["compatibility"].get("architecture_id") == RULES_ARCHITECTURE_ID:
+        raise ValueError("Rule-conditioned parent requires explicit self_play.rules")
+    elif daoqi and offline is None:
         from tools.arena_profiles.daoqi_referee import referee_contract
         from ..torus9_adaptation import target_fingerprint
         referee = referee_contract(1.5)
@@ -705,12 +733,13 @@ def _arena_execution(arena):
     }
 
 
-def _arena_profile(arena, *, daoqi=False):
+def _arena_profile(arena, *, daoqi=False, rules=None):
     return (
         f"torus9|komi=1.5|simulations={arena['mcts_simulations']}"
-        "|cpuct=1.25|fpu=0|watchdog=1000|5ch"
+        "|cpuct=1.25|fpu=0|watchdog=1000"
+        + ("" if rules in MODES else "|5ch")
         + ("|tree_reuse=true" if arena.get("tree_reuse", False) else "")
-        + ("|referee=daoqi" if daoqi else "")
+        + (f"|referee={rules}" if rules in MODES else "|referee=daoqi" if daoqi else "")
     )
 
 
@@ -723,7 +752,7 @@ def _arena_step(job, item, candidate, reference, previous, *, daoqi, execution_c
     }
     step_id = "arena-" + item["id"]
     use_daoqi = item.get("referee", "daoqi" if daoqi else "golden") == "daoqi"
-    profile = _arena_profile(arena, daoqi=use_daoqi)
+    profile = _arena_profile(arena, daoqi=use_daoqi, rules=item.get("referee"))
     if isinstance(reference, DaoqiPlayer) and reference.topology == "torus16":
         from tools.arena_profiles.torus16 import TORUS16_SOURCES
         if (candidate.ref.sha256 not in TORUS16_SOURCES or item["mcts_simulations"] != 64
@@ -755,7 +784,7 @@ def _arena_step(job, item, candidate, reference, previous, *, daoqi, execution_c
         config.update(startset)
         config["workload"].update(workload)
         config["arena_config"].update(item["execution"], strict_production=False)
-    if use_daoqi:
+    if use_daoqi or item.get("referee") in MODES:
         # The new Arena implementation can use older checkpoints without moving
         # either checkpoint owner's immutable execution pin.
         config["execution_code_commit"] = execution_commit or resolve_execution_commit(Path(__file__).resolve().parents[2], "HEAD")
@@ -891,7 +920,7 @@ def compile_job(value, *, runs_root=None, resolver=None, default_daoqi=True, exe
             parent = resolve_parent(job["parent"], resolver=resolver)
             need_history = not default_daoqi or any("offline_replay" in test for test in job["ab_tests"])
             base = _base_config(parent, historical_replay=need_history)
-            if base["compatibility"].get("input_channels") != 5:
+            if base["compatibility"].get("input_channels") not in (5, TORUS9_RULES.input_channels):
                 raise ValueError("Simple jobs cannot launch retired 6-channel training")
             if training_requested:
                 main_config = _effective(base, job["training"], arena, job.get("self_play"), daoqi=default_daoqi)
@@ -908,7 +937,7 @@ def compile_job(value, *, runs_root=None, resolver=None, default_daoqi=True, exe
                 "arena_reference_gap": arena["every_iterations"],
                 "arena_reference_parent": arena.get("compare_to_parent", False),
                 "arena_config": _arena_execution(arena),
-                "arena_profile": _arena_profile(arena, daoqi=default_daoqi),
+                "arena_profile": _arena_profile(arena, daoqi=default_daoqi, rules=job.get("self_play", {}).get("rules")),
                 "arena_master_seed": ARENA_RUN_MASTER_SEED,
                 "arena_workload": {
                     "mode": "diagnostic-only",
@@ -1013,7 +1042,9 @@ def compile_job(value, *, runs_root=None, resolver=None, default_daoqi=True, exe
     if job.get('final_arena'):
         item = {'id': 'final', **job['final_arena']}
         reference = resolve_checkpoint(item['reference'], resolver=resolver)
-        _require_five_channel_checkpoint(reference, 'Final Arena reference')
+        if 'rules' in job.get('self_play', {}):
+            item['referee'] = job['self_play']['rules']
+        _require_five_channel_checkpoint(reference, 'Final Arena reference', rules=item.get('referee'))
         step = _arena_step(job, item, parent, reference, previous, daoqi=default_daoqi, execution_commit=execution_commit)
         step['config']['candidate_checkpoint'] = {'$ref': 'training.outputs.checkpoint'}
         step['config']['candidate_label'] = 'training-final'
@@ -1025,12 +1056,12 @@ def compile_job(value, *, runs_root=None, resolver=None, default_daoqi=True, exe
     # references with hashes; no checkpoint is copied into the evaluation.
     for item in job["arenas"]:
         candidate = resolve_checkpoint(item["candidate"], resolver=resolver)
-        _require_five_channel_checkpoint(candidate, "Arena candidate")
+        _require_five_channel_checkpoint(candidate, "Arena candidate", rules=item.get("referee"))
         if "external_player" in item:
             reference = DaoqiPlayer.resolve(DaoqiOptions.from_dict(item["external_player"]))
         else:
             reference = resolve_checkpoint(item["reference"], resolver=resolver)
-            _require_five_channel_checkpoint(reference, "Arena reference")
+            _require_five_channel_checkpoint(reference, "Arena reference", rules=item.get("referee"))
             if candidate.ref.topology != reference.ref.topology:
                 raise ValueError("Arena candidate/reference topologies differ")
         step = _arena_step(job, item, candidate, reference, previous,

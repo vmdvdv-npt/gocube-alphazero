@@ -6,10 +6,10 @@ from dataclasses import asdict
 
 import torch
 
-from .board_spec import BoardSpec, TORUS9
+from .board_spec import BoardSpec, TORUS9, TORUS9_RULES
 from .neural import model_hash
 from .torus9_m137_5ch import (
-    BOARD_ARCHITECTURE_ID, M137_FIVE_CHANNEL_ARCHITECTURE_ID, M137_FIVE_CHANNEL_CHANNELS,
+    RULES_ARCHITECTURE_ID, RULE_CHANNELS, BOARD_ARCHITECTURE_ID, M137_FIVE_CHANNEL_ARCHITECTURE_ID, M137_FIVE_CHANNEL_CHANNELS,
     SCRATCH_ARCHITECTURE_ID, ScratchGraphNet, Torus9M137FiveChannelGraphNet,
 )
 
@@ -18,11 +18,17 @@ def new_model(*, hidden: int, blocks: int, board: BoardSpec = TORUS9):
     return ScratchGraphNet(hidden=hidden, blocks=blocks, board=board)
 
 
+def channels(board):
+    return list(RULE_CHANNELS if board == TORUS9_RULES else M137_FIVE_CHANNEL_CHANNELS)
+
+
 def model_metadata(model, *, referee=None):
     board = model.board
+    if board == TORUS9_RULES and referee is None:
+        raise ValueError("Missing rule-conditioned referee")
     return {
         "architecture_id": model.architecture_id, "architecture_config": model.architecture_config,
-        "board_spec": asdict(board), "observation_channels": list(M137_FIVE_CHANNEL_CHANNELS),
+        "board_spec": asdict(board), "observation_channels": channels(board),
         "observation_shape": list(board.observation_shape), "komi": board.komi,
         "target_fingerprint": board.target_fingerprint(referee), "model_hash": model_hash(model),
         "training_ready": True, **({"referee": referee} if referee is not None else {}),
@@ -59,7 +65,7 @@ def model_from_metadata(meta, *, expected_board=None):
         else:
             from .torus9_adaptation import AdaptationModel
             model = AdaptationModel()
-    elif architecture in (SCRATCH_ARCHITECTURE_ID, BOARD_ARCHITECTURE_ID):
+    elif architecture in (SCRATCH_ARCHITECTURE_ID, BOARD_ARCHITECTURE_ID, RULES_ARCHITECTURE_ID):
         model = new_model(hidden=config.get("hidden"), blocks=config.get("blocks"), board=board)
     else:
         raise ValueError("Unknown five-channel architecture")
@@ -70,10 +76,12 @@ def model_from_metadata(meta, *, expected_board=None):
 def validate_metadata(model, meta):
     board = model.board
     config = meta.get("architecture_config")
+    if board == TORUS9_RULES and (meta.get("referee") is None or meta.get("observation_channels") != channels(board)):
+        raise ValueError("Missing rule-conditioned checkpoint metadata")
     if (board_from_metadata(meta) != board or meta.get("architecture_id") != model.architecture_id
             or config != model.architecture_config
             or meta.get("observation_shape") != list(board.observation_shape)
-            or meta.get("observation_channels", list(M137_FIVE_CHANNEL_CHANNELS)) != list(M137_FIVE_CHANNEL_CHANNELS)
+            or meta.get("observation_channels", channels(board)) != channels(board)
             or meta.get("topology_fingerprint", board.graph.fingerprint) != board.graph.fingerprint
             or meta.get("topology_id", board.graph.topology_id) != board.graph.topology_id):
         raise ValueError("Incompatible checkpoint architecture, topology or observation metadata")
@@ -125,4 +133,16 @@ def transfer_model(source, board: BoardSpec):
     if parameters.keys() != dict(target.named_parameters()).keys():
         raise ValueError("Incompatible parameter names for board transfer")
     target.load_state_dict({**dict(target.named_buffers()), **parameters}, strict=True)
+    return target.to(next(source.parameters()).device)
+
+
+def extend_rule_inputs(source):
+    """Zero-initialize only the additional input columns for a fresh lineage."""
+    if source.board != TORUS9 or not isinstance(source, ScratchGraphNet):
+        raise ValueError("Rule conditioning requires a Torus9 scratch or derived ordinary parent")
+    target = new_model(hidden=source.hidden, blocks=source.blocks_count, board=TORUS9_RULES)
+    state = source.state_dict()
+    key = "input_projection.weight"
+    state[key] = torch.nn.functional.pad(state[key], (0, TORUS9_RULES.input_channels - TORUS9.input_channels))
+    target.load_state_dict(state, strict=True)
     return target.to(next(source.parameters()).device)

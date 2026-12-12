@@ -39,7 +39,7 @@ job**, проверьте реальные артефакты и выполни�
 Не отправляйте тестовое сообщение без запроса.
 
 Публичный JSON имеет `schema: "gocube-operator-job-v1"`. Сейчас поддерживается
-**Torus9 5CH, komi 1.5**. Для продолжения нужна совместимая обученная модель с Adam state, включая
+**Torus9 5CH, komi 1.5** и отдельный режим Torus9 с признаками правил (12 каналов). Для продолжения нужна совместимая обученная модель с Adam state, включая
 завершённую адаптацию M137 или обученный `offline_scratch` с нулевым weight_decay.
 Старые 6CH и незавершённые adaptation checkpoints не являются
 допустимым родителем ordinary training. Checkpoint задаётся селектором
@@ -636,6 +636,41 @@ pin. Для перехода с Golden создайте новый run_id и в�
 могут продолжать свой replay и валидацию. Offline replay с родителем Daoqi
 пока не поддерживается.
 
+### Torus9 с японским и китайским подсчётом для S118
+
+Для отдельной линии от обученного Torus9 scratch 5CH или его ordinary-потомка
+задайте `self_play.rules`. Допустимы `chinese` (площадь и позиционное суперко),
+`japanese` (территория, простое ко, сэки, две фазы доигрывания) и `mixed`
+(чередование китайской и японской партий с номера 0). Без этого поля
+старые 5CH jobs сохраняют прежнее поведение. Для продолжения модели
+с 12 каналами выбор правил обязателен. Поддержано ordinary online training
+с явным parent, включая PCR и tree reuse. Не совмещайте с A/B, offline,
+replay_budget или winner_selection. Требуются минимум четыре игры для mixed,
+две для одного профиля. В первом шарде нужно хотя бы две пригодные игры
+каждого профиля, чтобы разделить обучение и валидацию.
+
+Проверочный пример на одно поколение находится в
+[torus9-s118-mixed-rules-v1.json](../../configs/operator/torus9-s118-mixed-rules-v1.json).
+Укажите реальный корень runs. Команда ниже только проверяет план.
+
+```bash
+.venv/bin/python -m gocube_golden.orchestrator_v2.production_entrypoint job configs/operator/torus9-s118-mixed-rules-v1.json --runs-root /absolute/path/runs --check
+```
+
+При переходе на новую схему в памяти расширяется входная проекция и её
+моменты Adam, предыдущие веса и счётчики сохраняются. Коми 1,5 остаётся
+параметром судьи. Смена схемы или режима требует новой линии со свежими
+играми и валидацией. При совпадении контракта продолжается свой replay.
+Используется тот же закреплённый Daoqi, новый протокол
+`daoqi-torus9-rule-state-v1` проверяет полную историю, включая фазы,
+ко и поправку к счёту. Лимит ходов и NO_RESULT исключаются из целей.
+
+Периодическая и финальная Arena наследуют правила обучения. Для отдельной
+Arena укажите `arenas[].referee` со значением `chinese`, `japanese` или `mixed`.
+Можно сравнить новый checkpoint с 5CH. В mixed правила закреплены за парой,
+а отчёт `by_rules` разделяет результаты. Для внешнего игрока Daoqi остаётся
+прежний `referee=daoqi`. [Механизм судейства и проверка целей](../TORUS9_RULE_TRAINING.md).
+
 ### Отдельная Arena GoCube против оригинального Daoqi
 
 В Arena-only job задайте `arenas[].external_player` с `engine: "daoqi"` и
@@ -964,7 +999,7 @@ Policy Surprise weight. This provenance does not change either sampler or Adam.
 маркера ломают contract test и блокируют новый запуск. Старые job продолжают
 исполняться на своём прежнем commit; новую инструкцию читайте вместе с этим pin.
 
-<!-- reviewed-interface-sha256: a6f94a8a0fe96ac49b87a142f2542b307c165b6d98560b379ebd84b012b58b4d -->
+<!-- reviewed-interface-sha256: 0829347ad45b89594e8397aae3cbbbe3cbca7ba89139a3deca11c221218003f4 -->
 
 ## B64 bounded performance audit
 

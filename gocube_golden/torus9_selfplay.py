@@ -33,7 +33,7 @@ from .selfplay_engine import (
     run_cooperative_selfplay,
 )
 from .selfplay_policy import sample_action_from_search_result
-from .board_spec import BoardSpec, TORUS9
+from .board_spec import BoardSpec, TORUS9, TORUS9_RULES
 from .torus9_contract import (
     TORUS9_ACTION_COUNT,
     TORUS9_ALLOWED_KOMI,
@@ -105,7 +105,12 @@ class _Torus9CooperativeGame:
         self.game_id = str(game_id)
         self.game_seed = derive_seed(context.master_seed, context.run_id, self.game_id, "game")
         self.rng = __import__("random").Random(self.game_seed)
-        self.state = _t9.initial_state(topology=context.board.graph, komi=context.contract.komi)
+        if context.board == TORUS9_RULES:
+            from .torus9_rules import game_profile, read_state
+            profile = game_profile(context.referee["mode"], self.game_id)
+            self.state = read_state(context.daoqi_oracle, profile)
+        else:
+            self.state = _t9.initial_state(topology=context.board.graph, komi=context.contract.komi)
         self.start_state = _t9.torus9_state_identity(self.state, board=self.context.board)
         self.positions: list[_t9.Torus9SelfPlayPosition] = []
         self.trace: list[int | str] = []
@@ -163,18 +168,23 @@ class _Torus9CooperativeGame:
             seed=derive_seed(search_seed, "dirichlet"),
             alpha=self.context.contract.dirichlet_alpha,
         ) if self._search_mode != 'cheap' else None
-        adapter = _t9.GoldenSearchAdapter()
-        if self.context.daoqi_oracle is not None:
-            from tools.arena_profiles.daoqi_referee import DaoqiSearchAdapter
-            adapter = DaoqiSearchAdapter(self.context.daoqi_oracle)
         self._session = SequentialPUCTSession(
             self.state,
             replace(self.context.contract.settings, simulations=self._search_simulations),
-            adapter=adapter,
+            adapter=self._adapter(),
             seed=search_seed,
             evaluation_transform=self._root_noise.transform if self._root_noise is not None else None,
             tree=self._tree,
         )
+
+    def _adapter(self):
+        if self.context.board == TORUS9_RULES:
+            from .torus9_rules import RuleSearchAdapter
+            return RuleSearchAdapter(self.context.daoqi_oracle)
+        if self.context.daoqi_oracle is not None:
+            from tools.arena_profiles.daoqi_referee import DaoqiSearchAdapter
+            return DaoqiSearchAdapter(self.context.daoqi_oracle)
+        return _t9.GoldenSearchAdapter()
 
     def advance(self, *, pause_at_move: bool = False) -> InferenceNeed | GameFinished | GameSuspended:
         if self.technical is not None or self.formal is not None:
@@ -218,7 +228,7 @@ class _Torus9CooperativeGame:
                 ))
                 self.trace.append(action)
                 try:
-                    self.state = _t9.apply_action(self.state, action).after
+                    self.state = self._adapter().apply_action(self.state, action)
                 except _t9.IllegalMoveError as exc:
                     self.technical = "ERROR_ILLEGAL_PLAYER_ACTION"
                     self.error = f"{type(exc).__name__}: {exc}"
@@ -227,7 +237,13 @@ class _Torus9CooperativeGame:
                 self._session = None
                 self._root_noise = None
                 if self.state.is_terminal:
-                    if self.context.daoqi_oracle is None:
+                    if self.context.board == TORUS9_RULES:
+                        if self.state.no_result:
+                            self.technical = "NO_RESULT"
+                        else:
+                            self.formal = self.state.score.winner
+                            self.formal_area = self.state.score.ownership
+                    elif self.context.daoqi_oracle is None:
                         self.formal = _t9.result_from_terminal(self.state).winner.value
                     else:
                         from tools.arena_profiles.daoqi_referee import score_game

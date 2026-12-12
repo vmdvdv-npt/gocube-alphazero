@@ -29,6 +29,8 @@ INTERFACE_PATHS = (
     "gocube_golden/topology.py",
     "gocube_golden/torus9_monolith.py",
     "gocube_golden/torus9_new_komi_guard.py",
+    "gocube_golden/torus9_rules.py",
+    "tools/arena_profiles/__init__.py",
     "tools/arena_profiles/torus9.py",
     "tools/arena_profiles/torus16.py",
     "tools/arena_profiles/daoqi_referee.py",
