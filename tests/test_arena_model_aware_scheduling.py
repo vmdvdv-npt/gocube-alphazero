@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections import deque
-from queue import Queue
+from queue import Empty, Queue
 import threading
 import time
 from types import SimpleNamespace
@@ -14,7 +14,7 @@ from tools.arena_engine import (
     _WorkerTaskQueue,
     _report_progress_from_activity,
 )
-from tools.arena_worker import _ImmediateInferenceTransport
+from tools.arena_worker import _ImmediateInferenceTransport, _WorkerReplies
 from tools import arena_worker
 from tools.arena_profiles import torus9 as torus9_profile
 from gocube_golden.search import SearchEvaluationRequest, SearchResult
@@ -158,7 +158,8 @@ def test_broker_ingress_accepts_requests_during_a_slow_forward_and_preserves_tim
     assert not dispatch_error
 
 
-def test_arena_worker_interleaves_blocked_lanes_and_replenishes(monkeypatch):
+@pytest.mark.parametrize("grouped", [False, True])
+def test_arena_worker_interleaves_blocked_lanes_and_replenishes(monkeypatch, grouped):
     """A delayed response in one lane must not serialize the other lanes."""
 
     class FakeState:
@@ -232,7 +233,8 @@ def test_arena_worker_interleaves_blocked_lanes_and_replenishes(monkeypatch):
             "candidate_black": True,
         })
     requests = Queue()
-    responses = [Queue(), Queue()]
+    inbox = Queue()
+    responses = _WorkerReplies(inbox, 0, 2) if grouped else [Queue(), Queue()]
     input_slot = torus9_profile.torch.zeros((2, 6, 81))
     policy_slot = torus9_profile.torch.zeros((2, 82))
     wdl_slot = torus9_profile.torch.zeros((2, 3))
@@ -254,18 +256,20 @@ def test_arena_worker_interleaves_blocked_lanes_and_replenishes(monkeypatch):
                 def respond(message=message) -> None:
                     policy_slot[int(message["lane_id"])].fill_(1.0)
                     wdl_slot[int(message["lane_id"])].fill_(1.0)
-                    responses[int(message["lane_id"])].put(
-                        {
-                            "worker_id": 0,
-                            "lane_id": int(message["lane_id"]),
-                            "ticket": int(message["ticket"]),
-                            "generation": int(message["generation"]),
-                            "game_id": message["game_id"],
-                            "model_role": message["model_role"],
-                            "model_hash": message["model_hash"],
-                            "error": None,
-                        }
-                    )
+                    reply = {
+                        "worker_id": 0,
+                        "lane_id": int(message["lane_id"]),
+                        "ticket": int(message["ticket"]),
+                        "generation": int(message["generation"]),
+                        "game_id": message["game_id"],
+                        "model_role": message["model_role"],
+                        "model_hash": message["model_hash"],
+                        "error": None,
+                    }
+                    if grouped:
+                        inbox.put([reply])
+                    else:
+                        responses[int(message["lane_id"])].put(reply)
 
                 if int(message["lane_id"]) == 0:
                     threading.Timer(0.05, respond).start()
@@ -354,3 +358,64 @@ def test_arena_batch_rejects_invalid_or_overlapping_slots(worker, lane, rows):
             {"worker_id": 1, "lane_id": 2, "rows": 1},
             {"worker_id": worker, "lane_id": lane, "rows": rows},
         ], 2, 4)
+
+
+def test_worker_routes_grouped_and_external_replies_without_waiting_for_missing_lanes():
+    inbox = Queue()
+    replies = _WorkerReplies(inbox, 7, 5)
+    candidate = {"worker_id": 7, "lane_id": 4, "ticket": 10}
+    reference = {"worker_id": 7, "lane_id": 1, "ticket": 23}
+    external = {"worker_id": 7, "lane_id": 3, "kind": "external_search", "action": 8}
+    inbox.put([candidate, reference])
+    inbox.put([external])
+    replies.receive(wait=True)
+    assert replies[1].get_nowait() == reference
+    assert replies[3].get_nowait() == external
+    assert replies[4].get_nowait() == candidate
+    with pytest.raises(Empty):
+        replies[0].get_nowait()
+    inbox.put([{**candidate, "ticket": 11}])
+    replies.receive(wait=False)
+    assert replies[4].get_nowait()["ticket"] == 11
+
+
+@pytest.mark.parametrize("batch", [
+    [], [None], [{"worker_id": 1, "lane_id": 0}],
+    [{"worker_id": 0, "lane_id": -1}], [{"worker_id": 0, "lane_id": 2}],
+    [{"worker_id": 0, "lane_id": 1}] * 2,
+])
+def test_worker_rejects_invalid_reply_batches(batch):
+    inbox = Queue()
+    inbox.put(batch)
+    with pytest.raises(RuntimeError, match="Arena reply"):
+        _WorkerReplies(inbox, 0, 2).receive(wait=False)
+
+
+def test_worker_wait_is_bounded_when_reply_is_lost():
+    class SilentInbox:
+        def get(self, *, timeout):
+            assert 0 < timeout <= 0.1
+            raise Empty
+
+    replies = _WorkerReplies(SilentInbox(), 0, 1)
+    replies.receive(wait=True)
+    with pytest.raises(Empty):
+        replies[0].get_nowait()
+
+
+def test_grouped_reply_cannot_resume_a_different_game():
+    import torch
+
+    requests, inbox = Queue(), Queue()
+    replies = _WorkerReplies(inbox, 0, 1)
+    evaluator = arena_worker._RemoteEvaluator(
+        worker_id=0, lane_id=0, model_role="candidate", model_hash="hash",
+        input_slot=torch.zeros(1, 2), policy_slot=torch.ones(1, 2), wdl_slot=torch.ones(1, 3),
+        request_queue=requests, response_queue=replies[0],
+        build_observation=lambda *_: torch.zeros(2),
+    )
+    evaluator.submit(None, None, generation=0, game_id="current")
+    inbox.put([{**requests.get_nowait(), "game_id": "previous"}])
+    replies.receive(wait=False)
+    with pytest.raises(RuntimeError, match="game_id mismatch"):
+        evaluator.poll()

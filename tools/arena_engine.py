@@ -682,10 +682,11 @@ def _worker_bootstrap(
     policy_slot: torch.Tensor,
     wdl_slot: torch.Tensor,
     request_queue: Any,
-    response_queues: Any,
+    response_inbox: Any,
     start_event: Any,
 ) -> None:
     from tools.arena_profiles import get_profile
+    from tools.arena_worker import _WorkerReplies
 
     profile = get_profile(profile_id)
     profile.worker_main(
@@ -699,7 +700,7 @@ def _worker_bootstrap(
         policy_slot,
         wdl_slot,
         request_queue,
-        response_queues,
+        _WorkerReplies(response_inbox, worker_id, games_per_worker),
         start_event,
     )
 
@@ -907,10 +908,7 @@ def run_arena(
             _WorkerTaskQueue(initial_task_queues[worker_id], global_task_queue)
             for worker_id in range(config.workers)
         ]
-        response_queues = [
-            [ctx.Queue() for _ in range(config.games_per_worker)]
-            for _ in range(config.workers)
-        ]
+        response_queues = [ctx.Queue() for _ in range(config.workers)]
         start_event = ctx.Event()
         # Workers still receive their own lane views. The broker can gather
         # and scatter a whole batch across workers without per-row slicing.
@@ -1137,7 +1135,6 @@ def run_arena(
         def dispatch_external_search(message: Mapping[str, object]) -> None:
             response = {key: value for key, value in message.items() if key != "history"}
             worker_id = int(message["worker_id"])
-            lane_id = int(message["lane_id"])
             request_id = f"{message['game_id']}:{message['generation']}"
 
             def respond(result: Any) -> None:
@@ -1146,7 +1143,7 @@ def run_arena(
                     response.update(action=action, visits=visits)
                 except Exception as exc:
                     response.update(error=f"{type(exc).__name__}: {exc}")
-                response_queues[worker_id][lane_id].put(response)
+                response_queues[worker_id].put([response])
 
             analysis.submit(request_id, message["history"]).add_done_callback(respond)
 
@@ -1407,43 +1404,42 @@ def run_arena(
             if delivery is not None:
                 delivery.result()
 
+            # Group only rows of this completed forward. Never wait for another
+            # model, worker or batch to fill an outgoing message.
+            by_worker: dict[int, list[dict[str, object]]] = {}
+            for segment in segments:
+                by_worker.setdefault(int(segment["worker_id"]), []).append(segment)
+
             def deliver() -> None:
                 _scatter_heads(shared_policy, shared_wdl, slots, policy, wdl)
-                for segment in segments:
-                    wid = int(segment["worker_id"])
-                    lane_id = int(segment["lane_id"])
-                    response_sent_at = time.perf_counter()
-                    response_queues[wid][lane_id].put(
+                for wid, group in by_worker.items():
+                    replies = [
                         {
                             "worker_id": wid,
-                            "lane_id": lane_id,
+                            "lane_id": int(segment["lane_id"]),
                             "ticket": int(segment["ticket"]),
                             "generation": int(segment["generation"]),
                             "game_id": str(segment.get("game_id", "")),
                             "model_role": str(segment["model_role"]),
                             "model_hash": str(segment["model_hash"]),
                             "error": None,
-                            "worker_enqueued_at": segment["worker_enqueued_at"],
-                            "broker_received_at": segment["broker_received_at"],
-                            "dispatch_started_at": dispatch_started,
-                            "forward_started_at": forward_started,
-                            "forward_finished_at": forward_finished,
-                            "response_sent_at": response_sent_at,
                         }
-                    )
-                    segment_worker_enqueued_at = float(
-                        segment.get("worker_enqueued_at", requests[0]["worker_enqueued_at"])
-                    )
-                    end_to_end_inference_ms.append(
-                        max(0.0, response_sent_at - segment_worker_enqueued_at) * 1000.0
-                    )
-                    end_to_end_inference_ms_by_model[model_hash].append(
-                        max(0.0, response_sent_at - segment_worker_enqueued_at) * 1000.0
-                    )
+                        for segment in group
+                    ]
+                    # Timing is consumed only by the broker. Keep it off the
+                    # wire and account for each request at its group's put.
+                    response_sent_at = time.perf_counter()
+                    response_queues[wid].put(replies)
+                    for segment in group:
+                        elapsed_ms = max(
+                            0.0, response_sent_at - float(segment["worker_enqueued_at"])
+                        ) * 1000.0
+                        end_to_end_inference_ms.append(elapsed_ms)
+                        end_to_end_inference_ms_by_model[model_hash].append(elapsed_ms)
 
             delivery = delivery_pool.submit(deliver)
             rows_this_call = int(cpu_batch.shape[0])
-            worker_count = len({int(segment["worker_id"]) for segment in segments})
+            worker_count = len(by_worker)
             batch_rows.append(rows_this_call)
             batch_rows_by_model[model_hash].append(rows_this_call)
             batch_worker_counts.append(worker_count)

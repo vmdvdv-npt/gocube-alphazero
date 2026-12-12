@@ -136,12 +136,12 @@ class _CubeToyModel(torch.nn.Module):
         )
 
 
-def _cube_search() -> CubeArenaSearchConfig:
+def _cube_search(*, watchdog: int = 4) -> CubeArenaSearchConfig:
     return CubeArenaSearchConfig(
         simulations=1,
         cpuct=1.0,
         fpu=0.0,
-        watchdog=4,
+        watchdog=watchdog,
     )
 
 
@@ -260,8 +260,9 @@ def test_cube_strict_production_requires_qualified_execution_preset() -> None:
     )
 
 
+@pytest.mark.parametrize("workers", [1, 2])
 def test_cube_four_games_use_four_real_lanes_and_central_batching(
-    tmp_path: Path,
+    tmp_path: Path, workers: int,
 ) -> None:
     # Use the same bounded pass-biased fixture shape as the Stage-7 suite.
     _, _, candidate, _ = _publish_temp_m0(
@@ -284,10 +285,11 @@ def test_cube_four_games_use_four_real_lanes_and_central_batching(
         candidate_checkpoint=candidate,
         reference_checkpoint=reference,
         output_dir=output,
-        search_config=_cube_search(),
+        # Eight games include a four-ply opening. Allow two more passes.
+        search_config=_cube_search(watchdog=6 if workers == 2 else 4),
         execution_config=ArenaExecutionConfig(
-            games=4,
-            workers=1,
+            games=4 * workers,
+            workers=workers,
             games_per_worker=4,
             inference_batch_rows=4,
             inference_batch_wait_ms=10.0,
@@ -300,20 +302,23 @@ def test_cube_four_games_use_four_real_lanes_and_central_batching(
         temporary_root=tmp_path,
     )
 
-    assert result.games_requested == 4
-    assert result.games_valid == 4
+    assert result.games_requested == 4 * workers
+    assert result.games_valid == 4 * workers
     assert result.technical == 0
     assert result.invalid == 0
 
     summary = json.loads((output / "summary.json").read_text(encoding="utf-8"))
     telemetry = summary["telemetry"]
-    assert telemetry["observed_unique_lane_ids_per_worker"]["0"] == [0, 1, 2, 3]
+    for worker in range(workers):
+        assert telemetry["observed_unique_lane_ids_per_worker"][str(worker)] == [0, 1, 2, 3]
+    assert sum(telemetry["worker_blocked_on_inference_calls"]) == telemetry["inference_requests"]
+    assert telemetry["end_to_end_inference_ms"]["count"] == telemetry["inference_requests"]
     assert int(telemetry["max_inference_batch_rows"]) > 1
 
     rows = [
         json.loads(line)
         for line in (output / "games.jsonl").read_text(encoding="utf-8").splitlines()
     ]
-    assert len(rows) == 4
+    assert len(rows) == 4 * workers
     assert all(row["formal_result"] in {"BLACK", "WHITE", "DRAW"} for row in rows)
     assert all(row["technical_termination"] is None for row in rows)
