@@ -5,6 +5,7 @@ import logging
 import math
 import os
 import random
+import time
 
 import torch
 
@@ -14,12 +15,14 @@ from ..notifications import operator_event
 from ..ordinary_adam import OrdinaryAdam
 from ..process_supervision import atomic_write_json, read_json
 from ..provenance import file_sha256, sha256_fingerprint
-from ..torus9_adaptation import FINGERPRINT, save_torch
+from ..torus9_adaptation import save_torch
 from ..torus9_five_channel_training import OrdinaryTrainer
-from ..torus9_m137_5ch import ScratchGraphNet
+from ..model_factory import model_metadata, new_model, restore_model
+from ..board_spec import TORUS9
 from .execution_permit import require_engine_execution
 from .pause import sync_directory
 from .scratch_data import immutable_json, prepare
+from .scratch_metrics import HEADS, record_step, validation_row, write_curves
 
 
 def notify(sink, root, kind, key, **payload):
@@ -34,7 +37,7 @@ def notify(sink, root, kind, key, **payload):
 class ScratchTrainer(OrdinaryTrainer):
     """Keep the ordinary sampler, four losses, gradient and Adam clock checks."""
 
-    def __init__(self, cfg, device, *, initial=None):
+    def __init__(self, cfg, device, *, initial=None, board=TORUS9):
         self.batch_size = cfg["batch_size"]
         self.gradient_clip = cfg["gradient_clip"]
         self.seed = cfg["training_seed"]
@@ -42,7 +45,7 @@ class ScratchTrainer(OrdinaryTrainer):
         self.sampling_telemetry = None
         with torch.random.fork_rng(devices=[]):
             torch.random.default_generator.manual_seed(cfg["initialization_seed"])
-            self.model = ScratchGraphNet(hidden=cfg["hidden"], blocks=cfg["blocks"])
+            self.model = new_model(hidden=cfg["hidden"], blocks=cfg["blocks"], board=board)
         if initial is not None:
             raw = torch.load(initial, map_location="cpu", weights_only=True)
             meta = raw["metadata"]
@@ -50,9 +53,7 @@ class ScratchTrainer(OrdinaryTrainer):
                     or meta["initialization_seed"] != cfg["initialization_seed"]
                     or meta["model_hash"] != model_hash(self.model)):
                 raise ValueError("not the requested random initialization")
-            self.model.load_state_dict(raw["model_state_dict"])
-            if model_hash(self.model) != meta["model_hash"]:
-                raise ValueError("initial model hash mismatch")
+            restore_model(self.model, raw)
         self.model.to(device)
         self.update = 0
         self.clock_origin = {name: 0 for name, _ in self.model.named_parameters()}
@@ -73,9 +74,7 @@ class ScratchTrainer(OrdinaryTrainer):
         if (identity != meta["identity"] or self.model.architecture_config != meta["architecture_config"]
                 or raw["sampler"] != [self.seed, meta["optimizer_step"] + 1]):
             raise ValueError("scratch checkpoint identity mismatch")
-        self.model.load_state_dict(raw["model_state_dict"], strict=True)
-        if model_hash(self.model) != meta["model_hash"]:
-            raise ValueError("scratch checkpoint weight hash mismatch")
+        restore_model(self.model, raw)
         self.optimizer.load_state_dict(raw["optimizer_state_dict"])
         self.update = meta["optimizer_step"]
         self.learning_rate = meta["learning_rate"]
@@ -103,17 +102,22 @@ class ScratchTrainer(OrdinaryTrainer):
                     continue
                 batch = {k: torch.stack([g[k][i] for g, i in pending]).to(next(self.model.parameters()).device)
                          for k in ("observation", "pi", "z", "ownership", "score")}
-                losses, _ = self.losses(batch)
-                for k, value in losses.items():
-                    sums[k] = sums.get(k, 0.) + float(value) * len(pending)
+                losses, metrics = self.losses(batch, evaluation_metrics=True)
+                values = {**losses, **metrics}
+                for k, value in values.items():
+                    sums[k] = sums.get(k, 0.) + value.double() * len(pending)
                 done += len(pending)
                 pending.clear()
                 if done % (128 * self.batch_size) == 0:
                     mark(phase, done, window.positions)
-        if not all(math.isfinite(v) for v in sums.values()):
+        if done != window.positions or not done:
+            raise ValueError("incomplete evaluation split")
+        means = {k: float(v / done) for k, v in sums.items()}
+        if not all(math.isfinite(v) for v in means.values()):
             raise FloatingPointError("nonfinite evaluation loss")
-        means = {k: v / done for k, v in sums.items()}
-        return {**means, "total": sum(means.values())}
+        # Only the four head losses determine the scheduler and winner.
+        means["total"] = sum(means[k] for k in HEADS)
+        return means
 
 
 def advance(schedule, state, step, loss):
@@ -207,10 +211,9 @@ class Checkpoints:
         step = trainer.update
         label = f"S{step}"
         model = trainer.model
-        meta = {"architecture_id": model.architecture_id, "architecture_config": model.architecture_config,
-                "observation_shape": [5, 81], "komi": 1.5, "target_fingerprint": FINGERPRINT,
+        meta = {**model_metadata(model),
                 "initialization_seed": self.cfg["initialization_seed"], "identity": self.identity,
-                "optimizer_step": step, "learning_rate": trainer.learning_rate, "model_hash": model_hash(model)}
+                "optimizer_step": step, "learning_rate": trainer.learning_rate}
         save_torch(self.staged, {"metadata": meta, "model_state_dict": model.state_dict(),
                    "optimizer_state_dict": trainer.optimizer.state_dict(), "progress": progress,
                    "sampler": [trainer.seed, step + 1], "python_rng": random.getstate(),
@@ -284,6 +287,9 @@ def train(plan, resolver, root, *, device, mark, control, sink, completed_arena=
                resumed_step=trainer.update, stage=state["stage"] + 1, learning_rate=trainer.learning_rate)
     if progress.get("arena_due") and progress["arena_due"] > completed_arena:
         return {"state": "ARENA", "checkpoint": store.last, "step": trainer.update}
+    cuda = next(trainer.model.parameters()).is_cuda
+    if cuda:
+        torch.cuda.reset_peak_memory_stats(device)
     while not progress["finished"]:
         decision = control()
         if decision:
@@ -298,23 +304,29 @@ def train(plan, resolver, root, *, device, mark, control, sink, completed_arena=
         trainer.learning_rate = lr
         for group in trainer.optimizer.param_groups:
             group["lr"] = lr
-        if device == "cuda":
+        if cuda:
             start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
             start.record()
+        started = time.perf_counter()
         metrics = trainer.step(windows["train"])
-        if device == "cuda":
+        if cuda:
             end.record()
             end.synchronize()
             progress["gpu_seconds"] += start.elapsed_time(end) / 1000
+        record_step(progress, metrics, time.perf_counter() - started,
+                    torch.cuda.max_memory_allocated(device) if cuda else None)
         mark("training", step, budget)
         loss = None
         improved = False
         if step % cfg["validate_every"] == 0 or step == budget:
             losses = trainer.score_split(windows["validation"], "validation", mark)
             loss = losses["total"]
-            progress["validation"].append({"step": step, "lr": lr, "stage": before,
-                                           "training": metrics["losses"], **losses})
+            peak = torch.cuda.max_memory_allocated(device) if cuda else None
+            progress["validation"].append(validation_row(progress, step, lr, before, losses, peak))
+            if cuda:
+                torch.cuda.reset_peak_memory_stats(device)
             atomic_write_json(root / "metrics/validation.json", progress["validation"], strict=True)
+            write_curves(root, progress["validation"])
             improved = progress["best"] is None or loss < progress["best"]["loss"]
             if improved:
                 progress["best"] = {"loss": loss, "step": step}

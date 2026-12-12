@@ -168,33 +168,29 @@ class CheckpointCatalog:
         if not isinstance(architecture, dict):
             return None
         try:
+            from gocube_golden.board_spec import TORUS9
             from gocube_golden.state import rules_fingerprint_for
             from gocube_golden.topology import TORUS_9X9
             from gocube_golden.torus9 import TORUS9_TOPOLOGY_FINGERPRINT, TORUS9_TOPOLOGY_ID
             from gocube_golden.torus9_m137_5ch import (
-                M137_FIVE_CHANNEL_ARCHITECTURE_ID,
+                M137_FIVE_CHANNEL_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_ID,
                 M137_FIVE_CHANNEL_CHANNELS,
             )
         except (ImportError, KeyError, TypeError, ValueError):
             return None
 
         if (
-            metadata.get("architecture_id") != M137_FIVE_CHANNEL_ARCHITECTURE_ID
-            or architecture.get("architecture_id") != M137_FIVE_CHANNEL_ARCHITECTURE_ID
+            metadata.get("architecture_id") not in (M137_FIVE_CHANNEL_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_ID)
+            or architecture.get("architecture_id") != metadata.get("architecture_id")
             or architecture.get("input_channels") != 5
-            or architecture.get("hidden") != 80
-            or architecture.get("blocks") != 8
-            or architecture.get("point_count") != 81
+            or any(type(architecture.get(k)) is not int or architecture[k] <= 0 for k in ("hidden", "blocks"))
+            or (metadata["architecture_id"] == M137_FIVE_CHANNEL_ARCHITECTURE_ID
+                and (architecture["hidden"], architecture["blocks"]) != (80, 8))
+            or architecture.get("point_count") != TORUS9.point_count
             or architecture.get("topology_id") != TORUS9_TOPOLOGY_ID
             or architecture.get("topology_fingerprint") != TORUS9_TOPOLOGY_FINGERPRINT
-            or architecture.get("heads")
-            != {
-                "policy": [82],
-                "value": [3],
-                "ownership": [81, 3],
-                "score": [1],
-            }
-            or metadata.get("observation_shape") != [5, 81]
+            or architecture.get("heads") != TORUS9.heads
+            or metadata.get("observation_shape") != list(TORUS9.observation_shape)
             or metadata.get("training_ready") is not True
             or tuple(architecture.get("channels", M137_FIVE_CHANNEL_CHANNELS))
             != tuple(M137_FIVE_CHANNEL_CHANNELS)
@@ -225,9 +221,9 @@ class CheckpointCatalog:
                 {
                     "schema": "gocube-torus9-m137-5ch-observation-v1",
                     "channels": list(M137_FIVE_CHANNEL_CHANNELS),
-                    "shape": [5, 81],
-                    "action_count": 82,
-                    "pass_index": 81,
+                    "shape": list(TORUS9.observation_shape),
+                    "action_count": TORUS9.action_count,
+                    "pass_index": TORUS9.point_count,
                 },
                 sort_keys=True,
                 separators=(",", ":"),
@@ -262,7 +258,7 @@ class CheckpointCatalog:
                 "observation_schema_id": "gocube-torus9-m137-5ch-observation-v1",
                 "observation_schema_version": 1,
                 "observation_fingerprint": observation_fingerprint,
-                "observation_shape": [5, 81],
+                "observation_shape": list(TORUS9.observation_shape),
                 "target_fingerprint": target_fingerprint,
                 "rules_profile_id": "graph-area-v1",
                 "rules_fingerprint": rules_fingerprint,

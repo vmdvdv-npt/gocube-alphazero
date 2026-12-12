@@ -317,16 +317,21 @@ class Torus9ProductionGenerationPath:
         self,
         driver: Callable[[ResolvedGenerationInput], Mapping[str, object] | GenerationExecutionResult]
         | None = None,
+        *, topology: str = "torus9",
     ) -> None:
+        from .topology_binding import TORUS_TRAINING
+        if topology not in TORUS_TRAINING:
+            raise ValueError("Expected a supported torus topology")
+        self.topology = topology
         self._driver = driver or _default_driver
 
     def run_generation(
         self, resolved_input: ResolvedGenerationInput
     ) -> GenerationExecutionResult:
         from .execution_permit import require_engine_execution
-        require_engine_execution('gocube_golden/orchestrator_v2/torus9_production.py', action="training", topology='torus9')
-        if resolved_input.output_lineage.topology != "torus9":
-            raise ValueError("Torus9 production path requires topology=torus9")
+        require_engine_execution('gocube_golden/orchestrator_v2/torus9_production.py', action="training", topology=self.topology)
+        if resolved_input.output_lineage.topology != self.topology:
+            raise ValueError(f"Torus production path requires topology={self.topology}")
         produced = self._driver(resolved_input)
         if isinstance(produced, GenerationExecutionResult):
             if produced.committed and produced.fresh_replay is None:

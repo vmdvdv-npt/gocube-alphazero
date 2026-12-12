@@ -11,7 +11,8 @@ from typing import Mapping
 from ..artifact_graph import EffectiveConfig
 from .contracts import ArtifactRef, StartsetRef
 
-SUPPORTED_TOPOLOGIES = ("torus9", "cube2", "cube3", "cube4", "cube5", "cube6", "cube7")
+TORUS_TRAINING = ("torus9", "torus13", "torus19")
+SUPPORTED_TOPOLOGIES = (*TORUS_TRAINING, "cube2", "cube3", "cube4", "cube5", "cube6", "cube7")
 
 
 def _required(mapping: Mapping[str, object], names: tuple[str, ...], label: str) -> object:
@@ -77,13 +78,18 @@ class TopologyBinding:
     cube_size: int | None = None
 
     def production_path(self):
-        if self.topology == "torus9":
+        if self.topology in TORUS_TRAINING:
             from .torus9_production import Torus9ProductionGenerationPath
-            return Torus9ProductionGenerationPath()
+            return Torus9ProductionGenerationPath(topology=self.topology)
         from .cube_production_recovery import CubeProductionGenerationPath
         return CubeProductionGenerationPath(size=int(self.cube_size))
 
+    def _require_arena(self):
+        if self.topology in TORUS_TRAINING and self.topology != "torus9":
+            raise ValueError(f"No calibrated Arena profile or startset for {self.topology}")
+
     def default_arena_profile(self, config: EffectiveConfig) -> str:
+        self._require_arena()
         if config.topology != self.topology:
             raise ValueError("topology binding received an effective config for another topology")
         if self.topology == "torus9":
@@ -94,6 +100,7 @@ class TopologyBinding:
     def validate_arena_profile(self, profile: str, config: EffectiveConfig) -> str:
         from tools.arena_profiles import get_profile
 
+        self._require_arena()
         if not isinstance(profile, str) or not profile:
             raise ValueError("arena_profile must be a non-empty string")
         resolved = get_profile(profile)
@@ -128,6 +135,7 @@ class TopologyBinding:
         return profile
 
     def arena_startset(self, *, master_seed: int, games: int) -> StartsetRef:
+        self._require_arena()
         if games <= 0 or games % 2:
             raise ValueError("Arena games must be a positive even number")
         if self.topology == "torus9":
@@ -154,8 +162,8 @@ class TopologyBinding:
 
 def get_topology_binding(topology: str) -> TopologyBinding:
     value = str(topology)
-    if value == "torus9":
-        return TopologyBinding("torus9", None)
+    if value in TORUS_TRAINING:
+        return TopologyBinding(value, None)
     if value in SUPPORTED_TOPOLOGIES:
         return TopologyBinding(value, _cube_size(value))
     raise ValueError(f"unsupported Orchestrator V2 topology: {value}")

@@ -62,12 +62,13 @@ def register_diagnostic_checkpoint(raw, *, runs_root, check_only=False):
             or payload.get("model_hash") != snapshot["model_hash"]):
         raise ValueError("Diagnostic snapshot identity disagrees with report")
     original_metadata = json.loads(parent.path.with_suffix(".metadata.json").read_text())
-    from ..torus9_adaptation import AdaptationModel, FINGERPRINT
+    from ..torus9_adaptation import FINGERPRINT
+    from ..model_factory import model_from_metadata
     from ..neural import model_hash
     architecture = original_metadata["architecture_config"]
     if architecture.get("training_contract") != FINGERPRINT:
         raise ValueError("Only current Torus9 5CH adaptation architecture is supported")
-    model = AdaptationModel()
+    model = model_from_metadata(original_metadata)
     model.load_state_dict(payload["model_state_dict"], strict=True)
     if any(not torch.isfinite(t).all() for t in model.state_dict().values()):
         raise ValueError("Diagnostic checkpoint contains nonfinite tensors")

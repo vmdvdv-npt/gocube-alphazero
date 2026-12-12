@@ -25,7 +25,7 @@ import numpy as np
 import torch
 
 from gocube_golden.torus9_adaptation import (
-    AdaptationTrainer, AdaptationModel, BOOTSTRAP_SHA, CONTRACT, FINGERPRINT,
+    AdaptationTrainer, BOOTSTRAP_SHA, CONTRACT, FINGERPRINT,
     STAGES, ENDS, game_targets, save_torch, selfplay, validate_game,
 )
 from gocube_golden.process_supervision import atomic_write_json, atomic_write_text
@@ -213,9 +213,10 @@ class Workflow:
         offset = sum(s['games'] for s in self.state['shards'])
         batch_path = self.root / 'replay' / f'g{generation:02d}-{offset:06d}.pt'
         checkpoint = self.verify_checkpoint('champion')
-        model = AdaptationModel().to(cfg['device'])
+        from ..model_factory import load_model
+        from ..board_spec import TORUS9
         raw = torch.load(checkpoint, map_location='cpu', weights_only=False)
-        model.load_state_dict(raw['model_state_dict'])
+        model = load_model(raw, device=cfg['device'], expected_board=TORUS9)
         model.eval()
         ids = [f'{self.root.name}-game-{i:06d}' for i in range(offset, offset + number)]
         self.mark_progress('selfplay', 0, number)

@@ -62,7 +62,7 @@ def game(identity, split, actor):
     return {'game_id':identity,'split':split,'actor_hash':actor,'contract':FINGERPRINT,
         'observation':obs.unsqueeze(0).repeat(3,1,1),'pi':torch.full((3,82),1/82),
         'z':torch.tensor([[1.,0.,0.]]*3),'ownership':torch.zeros(3,81,dtype=torch.long),
-        'score':torch.zeros(3),'legal':torch.ones(3,82,dtype=torch.bool),
+        'score':torch.full((3,), 79.5 / 81.5),'legal':torch.ones(3,82,dtype=torch.bool),
         'visits':torch.ones(3,82,dtype=torch.long)}
 
 
@@ -240,7 +240,7 @@ def _check_generations(parent, tmp_path, monkeypatch, tree_reuse, offline, sampl
                     payload={**game(i, 'train', model_hash(model)), 'contract': contract}) for i in kwargs['ids']]
         return SimpleNamespace(records=records,telemetry={})
     monkeypatch.setattr(ordinary,'selfplay',fake_selfplay)
-    monkeypatch.setattr(ordinary,'game_targets',lambda g:copy.deepcopy(g.payload))
+    monkeypatch.setattr(ordinary,'game_targets',lambda g, *, board:copy.deepcopy(g.payload))
     output=OutputLineage('torus9',root.name,root)
     # Fail after durable collection, then retry: committed shards must be reused.
     original_step=ordinary.OrdinaryTrainer.step

@@ -14,7 +14,7 @@ from .neural_observation_policy import (
     assert_no_komi_neural_observation_channels,
 )
 from .torus9_m137_5ch import (
-    M137_FIVE_CHANNEL_ARCHITECTURE_ID,
+    M137_FIVE_CHANNEL_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_ID, BOARD_ARCHITECTURE_ID,
     M137_FIVE_CHANNEL_CHANNELS,
 )
 
@@ -46,15 +46,15 @@ def assert_new_komi_training_observation_contract(
         raise ValueError(
             "Torus9 new_komi training observation channels differ from the canonical 5CH contract"
         )
-    if str(architecture_id) != M137_FIVE_CHANNEL_ARCHITECTURE_ID:
+    if architecture_id not in (M137_FIVE_CHANNEL_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_ID, BOARD_ARCHITECTURE_ID):
         raise ValueError(
-            "Torus9 new_komi training requires the canonical M137-derived 5CH architecture; "
+            "Torus9 new_komi training requires a known 5CH architecture; "
             "legacy architecture selection is forbidden"
         )
     return {
         "policy_id": NO_KOMI_OBSERVATION_POLICY_ID,
         "global_policy_id": NO_KOMI_NEURAL_OBSERVATION_POLICY_ID,
-        "architecture_id": M137_FIVE_CHANNEL_ARCHITECTURE_ID,
+        "architecture_id": architecture_id,
         "input_channels": 5,
         "observation_channels": list(M137_FIVE_CHANNEL_CHANNELS),
         "komi_channel": False,
@@ -90,15 +90,16 @@ def assert_new_komi_training_checkpoint_metadata(
     architecture = metadata.get("architecture_config")
     if not isinstance(architecture, Mapping):
         raise ValueError("Torus9 training checkpoint has no architecture_config mapping")
+    from .model_factory import board_from_metadata
+    board = board_from_metadata(metadata)
     shape = metadata.get("observation_shape")
     if (
         isinstance(shape, (str, bytes))
         or not isinstance(shape, Sequence)
-        or len(shape) != 2
-        or int(shape[0]) != 5
+        or tuple(shape) != board.observation_shape
     ):
         raise ValueError(
-            "Torus9 new_komi training checkpoint must declare observation shape [5,81]; "
+            f"Training checkpoint must declare observation shape {board.observation_shape}; "
             "legacy 6-channel checkpoints are forbidden"
         )
     channels = metadata.get(

@@ -1,0 +1,128 @@
+"""One strict construction and loading boundary for Golden five-channel models."""
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import asdict
+
+import torch
+
+from .board_spec import BoardSpec, TORUS9
+from .neural import model_hash
+from .torus9_m137_5ch import (
+    BOARD_ARCHITECTURE_ID, M137_FIVE_CHANNEL_ARCHITECTURE_ID, M137_FIVE_CHANNEL_CHANNELS,
+    SCRATCH_ARCHITECTURE_ID, ScratchGraphNet, Torus9M137FiveChannelGraphNet,
+)
+
+
+def new_model(*, hidden: int, blocks: int, board: BoardSpec = TORUS9):
+    return ScratchGraphNet(hidden=hidden, blocks=blocks, board=board)
+
+
+def model_metadata(model, *, referee=None):
+    board = model.board
+    return {
+        "architecture_id": model.architecture_id, "architecture_config": model.architecture_config,
+        "board_spec": asdict(board), "observation_channels": list(M137_FIVE_CHANNEL_CHANNELS),
+        "observation_shape": list(board.observation_shape), "komi": board.komi,
+        "target_fingerprint": board.target_fingerprint(referee), "model_hash": model_hash(model),
+        "training_ready": True, **({"referee": referee} if referee is not None else {}),
+    }
+
+
+def board_from_metadata(meta):
+    # Both historical IDs have an unambiguous, fixed geometry. Never infer a
+    # topology from tensor dimensions or silently default a new architecture.
+    if "board_spec" not in meta:
+        if meta.get("architecture_id") not in (M137_FIVE_CHANNEL_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_ID):
+            raise ValueError("Missing board_spec for five-channel architecture")
+        return TORUS9
+    try:
+        board = BoardSpec(**meta["board_spec"])
+    except TypeError as exc:
+        raise ValueError("Malformed board_spec") from exc
+    if asdict(board) != meta["board_spec"]:
+        raise ValueError("Incomplete board_spec")
+    return board
+
+
+def model_from_metadata(meta, *, expected_board=None):
+    board = board_from_metadata(meta)
+    if expected_board is not None and board != expected_board:
+        raise ValueError("Checkpoint board differs from the requested board")
+    config = meta.get("architecture_config")
+    if not isinstance(config, Mapping):
+        raise ValueError("Missing architecture_config")
+    architecture = meta.get("architecture_id")
+    if architecture == M137_FIVE_CHANNEL_ARCHITECTURE_ID and board == TORUS9:
+        if config.get("training_contract") is None:
+            model = Torus9M137FiveChannelGraphNet()
+        else:
+            from .torus9_adaptation import AdaptationModel
+            model = AdaptationModel()
+    elif architecture in (SCRATCH_ARCHITECTURE_ID, BOARD_ARCHITECTURE_ID):
+        model = new_model(hidden=config.get("hidden"), blocks=config.get("blocks"), board=board)
+    else:
+        raise ValueError("Unknown five-channel architecture")
+    validate_metadata(model, meta)
+    return model
+
+
+def validate_metadata(model, meta):
+    board = model.board
+    config = meta.get("architecture_config")
+    if (board_from_metadata(meta) != board or meta.get("architecture_id") != model.architecture_id
+            or config != model.architecture_config
+            or meta.get("observation_shape") != list(board.observation_shape)
+            or meta.get("observation_channels", list(M137_FIVE_CHANNEL_CHANNELS)) != list(M137_FIVE_CHANNEL_CHANNELS)
+            or meta.get("topology_fingerprint", board.graph.fingerprint) != board.graph.fingerprint
+            or meta.get("topology_id", board.graph.topology_id) != board.graph.topology_id):
+        raise ValueError("Incompatible checkpoint architecture, topology or observation metadata")
+    if config.get("training_ready") and not meta.get("diagnostic_only"):
+        if (meta.get("komi") != board.komi or meta.get("training_ready", True) is not True
+                or meta.get("target_fingerprint") != board.target_fingerprint(meta.get("referee"))):
+            raise ValueError("Checkpoint target/komi mismatch")
+
+
+def restore_weights(model, state, expected_hash):
+    # A persisted adjacency is part of historical hashes, but is never an
+    # authority for the graph, even when its tensor shape happens to match.
+    for name, value in model.named_buffers():
+        if name.endswith(".neighbors"):
+            stored = state.get(name)
+            if (not isinstance(stored, torch.Tensor) or stored.dtype != value.dtype
+                    or not torch.equal(stored.cpu(), value.cpu())):
+                raise ValueError("Checkpoint neighbors differ from canonical topology")
+    model.load_state_dict(state, strict=True)
+    if not torch.isfinite(torch.cat([p.detach().flatten() for p in model.parameters()])).all():
+        raise ValueError("Nonfinite checkpoint parameters")
+    if model_hash(model) != expected_hash:
+        raise ValueError("Checkpoint model hash mismatch")
+    return model
+
+
+def load_model(raw, *, device="cpu", expected_board=None, metadata=None):
+    meta = metadata if metadata is not None else raw["metadata"]
+    if metadata is not None and any(meta.get(k) != v for k, v in raw.get("metadata", {}).items()):
+        raise ValueError("Checkpoint payload disagrees with metadata")
+    model = model_from_metadata(meta, expected_board=expected_board)
+    digest = meta.get("model_hash", meta.get("converted_model_hash"))
+    return restore_weights(model, raw["model_state_dict"], digest).to(device)
+
+
+def restore_model(model, raw):
+    """Load in place so the optimizer keeps its original parameter references."""
+    meta = raw["metadata"]
+    validate_metadata(model, meta)
+    return restore_weights(model, raw["model_state_dict"], meta["model_hash"])
+
+
+def transfer_model(source, board: BoardSpec):
+    """Explicit size change. Copy all learned tensors and rebuild graph buffers."""
+    if not source.architecture_config.get("training_ready"):
+        raise ValueError("Board transfer requires a training-ready model")
+    target = new_model(hidden=source.hidden, blocks=source.blocks_count, board=board)
+    parameters = dict(source.named_parameters())
+    if parameters.keys() != dict(target.named_parameters()).keys():
+        raise ValueError("Incompatible parameter names for board transfer")
+    target.load_state_dict({**dict(target.named_buffers()), **parameters}, strict=True)
+    return target.to(next(source.parameters()).device)

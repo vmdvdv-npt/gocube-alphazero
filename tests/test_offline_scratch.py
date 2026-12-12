@@ -1,5 +1,8 @@
 """No production runs, self-play driver, external transport or GPU required."""
+import json
+import math
 from pathlib import Path
+from xml.etree import ElementTree
 
 import pytest
 import torch
@@ -47,8 +50,9 @@ def register(root, name="historical", generation=250, komi=1.5, corrupt=False):
         games.append({"game_id": f"game-{index}", "actor_hash": actor, "actor_artifact": parent.sha256,
                       "contract": FINGERPRINT, "observation": torch.ones(n, 5, 81),
                       "pi": torch.full((n, 82), 1/82), "z": torch.tensor([[1., 0., 0.]] * n),
-                      "ownership": torch.zeros(n, 81, dtype=torch.long), "score": torch.zeros(n),
+                      "ownership": torch.zeros(n, 81, dtype=torch.long), "score": torch.full((n,), 79.5 / 81.5),
                       "legal": torch.ones(n, 82, dtype=torch.bool), "visits": torch.ones(n, 82, dtype=torch.long)})
+        games[-1]["observation"][:, :2] = 0
     if corrupt:
         games[4]["score"][0] = float("nan")
     shard = owner / "replay/games.pt"
@@ -56,7 +60,7 @@ def register(root, name="historical", generation=250, komi=1.5, corrupt=False):
                        "games": [*games, games[0], {"technical_termination": True}]})
     sha = file_sha256(shard)
     fresh = owner / "fresh.json"
-    atomic_write_json(fresh, {"generation": generation, "shards": [{"path": str(shard), "sha": sha}]})
+    atomic_write_json(fresh, {"generation": generation, "shards": [{"path": str(shard), "sha": sha, "games": 23}]})
     prov = owner / "provenance.json"
     atomic_write_json(prov, {"checkpoint": ref.to_dict(), "immediate_parent": parent.to_dict(),
                              "artifact_identities": {"checkpoint": dict(artifact(owner, checkpoint).to_dict(),
@@ -98,14 +102,18 @@ def cpu(plan, resolver, sink, control=lambda: None):
     return root, outcome
 
 
+def deterministic_history(rows):
+    return [{k: v for k, v in row.items() if k != "positions_per_second"} for row in rows]
+
+
 def test_training_resume_reuse_and_mixed_arena(fixture):
     raw, resolver, original = fixture
     plan = compiled(raw, resolver)
     assert plan["missing_generations"] == [251] and len(plan["sources"]) == 1
     sink = RecordingEventSink()
-    decisions = iter([None, None, "PAUSED"])
+    decisions = iter([None, "PAUSED"])
     root, paused = cpu(plan, resolver, sink, lambda: next(decisions))
-    assert paused["state"] == "PAUSED" and paused["step"] == 2 and "test" not in paused
+    assert paused["state"] == "PAUSED" and paused["step"] == 1 and "test" not in paused
     assert root == resolver.runs_root / "torus9/active/scratch"
     assert read_json(root / "manifest.json")["parent_checkpoint"] is None
     split = read_json(root / "split.json")["membership"]
@@ -114,7 +122,18 @@ def test_training_resume_reuse_and_mixed_arena(fixture):
     _, result = cpu(plan, resolver, sink)
     assert result["dataset"]["duplicates"] == result["dataset"]["technical_excluded"] == 1
     assert result["step"] == 4 and [r["lr"] for r in result["validation"]] == [.001, .0003]
-    assert set(result["test"]) == {"policy", "wdl", "score", "ownership", "total"}
+    heads = {"policy", "wdl", "score", "ownership"}
+    assert set(result["test"]) == heads | {"total", "policy_kl", "brier", "score_mae_points",
+                                           "ownership_accuracy", "policy_entropy"}
+    assert json.loads((root / "metrics/validation.json").read_text()) == result["validation"]
+    svg = ElementTree.parse(root / "metrics/heads.svg")
+    assert len(svg.findall(".//{*}polyline")) == 8
+    for row in result["validation"]:
+        assert row["interval_steps"] == 2
+        assert row["positions_per_second"] > 0 and row["gpu_memory_peak_bytes"] is None
+        assert row["grad_norm_before_clip"] >= 0 and 0 <= row["gradient_clipping_rate"] <= 1
+        for values in (row, row["training"]):
+            assert values["total"] == pytest.approx(sum(values[k] for k in heads))
     assert result["best"]["loss"] == min(r["total"] for r in result["validation"])
     assert result["checkpoint"]["checkpoint_id"] == f"S{result['best']['step']}"
     text = format_event(sink.events[0])
@@ -122,10 +141,14 @@ def test_training_resume_reuse_and_mixed_arena(fixture):
         assert token in text
     raw["run_id"] = "repeat"
     repeat, full = cpu(compiled(raw, resolver), resolver, sink)
-    assert result["validation"] == full["validation"] and result["dataset"] == full["dataset"]
+    assert deterministic_history(result["validation"]) == deterministic_history(full["validation"])
+    assert result["dataset"] == full["dataset"]
     for label in ("S0", "S4"):
         a, b = [torch.load(r / f"checkpoints/{label}.pt", weights_only=True) for r in (root, repeat)]
         assert a["metadata"]["model_hash"] == b["metadata"]["model_hash"]
+        for checkpoint in (a, b):
+            progress = checkpoint["progress"]
+            progress["validation"] = deterministic_history(progress["validation"])
         assert a["progress"] == b["progress"]
         for key, state in a["optimizer_state_dict"]["state"].items():
             assert all(torch.equal(v, b["optimizer_state_dict"]["state"][key][k]) for k, v in state.items())
@@ -133,7 +156,7 @@ def test_training_resume_reuse_and_mixed_arena(fixture):
     raw["offline_scratch"]["initial_checkpoint"] = "scratch/S0"
     reused, third = cpu(compiled(raw, resolver), resolver, sink)
     assert not (reused / "checkpoints/S0.pt").exists()
-    assert third["validation"] == result["validation"]
+    assert deterministic_history(third["validation"]) == deterministic_history(result["validation"])
     profile = get_profile("torus9|komi=1.5|simulations=64|cpuct=1.25|fpu=0|watchdog=1000|5ch")
     candidate = resolver.checkpoint(result["checkpoint"])
     ids = [profile.load_identity(path) for path in (candidate.path, original)]
@@ -173,7 +196,7 @@ def test_scheduler_plateau_minimum_and_stop():
 def test_continuous_action_report_pass_budget_and_final_arena(fixture):
     raw, resolver, _ = fixture
     cfg = raw["offline_scratch"]
-    cfg.update(blocks=1, hidden=12, schedule={"rates": [.001]}, max_passes=.14)
+    cfg.update(blocks=1, hidden=12, schedule={"rates": [.001]}, max_passes=.09)
     plan = compiled(raw, resolver)
     sink = RecordingEventSink()
     calls = []
@@ -191,6 +214,7 @@ def test_continuous_action_report_pass_budget_and_final_arena(fixture):
         output = scratch_run.run(plan, resolver, sink_factory=lambda root: sink, worker=worker, arena_action=evaluate)
     report = read_json(Path(output["lineage_root"]) / "report.json")
     assert report["finished"] == "max_passes"
+    assert report["validation"][-1]["interval_steps"] == 1
     assert report["processed_positions"] == 2 * report["optimizer_steps"]
     assert len(calls) == 1 and calls[0].candidate.ref.to_dict() == report["best_checkpoint"]
     assert calls[0].config.games == 768 and "simulations=64" in calls[0].profile
@@ -305,3 +329,127 @@ def test_intermediate_arena_recovery_and_checkpoint_integrity(fixture):
     (root / "checkpoints/S4.pt").write_bytes(b"corrupt")
     with pytest.raises(ValueError, match="SHA|sha256"):
         cpu(plan, resolver, sink)
+
+
+def test_scratch_to_ordinary_operator_and_named_adam(fixture, tmp_path):
+    from gocube_golden.torus9_five_channel_training import OrdinaryTrainer
+    from gocube_golden.torus9_adaptation import AdaptationSelfPlayAdapter
+
+    raw, resolver, _ = fixture
+    raw["offline_scratch"].update(blocks=12, hidden=128)
+    plan = compiled(raw, resolver)
+    root, result = cpu(plan, resolver, RecordingEventSink())
+    job = {"schema": operator_job.SCHEMA, "run_id": "online", "parent": "scratch/S0",
+           "training": {"iterations": 1, "learning_rate": .00002}}
+    with pytest.raises(ValueError, match="trained scratch"):
+        compiled(job, resolver)
+    label = result["checkpoint"]["checkpoint_id"]
+    job["parent"] = "scratch/" + label
+    cfg = compiled(job, resolver)["effective_config"]
+    assert cfg["extensions"]["training_driver"] == SCHEMA
+    assert "initial_replay_buckets" not in cfg["extensions"]
+    assert "referee" in cfg["self_play"]
+    seed = cfg["execution"]["training_master_seed"]
+    path = root / f"checkpoints/{label}.pt"
+    parent = torch.load(path, weights_only=True)
+    step = parent["metadata"]["optimizer_step"]
+    online = OrdinaryTrainer(path, learning_rate=.00002, seed=seed, batch_size=2)
+    assert (online.model.blocks_count, online.model.hidden) == (12, 128)
+    assert online.update == 0 and set(online.clock_origin.values()) == {step}
+    actor = AdaptationSelfPlayAdapter(online.model, run_id="test", checkpoint=path, seed=seed, device="cpu")
+    assert actor.worker_context.expected_model_hash == parent["metadata"]["model_hash"]
+    for group, saved in zip(online.optimizer.param_groups, parent["optimizer_state_dict"]["param_groups"]):
+        assert group["lr"] == .00002 and saved["name"] == group["name"]
+        state = online.optimizer.state[group["params"][0]]
+        for key, tensor in parent["optimizer_state_dict"]["state"][saved["params"][0]].items():
+            assert torch.equal(state[key], tensor)
+    game = torch.load(resolver.runs_root / "torus9/active/historical/replay/games.pt",
+                      weights_only=True)["games"][0]
+    with _test_authority():
+        online.step([game])
+    child = tmp_path / "online.pt"
+    online.save(child, config_hash="test", parent=result["checkpoint"], replay_buckets=[],
+                referee=cfg["self_play"]["referee"], validation_buckets=[])
+    resumed = OrdinaryTrainer(child, learning_rate=.00002, seed=seed)
+    assert resumed.update == 1 and set(resumed.clock_origin.values()) == {step}
+    assert model_hash(online.model) == model_hash(resumed.model)
+    profile = get_profile("torus9|komi=1.5|simulations=64|cpuct=1.25|fpu=0|watchdog=1000|5ch")
+    model = profile.load_parent_model(profile.load_identity(child), torch.device("cpu"))
+    assert model_hash(model) == model_hash(online.model)
+    assert file_sha256(path) == result["checkpoint"]["sha256"]
+
+
+def test_read_only_dataset_audit(fixture):
+    from gocube_golden.orchestrator_v2.scratch_audit import audit_dataset
+    from gocube_golden.orchestrator_v2.scratch_benchmark import synthetic_window
+
+    raw, resolver, _ = fixture
+    assert synthetic_window().positions == 1024
+    report = audit_dataset(raw, resolver)
+    assert report["generations"] == {"250": {"games": 20, "positions": 39}}
+    assert report["duplicates"] == report["technical_excluded"] == 1
+    assert report["excluded_total"] == 3 and report["excluded_before_replay"] == 1
+    assert report["unique_observations"] == 1 and report["repeat_observations"] == 38
+    assert report["invalid_games"] == 0
+    assert report["visits_per_position"] == {82: 39}
+    assert report["winners"] == {"black": 20}
+    assert report["score_points_to_move"] == {"79.5": 39}
+    assert report["entropy_nats_tenths"] == {44: 39}
+    assert not (resolver.runs_root / "torus9/active/scratch").exists()
+
+
+def test_dataset_audit_cli_reports_corruption(fixture, tmp_path, capsys):
+
+    raw, resolver, _ = fixture
+    register(resolver.runs_root, name="nan", corrupt=True)
+    raw["offline_scratch"]["dataset"]["sources"][0]["lineage"] = "nan"
+    config = tmp_path / "audit.json"
+    config.write_text(json.dumps(raw))
+    status = production_entrypoint.main(["dataset-audit", str(config), "--runs-root", str(resolver.runs_root)])
+    report = json.loads(capsys.readouterr().out)
+    assert status == 1 and report["invalid_games"] == 1
+    assert report["errors"][0]["index"] == 4
+    assert report["games"] == 19 and report["positions"] == 37
+
+
+def test_validation_metrics_weight_short_last_batch(fixture):
+    from gocube_golden.orchestrator_v2.scratch_training import ScratchTrainer
+    from gocube_golden.torus9_five_channel_training import OrdinaryReplayWindow
+
+    raw, resolver, _ = fixture
+    cfg = compiled(raw, resolver)["offline_scratch"]
+    trainer = ScratchTrainer(cfg, "cpu")
+    with torch.no_grad():
+        for parameter in trainer.model.parameters():
+            parameter.zero_()
+    # Uniform predictions. Only the final position has a one-hot MCTS target.
+    pi = torch.full((3, 82), 1 / 82)
+    pi[2] = 0
+    pi[2, 0] = 1
+    game = {"observation": torch.zeros(3, 5, 81), "pi": pi,
+            "z": torch.tensor([[1., 0., 0.]] * 3),
+            "ownership": torch.tensor([[0] * 81, [0] * 81, [1] * 81]),
+            "score": torch.tensor([0., 0., 1.])}
+    window = OrdinaryReplayWindow.from_games([game])
+    row = trainer.score_split(window, "validation", lambda *args: None)
+    assert row["policy"] == pytest.approx(math.log(82))
+    assert row["policy_kl"] == pytest.approx(math.log(82) / 3)
+    assert row["ownership_accuracy"] == pytest.approx(2 / 3)
+    assert row["brier"] == pytest.approx(2 / 3)
+    assert row["score_mae_points"] == pytest.approx(81.5 / 3)
+
+
+def test_interval_telemetry():
+    from gocube_golden.orchestrator_v2.scratch_metrics import HEADS, record_step, validation_row
+
+    progress = {}
+    for norm, peak in [(8., 1024), (12., 512)]:
+        record_step(progress, {"grad_norm_before_clip": norm, "gradient_clip": 8.,
+                               "losses": dict.fromkeys(HEADS, norm), "batch_size": 128}, .25, peak)
+    row = validation_row(progress, 2, .001, 0, {"total": 2.}, 768)
+    assert row["grad_norm_before_clip"] == 10.
+    assert row["gradient_clipping_rate"] == .5
+    assert row["positions_per_second"] == 512
+    assert row["gpu_memory_peak_bytes"] == 1024
+    assert row["training"]["total"] == 40. and row["total"] == 2.
+    assert "interval" not in progress
