@@ -694,6 +694,21 @@ tree_reuse и board_size. Для winner_selection доступны те же п�
   Не задавайте для него общий `board_size`. Режимы 12CH с признаками
   правил доступны только на 9×9.
 
+### Проверка Golden-2 без запуска обучения
+
+[Golden-2](../GOLDEN_2.md) — отдельный судья для подсчёта площади после
+двух пасов. Он определяет безусловно живые группы по Бенсону. Команда ниже
+показывает синтетический пример со сменой победителя на торе 16×16.
+
+```bash
+.venv/bin/python -m gocube_golden.golden2_verify --example 16
+```
+
+После `tools/daoqi/install.sh --source-only` добавьте `--verify` для сверки с
+закреплённым Daoqi или замените `--example 16` на `--suite 256` для проверки
+всех четырёх размеров. Проверка работает отдельно от V2. Доступные параметры
+судьи в operator jobs, правила `board_mix` и существующие replay не меняются.
+
 ### Судья Дао-ци (Daoqi) в Torus9
 
 Новые operator jobs Torus9 5CH без `board_mix` используют Дао-ци по умолчанию в self-play,
@@ -1119,7 +1134,7 @@ Policy Surprise weight. This provenance does not change either sampler or Adam.
 маркера ломают contract test и блокируют новый запуск. Старые job продолжают
 исполняться на своём прежнем commit; новую инструкцию читайте вместе с этим pin.
 
-<!-- reviewed-interface-sha256: 6d9e6f33121249dc582f0c28473ece6ff16b283e87a832651704b6c599efb6d4 -->
+<!-- reviewed-interface-sha256: e440edd5a28ea48354914ff93443ca8182a60bb3cf232a4d3895fbb6e9f21f37 -->
 
 ## B64 bounded performance audit
 
