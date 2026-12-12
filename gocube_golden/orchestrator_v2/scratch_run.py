@@ -26,6 +26,25 @@ def lineage(plan, resolver, commit):
     expected = {"topology": "torus9", "lineage_id": name, "status": "ACTIVE",
                 "parent_checkpoint": None, "git_commit": commit, "mode": "offline_scratch",
                 "config_fingerprint": sha256_fingerprint(plan)}
+    if "continuation" in plan:
+        previous = read_json(root / "manifest.json")
+        info = plan["continuation"]
+        if previous.get("continuation"):
+            if (previous["continuation"] != info or previous["execution_code_commit"] != commit
+                    or previous["config_fingerprint"] != expected["config_fingerprint"]):
+                raise ValueError("different continuation already registered")
+            return root
+        state = read_json(PausePaths(root).state)
+        if (state["state"] != "COMPLETED" or state["checkpoint"] != plan["reference"]
+                or any(previous.get(k) != v for k, v in info["identity"].items())
+                or (root / "runtime/pending.json").exists()):
+            raise ValueError("scratch lineage is not ready for continuation")
+        immutable_json(root / "runtime/original-state.json", state)
+        previous.update(continuation=info, continuation_parent=plan["reference"],
+                        lineage_initial_git_commit=previous["git_commit"],
+                        execution_code_commit=commit, config_fingerprint=expected["config_fingerprint"])
+        atomic_write_json(root / "manifest.json", previous, strict=True)
+        return root
     if root.exists():
         previous = read_json(root / "manifest.json")
         if any(previous.get(k) != v for k, v in expected.items()):
@@ -85,6 +104,12 @@ def run(plan, resolver, *, sink_factory, arena_action, worker=supervised):
         "state": "RUNNING", "pause_protocol": 1, "index": 0, "arenas": [],
         "active_phase": "preparation", "active_generation": 0}
 
+    continuation = plan.get("continuation")
+    if continuation and not state.get("continuation"):
+        state = {"state": "RUNNING", "pause_protocol": 1, "index": state["index"] + 1,
+                 "continuation": continuation["job"], "arenas": [], "active_phase": "preparation",
+                 "active_generation": continuation["best"]["step"], "checkpoint": plan["reference"]}
+
     def persist(**changes):
         state.update(changes)
         atomic_write_json(paths.state, state, strict=True)
@@ -142,7 +167,7 @@ def run(plan, resolver, *, sink_factory, arena_action, worker=supervised):
                     candidate = resolver.checkpoint(checkpoint)
                     reference = resolver.checkpoint(plan["reference"])
                     item = dict(cfg["arena"], id="final" if kind == "COMPLETED" else f"step-{step}")
-                    action = _arena_step({"run_id": root.name}, item, candidate, reference, None, daoqi=False, execution_commit=None)
+                    action = _arena_step({"run_id": continuation["job"] if continuation else root.name}, item, candidate, reference, None, daoqi=False, execution_commit=None)
                     evaluation = arena_action(config=action["config"])
                     arenas = [*arenas, {"step": step, "phase": item["id"], "result": evaluation}]
                 if kind == "ARENA":
@@ -153,7 +178,11 @@ def run(plan, resolver, *, sink_factory, arena_action, worker=supervised):
                     continue
                 report = {**outcome, "optimizer_steps": step, "processed_positions": step * cfg["batch_size"],
                           "best_checkpoint": checkpoint, "arenas": arenas}
-                immutable_json(root / "report.json", report)
+                if continuation:
+                    updates = step - continuation["best"]["step"]
+                    report.update(optimizer_steps=updates, processed_positions=updates * cfg["batch_size"],
+                                  continuation_parent=plan["reference"])
+                immutable_json(root / ("continuation/report.json" if continuation else "report.json"), report)
                 persist(state="COMPLETED", active_phase="completed", arenas=arenas)
                 notify(sink, root, "RUN_COMPLETED", "completed", reason=outcome["finished"],
                        checkpoint=checkpoint["checkpoint_id"])

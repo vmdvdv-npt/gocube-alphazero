@@ -71,7 +71,7 @@ def schedule(raw):
 def normalize(raw):
     _object(raw, {"schema", "run_id", "topology", "offline_scratch"}, "scratch job")
     cfg = _object(raw["offline_scratch"], {
-        "blocks", "hidden", "initialization_seed", "initial_checkpoint", "training_seed",
+        "continue_sha256", "blocks", "hidden", "initialization_seed", "initial_checkpoint", "training_seed",
         "dataset", "split", "batch_size", "adam", "schedule", "sampling", "gradient_clip",
         "max_steps", "max_passes", "validate_every", "save_every", "arena",
     }, "offline_scratch")
@@ -126,6 +126,10 @@ def normalize(raw):
         if every is not None:
             arena["every_steps"] = _integer(every, "arena.every_steps")
         cfg["arena"] = arena
+    if "continue_sha256" in cfg:
+        if ("arena" not in cfg or "initial_checkpoint" in cfg or cfg["schedule"]["warmup"]
+                or raw["run_id"] != cfg["arena"]["reference"].split("/")[0] + "-continue"):
+            raise ValueError("continuation requires lineage-continue, Arena reference and no initialization or warmup")
     return {**raw, "topology": "torus9", "offline_scratch": cfg}
 
 
@@ -223,4 +227,28 @@ def compile_scratch(job, resolver):
         node = resolve_checkpoint(cfg["arena"]["reference"], resolver=resolver)
         _require_five_channel_checkpoint(node, "Arena reference")
         plan["reference"] = node.ref.to_dict()
+    if "continue_sha256" in cfg:
+        root = node.owner_root
+        report = json.loads((root / "report.json").read_text())
+        manifest = json.loads((root / "manifest.json").read_text())
+        state = json.loads((root / "runtime/state.json").read_text())
+        previous = node.effective_config.config.to_dict()
+        old = previous["training"]
+        meta = json.loads(node.path.with_suffix(".metadata.json").read_text())
+        if (manifest["status"] != "ACTIVE" or manifest["mode"] != "offline_scratch"
+                or previous["extensions"]["training_driver"] != "offline_scratch"
+                or report["state"] != "COMPLETED" or report["best_checkpoint"] != plan["reference"]
+                or cfg["continue_sha256"] != node.ref.sha256 or manifest["sources"] != plan["sources"]
+                or meta["identity"] != previous["replay"] or report["best"]["step"] != meta["optimizer_step"]
+                or meta["learning_rate"] != cfg["schedule"]["rates"][0]
+                or (not manifest.get("continuation") and state["state"] != "COMPLETED")):
+            raise ValueError("continuation requires the pinned completed scratch winner")
+        rates = old["schedule"]["rates"]
+        schedule_tail = dict(old["schedule"], warmup=0, rates=rates[rates.index(meta["learning_rate"]):])
+        expected = dict(old, schedule=schedule_tail, continue_sha256=node.ref.sha256,
+                        arena=dict(old["arena"], reference=cfg["arena"]["reference"]))
+        if cfg != expected or "stage_steps" in schedule_tail or "every_steps" in cfg["arena"]:
+            raise ValueError("continuation must preserve the original adaptive training and Arena settings")
+        plan.update(lineage_id=root.name, continuation={"job": job["run_id"], "best": report["best"],
+                    "identity": meta["identity"], "previous_step": report["step"]})
     return plan
