@@ -123,7 +123,12 @@ def _parse_torus_fields(value: str) -> tuple[float, int, float, float, int, bool
         remaining = fields[1:]
     try:
         for field in remaining:
-            if field == "5ch":
+            if field == "utility=wdl":
+                if fields.count(field) != 1 or not any(
+                    f in ("referee=chinese", "referee=japanese", "referee=mixed") for f in fields
+                ):
+                    raise ValueError("WDL control requires a rule-conditioned profile")
+            elif field == "5ch":
                 five_channel = True
             elif field.startswith("komi="):
                 komi = float(field.split("=", 1)[1])

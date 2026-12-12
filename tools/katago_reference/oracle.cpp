@@ -3,7 +3,9 @@
 #include "game/rules.h"
 #include "external/nlohmann_json/json.hpp"
 
+#include <algorithm>
 #include <array>
+#include <deque>
 #include <cmath>
 #include <iostream>
 #include <memory>
@@ -233,10 +235,11 @@ struct OracleGame {
             {"winner", history.winner == P_BLACK ? "black" : history.winner == P_WHITE ? "white" : "draw"}};
   }
 
-  void replay(const json& actions) {
+  void replay(const json& actions, size_t begin = 0) {
     if(!actions.is_array())
       throw std::runtime_error("Trace must be an array of point indices or PASS");
-    for(const auto& action : actions) {
+    for(size_t i = begin; i < actions.size(); i++) {
+      const auto& action = actions[i];
       if(history.isGameFinished || history.isNoResult)
         throw std::runtime_error("Trace continues after terminal");
       Loc loc;
@@ -293,6 +296,70 @@ struct OracleGame {
   }
 };
 
+#ifdef DAOQI_TORUS_REFERENCE
+// Search revisits nearby histories across several interleaved games. Cache
+// exact, legal eight-ply prefixes, including all BoardHistory ko/encore state.
+// The independent rule_state path always adjudicates from the empty board.
+static json searchStep(const json& actions, bool japanese) {
+  struct Prefix {
+    bool japanese;
+    json actions;
+    OracleGame position;
+  };
+  static std::deque<Prefix> cache;
+  if(!actions.is_array())
+    throw std::runtime_error("Expected an action array");
+  // JSON numeric equality accepts floats equal to integers. Reject them
+  // even when the corresponding integral trace was cached earlier.
+  for(const auto& action : actions)
+    if(!action.is_number_integer() && action != "PASS")
+      throw std::runtime_error("Invalid trace action");
+  const size_t length = actions.size() / 8 * 8;
+  const Prefix* hit = nullptr;
+  for(const auto& entry : cache) {
+    if(entry.japanese == japanese && entry.actions.size() == length &&
+       std::equal(entry.actions.begin(), entry.actions.end(), actions.begin())) {
+      hit = &entry;
+      break;
+    }
+  }
+  if(!hit) {
+    json prefix(actions.begin(), actions.begin() + length);
+    OracleGame base(9, 9, 1.5f, japanese);
+    base.replay(prefix);
+    cache.push_front({japanese, std::move(prefix), std::move(base)});
+    if(cache.size() > 32)
+      cache.pop_back();
+    hit = &cache.front();
+  }
+  OracleGame node(hit->position);
+  node.replay(actions, length);
+  const auto& history = node.history;
+  if(history.isGameFinished)
+    return node.ruleState(json::array());
+
+  // Avoid two area calculations and three large JSON arrays per leaf.
+  std::string board, legal, start;
+  json blocked = json::array();
+  for(int i = 0; i < 81; i++) {
+    Loc loc = node.point(i % 9, i / 9);
+    board += char('0' + node.board.colors[loc]);
+    legal += history.isLegal(node.board, loc, node.nextPlayer) ? '1' : '0';
+    start += char('0' + history.secondEncoreStartColors[loc]);
+    if(history.koRecapBlocked[loc])
+      blocked.push_back(json::array({i % 9, i / 9}));
+  }
+  legal += history.isLegal(node.board, Board::PASS_LOC, node.nextPlayer) ? '1' : '0';
+  return {{"ok", true}, {"katago_commit", PINNED_COMMIT}, {"protocol", "daoqi-torus9-rule-state-v1"},
+          {"rules", history.rules.toJson()}, {"move_count", history.moveHistory.size()},
+          {"next_player", node.nextPlayer == P_BLACK ? "B" : "W"},
+          {"board", board}, {"legal_mask", legal}, {"second_cleanup_start_colors", start},
+          {"ko_recap_blocked", blocked}, {"white_bonus_score", history.whiteBonusScore},
+          {"encore_phase", history.encorePhase}, {"consecutive_passes", history.consecutiveEndingPasses},
+          {"is_game_finished", false}, {"is_no_result", history.isNoResult}, {"final_score", nullptr}};
+}
+#endif
+
 int main() {
   try {
     Board::initHash();
@@ -311,10 +378,14 @@ int main() {
           game = std::make_unique<OracleGame>(x, y, komi);
           std::cout << game->snapshot().dump() << std::endl;
 #ifdef DAOQI_TORUS_REFERENCE
-        } else if(op == "rule_state") {
+        } else if(op == "rule_state" || op == "rule_step") {
           const auto& profile = command.at("profile");
           if(profile != "japanese" && profile != "chinese")
             throw std::runtime_error("Unknown Torus9 rules profile");
+          if(op == "rule_step") {
+            std::cout << searchStep(command.at("actions"), profile == "japanese").dump() << std::endl;
+            continue;
+          }
           OracleGame position(9, 9, 1.5f, profile == "japanese");
           std::cout << position.ruleState(command.at("actions")).dump() << std::endl;
         } else if(op == "score_trace") {

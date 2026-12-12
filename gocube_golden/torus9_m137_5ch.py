@@ -186,7 +186,7 @@ def build_five_channel_observation(state: GoldenState, board: BoardSpec, *, lega
     return observation
 
 
-def rule_search_logits(model, batch):
+def rule_search_logits(model, batch, *, wdl_only=False):
     """Transport normalized W-L plus static score utility over the search-only WDL slot.
 
     The supervised WDL logits, policy, ownership and score heads remain independent.
@@ -195,6 +195,8 @@ def rule_search_logits(model, batch):
     from .torus9_rules import SCORE_RADIUS, SCORE_WEIGHT
     nodes = model.encode(batch[:, :model.board.input_channels])
     policy, value = model.policy_value_from_nodes(nodes)
+    if wdl_only:
+        return policy, value
     margin = model.score_head(nodes.mean(dim=1)) * model.board.score_scale
     static = (2 / math.pi) * torch.atan(margin / SCORE_RADIUS)
     win, draw, loss = value.softmax(1).split(1, dim=1)

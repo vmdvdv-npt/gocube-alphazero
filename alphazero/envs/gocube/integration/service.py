@@ -137,7 +137,7 @@ class GoCubeAlphaZeroService:
             "whiteCheckpointId",
             "mctsSims",
         }
-        allowed = set(required)
+        allowed = set(required) | {"ruleSet"}
         missing = sorted(required - set(request))
         unknown = sorted(set(request) - allowed)
         if missing:
@@ -173,6 +173,8 @@ class GoCubeAlphaZeroService:
                 f"Checkpoints {black_id} and {white_id} do not share their exact "
                 "topology/rules/model/search contract"
             )
+        if "ruleSet" in request and (not black.uses_daoqi or request["ruleSet"] not in black.rule_sets):
+            raise InvalidRequest("Unsupported ruleSet for these checkpoints")
         return black, white, sims
 
     def select_move(
@@ -198,7 +200,13 @@ class GoCubeAlphaZeroService:
             komi=komi,
         )
         mapping = mapping_for_position(position)
+        descriptor = self.catalog.get(checkpoint_id)
+        if descriptor is None:
+            raise CheckpointNotFound(f"Unknown checkpoint: {checkpoint_id}")
+        if position.rule_set not in descriptor.rule_sets:
+            raise CheckpointIncompatible("Unsupported checkpoint ruleSet")
         state = replay_action_history(
+            daoqi=descriptor.uses_daoqi,
             topology=position.topology,
             size=position.size,
             rule_set=position.rule_set,
@@ -207,10 +215,6 @@ class GoCubeAlphaZeroService:
         )
         if state.is_terminal:
             raise TerminalPosition("History already represents a terminal Golden position")
-
-        descriptor = self.catalog.get(checkpoint_id)
-        if descriptor is None:
-            raise CheckpointNotFound(f"Unknown checkpoint: {checkpoint_id}")
 
         validate_checkpoint_position_compatibility(
             position=position,
@@ -268,6 +272,7 @@ class GoCubeAlphaZeroService:
                 white=white,
                 black_model=black_model,
                 white_model=white_model,
+                **({"rule_set": request["ruleSet"]} if "ruleSet" in request else {}),
                 mcts_sims=sims,
             )
             return {"protocolVersion": PROTOCOL_VERSION, "game": game}

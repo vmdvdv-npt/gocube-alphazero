@@ -6,7 +6,8 @@ from typing import Mapping, Sequence
 
 from gocube_golden.arena_contract import SEARCH_IMPLEMENTATION_ID
 from gocube_golden.result import DOUBLE_PASS, Winner, result_from_terminal
-from gocube_golden.rules import apply_action
+from gocube_golden.torus9_rules import PROTOCOL, RuleState, read_state
+from tools.arena_profiles.daoqi_referee import installed_oracle
 from gocube_golden.state import BLACK, PASS, GoldenState
 from gocube_golden.scoring import score_terminal
 
@@ -19,6 +20,7 @@ from .golden_move import (
     GoldenMoveSelector,
     GoldenPositionContract,
     initial_state_for_position,
+    play_move,
     replay_protocol_moves_strict,
     validate_checkpoint_position_compatibility,
     validate_loaded_model,
@@ -60,9 +62,29 @@ def _score_payload(score, captures: tuple[int, int]) -> dict[str, object]:
     }
 
 
-def serialize_golden_result(state: GoldenState, *, captures: tuple[int, int]) -> dict[str, object]:
+def serialize_golden_result(state: GoldenState | RuleState, *, captures: tuple[int, int]) -> dict[str, object]:
     if not state.is_terminal:
         raise GenerationFailed("Golden result serialization requires a DOUBLE_PASS terminal state")
+    if isinstance(state, RuleState):
+        if read_state(installed_oracle(), state.profile, state.trace) != state:
+            raise GenerationFailed("Daoqi result differs from full replay")
+        score = state.score
+        cleanup = next((len(state.trace) - i - 1 for i in range(1, len(state.trace))
+                        if state.trace[i - 1] == state.trace[i] == PASS), 0)
+        return {
+            "winner": score.winner.lower() if score else None,
+            "adjudicatorId": PROTOCOL, "resultProvenance": PROTOCOL,
+            "fallbackCount": 0, "unresolvedCount": 0, "cleanupMoveCount": cleanup,
+            "noResult": state.no_result, "runtimeForced": False,
+            "terminationReason": "NO_RESULT" if state.no_result else DOUBLE_PASS,
+            "score": None if score is None else {
+                "ruleSet": state.profile, "winner": score.winner.lower(),
+                "black": score.black_area, "white": score.white_area + state.white_bonus + state.komi,
+                "whiteBonus": state.white_bonus, "komi": state.komi,
+                "margin": abs(score.margin_black), "captures": list(captures),
+                "formalArea": list(score.ownership),
+            },
+        }
     result = result_from_terminal(state)
     score = score_terminal(state)
     return {
@@ -84,6 +106,7 @@ def replay_protocol_moves(
     topology: str,
     size: int,
     moves: Sequence[Mapping[str, object]],
+    komi: float = 0.5,
 ) -> tuple[GoldenState, tuple[int, int]]:
     """Strict generated-game replay preserving the existing Protocol V1 contract."""
 
@@ -92,14 +115,14 @@ def replay_protocol_moves(
             topology=topology,
             size=size,
             rule_set=GOLDEN_PROTOCOL_RULESET,
-            komi=0.5,
+            komi=komi,
             moves=moves,
         )
     except IntegrationError as exc:
         raise GenerationFailed(str(exc)) from exc
 
 
-def replay_protocol_game(game: Mapping[str, object]) -> GoldenState:
+def replay_protocol_game(game: Mapping[str, object]) -> GoldenState | RuleState:
     """Replay a generated Protocol game and verify its Golden result."""
 
     topology = game.get("topology")
@@ -113,7 +136,13 @@ def replay_protocol_game(game: Mapping[str, object]) -> GoldenState:
         or not isinstance(moves, Sequence)
     ):
         raise GenerationFailed("Malformed Protocol V1 Golden game")
-    state, captures = replay_protocol_moves(topology=topology, size=size, moves=moves)
+    if game.get("terminalAdjudicator") == PROTOCOL:
+        state, captures = replay_protocol_moves_strict(
+            topology=topology, size=size, rule_set=game.get("ruleSet"),
+            komi=game.get("komi"), moves=moves, daoqi=True)
+    else:
+        state, captures = replay_protocol_moves(topology=topology, size=size, moves=moves,
+                                               komi=game.get("komi", 0.5))
     if not state.is_terminal:
         raise GenerationFailed("Protocol Golden replay did not reach DOUBLE_PASS")
     expected_result = serialize_golden_result(state, captures=captures)
@@ -156,7 +185,7 @@ class GoldenGameGenerator:
                 f"Golden checkpoints are incompatible for {field}: "
                 f"black={getattr(black, field, None)!r}, white={getattr(white, field, None)!r}"
             )
-        if black.rule_set != GOLDEN_PROTOCOL_RULESET:
+        if not black.uses_daoqi and black.rule_set != GOLDEN_PROTOCOL_RULESET:
             raise CheckpointIncompatible("Golden graph-area has no valid Protocol V1 ruleSet projection")
 
     @staticmethod
@@ -173,6 +202,7 @@ class GoldenGameGenerator:
         black_model: GoldenPlayableModel,
         white_model: GoldenPlayableModel,
         mcts_sims: int,
+        rule_set: str | None = None,
     ) -> dict[str, object]:
         if isinstance(mcts_sims, bool) or not isinstance(mcts_sims, int) or mcts_sims < 1:
             raise GenerationFailed("mctsSims must be an integer >= 1")
@@ -185,10 +215,10 @@ class GoldenGameGenerator:
         position = GoldenPositionContract(
             topology=black.topology,
             size=black.size,
-            rule_set=black.rule_set,
+            rule_set=black.rule_set if rule_set is None else rule_set,
             komi=black.komi,
         )
-        state = initial_state_for_position(position)
+        state = initial_state_for_position(position, daoqi=black.uses_daoqi)
 
         validate_checkpoint_position_compatibility(
             position=position,
@@ -224,21 +254,21 @@ class GoldenGameGenerator:
             )
             action = selection.action
             try:
-                transition = apply_action(state, action)
+                after, captured = play_move(state, action)
             except Exception as exc:
                 raise GenerationFailed(f"Golden rules transition failed: {exc}") from exc
 
             if action != PASS:
-                captures[index] += len(transition.captured)
+                captures[index] += len(captured)
             moves.append(
                 {
                     "moveNumber": len(moves) + 1,
                     "color": "black" if current_color == BLACK else "white",
                     "action": mapping.golden_action_to_protocol(action),
-                    "captured": mapping.captured_point_ids(transition.captured),
+                    "captured": mapping.captured_point_ids(captured),
                 }
             )
-            state = transition.after
+            state = after
 
         if not state.is_terminal:
             raise GenerationFailed(
@@ -247,9 +277,9 @@ class GoldenGameGenerator:
         return {
             "topology": black.topology,
             "size": black.size,
-            "ruleSet": GOLDEN_PROTOCOL_RULESET,
-            "komi": 0.5,
-            "terminalAdjudicator": GOLDEN_TERMINAL_ADJUDICATOR,
+            "ruleSet": position.rule_set,
+            "komi": position.komi,
+            "terminalAdjudicator": black.terminal_adjudicator,
             "mctsSims": mcts_sims,
             "black": {"checkpointId": black.checkpoint_id},
             "white": {"checkpointId": white.checkpoint_id},

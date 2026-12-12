@@ -168,7 +168,7 @@ def _arena_runs(value, *, defaults, legacy_referee=False):
     normalized = []
     names = set()
     allowed = {"id", "candidate", "reference", "games", "mcts_simulations", "master_seed",
-               "tree_reuse", "referee", "external_player", "execution", "startset", "small_diagnostic"}
+               "tree_reuse", "referee", "utility", "external_player", "execution", "startset", "small_diagnostic"}
     for index, raw_item in enumerate(value):
         item = _object(raw_item, allowed, f"arenas[{index}]")
         arena_id = _name(item.get("id"), f"arenas[{index}].id")
@@ -204,6 +204,8 @@ def _arena_runs(value, *, defaults, legacy_referee=False):
         referee = item.get("referee", "daoqi" if external is not None else "golden")
         if external is not None and referee != "daoqi":
             raise ValueError("External Daoqi comparisons require referee=daoqi")
+        if "utility" in item and (item["utility"] != "wdl" or referee not in MODES):
+            raise ValueError("utility=wdl requires a chinese, japanese or mixed Arena")
         if legacy_referee and referee in MODES:
             raise ValueError("Rule-conditioned Arena requires a new job")
         if referee not in ("golden", "daoqi", *MODES):
@@ -220,6 +222,7 @@ def _arena_runs(value, *, defaults, legacy_referee=False):
                 "games": games,
                 "mcts_simulations": simulations,
                 "master_seed": seed,
+                **({"utility": item["utility"]} if "utility" in item else {}),
                 **({"referee": referee} if (external is not None or "referee" in item) and (referee == "daoqi" or not legacy_referee) else {}),
                 **({"small_diagnostic": True} if small else {}),
                 **({"tree_reuse": reuse} if "tree_reuse" in item or "tree_reuse" in defaults else {}),
@@ -753,6 +756,8 @@ def _arena_step(job, item, candidate, reference, previous, *, daoqi, execution_c
     step_id = "arena-" + item["id"]
     use_daoqi = item.get("referee", "daoqi" if daoqi else "golden") == "daoqi"
     profile = _arena_profile(arena, daoqi=use_daoqi, rules=item.get("referee"))
+    if item.get("utility") == "wdl":
+        profile += "|utility=wdl"
     if isinstance(reference, DaoqiPlayer) and reference.topology == "torus16":
         from tools.arena_profiles.torus16 import TORUS16_SOURCES
         if (candidate.ref.sha256 not in TORUS16_SOURCES or item["mcts_simulations"] != 64

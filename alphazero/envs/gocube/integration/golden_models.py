@@ -210,8 +210,8 @@ class GoldenCheckpointLoader:
         metadata_path = Path(descriptor.metadata_path or f"{path.with_suffix('')}.metadata.json")
         sidecar = _read_sidecar(metadata_path)
         checkpoint_format = (descriptor.serving_contract_data or {}).get("checkpoint_format")
-        if checkpoint_format == "golden_torus9_5ch_pt":
-            return self._load_five_channel_uncached(descriptor, path, sidecar)
+        if checkpoint_format in ("golden_torus9_5ch_pt", "golden_torus9_rules_pt"):
+            return self._load_online_uncached(descriptor, path, sidecar)
         if descriptor.profile_id is not None and _metadata_value(sidecar, "profile_id", "training_profile_id") != descriptor.profile_id:
             raise CheckpointMetadataInvalid("Golden checkpoint profile differs from catalog descriptor")
 
@@ -272,47 +272,48 @@ class GoldenCheckpointLoader:
             device=self.device,
         )
 
-    def _load_five_channel_uncached(
+    def _load_online_uncached(
         self,
         descriptor: CheckpointDescriptor,
         path: Path,
         sidecar: Mapping[str, object],
     ) -> GoldenPlayableModel:
-        """Load the training-ready Torus9 M137-derived 5CH serving artifact."""
+        """Load a validated online Torus9 serving artifact."""
 
         architecture = sidecar.get("architecture_config")
         if not isinstance(architecture, Mapping):
-            raise CheckpointMetadataInvalid("5CH checkpoint architecture metadata is malformed")
+            raise CheckpointMetadataInvalid("online checkpoint architecture metadata is malformed")
         if sidecar.get("architecture_id") != descriptor.architecture_id:
-            raise CheckpointMetadataInvalid("5CH checkpoint architecture differs from catalog descriptor")
-        if sidecar.get("observation_shape") != [5, 81] or sidecar.get("komi") != descriptor.komi:
-            raise CheckpointMetadataInvalid("5CH checkpoint observation/komi contract differs from catalog descriptor")
+            raise CheckpointMetadataInvalid("online checkpoint architecture differs from catalog descriptor")
+        from gocube_golden.board_spec import TORUS9, TORUS9_RULES
+        board = TORUS9_RULES if descriptor.uses_daoqi else TORUS9
+        if sidecar.get("observation_shape") != list(board.observation_shape) or sidecar.get("komi") != descriptor.komi:
+            raise CheckpointMetadataInvalid("online checkpoint observation/komi contract differs from catalog descriptor")
 
         payload = _load_payload(path)
         _compare_embedded_metadata(sidecar, payload)
         if "artifact_sha256" in sidecar:
             expected_artifact = _validate_hash(sidecar["artifact_sha256"], "artifact_sha256")
             if _file_sha256(path) != expected_artifact:
-                raise CheckpointMetadataInvalid("5CH checkpoint artifact hash mismatch")
+                raise CheckpointMetadataInvalid("online checkpoint artifact hash mismatch")
 
         state_dict = payload.get("model_state_dict")
         if not isinstance(state_dict, Mapping):
-            raise CheckpointLoadFailed("5CH checkpoint is missing model_state_dict")
+            raise CheckpointLoadFailed("online checkpoint is missing model_state_dict")
 
         try:
-            from gocube_golden.board_spec import TORUS9
             from gocube_golden.model_factory import load_model
             from gocube_golden.torus9_m137_5ch import Torus9M137FiveChannelEvaluator
 
             if not isinstance(architecture.get("training_contract"), str):
-                raise CheckpointMetadataInvalid("5CH checkpoint is missing training_contract")
-            network = load_model(payload, metadata=sidecar, expected_board=TORUS9)
+                raise CheckpointMetadataInvalid("online checkpoint is missing training_contract")
+            network = load_model(payload, metadata=sidecar, expected_board=board)
             evaluator = Torus9M137FiveChannelEvaluator(network, device=self.device)
         except (CheckpointMetadataInvalid, CheckpointLoadFailed):
             raise
         except Exception as exc:
             raise CheckpointLoadFailed(
-                f"Failed to load 5CH checkpoint {descriptor.checkpoint_id}: {exc}"
+                f"Failed to load online checkpoint {descriptor.checkpoint_id}: {exc}"
             ) from exc
 
         metadata = dict(sidecar)
