@@ -19,6 +19,7 @@ from gocube_golden.process_supervision import atomic_write_json, read_json
 from gocube_golden.provenance import file_sha256
 from gocube_golden.torus9_adaptation import AdaptationModel, FINGERPRINT, save_torch
 from gocube_golden.torus9_five_channel_training import SCHEMA
+from gocube_golden.torus9_m137_5ch import SIZE_ARCHITECTURE_ID
 from tools.arena_profiles import get_profile
 
 
@@ -343,6 +344,8 @@ def test_scratch_to_ordinary_operator_and_named_adam(fixture, tmp_path):
            "training": {"iterations": 1, "learning_rate": .00002}}
     with pytest.raises(ValueError, match="trained scratch"):
         compiled(job, resolver)
+    with pytest.raises(ValueError, match="trained scratch"):
+        compiled(dict(job, self_play={"board_mix": {"9": 1, "19": 1}}), resolver)
     label = result["checkpoint"]["checkpoint_id"]
     job["parent"] = "scratch/" + label
     cfg = compiled(job, resolver)["effective_config"]
@@ -377,6 +380,56 @@ def test_scratch_to_ordinary_operator_and_named_adam(fixture, tmp_path):
     model = profile.load_parent_model(profile.load_identity(child), torch.device("cpu"))
     assert model_hash(model) == model_hash(online.model)
     assert file_sha256(path) == result["checkpoint"]["sha256"]
+
+
+def test_size_conditioning_from_registered_random_initialization(fixture):
+    from gocube_golden.orchestrator_v2.board_mix import BOARDS
+    from gocube_golden.torus9_five_channel_training import OrdinaryTrainer
+
+    raw, resolver, _ = fixture
+    cfg = raw["offline_scratch"]
+    cfg.update(blocks=2, hidden=16, architecture_id="unknown")
+    with pytest.raises(ValueError, match="architecture_id"):
+        operator_job.parse_job(raw)
+    cfg["architecture_id"] = SIZE_ARCHITECTURE_ID
+    plan = compiled(raw, resolver)
+    assert plan["offline_scratch"]["architecture_id"] == SIZE_ARCHITECTURE_ID
+    root, result = cpu(plan, resolver, RecordingEventSink())
+    job = {"schema": operator_job.SCHEMA, "run_id": "mix", "parent": "scratch/S0"}
+    with pytest.raises(ValueError, match="trained scratch"):
+        compiled(job, resolver)
+    job["self_play"] = {"board_mix": {"9": 1, "13": 1, "19": 1}}
+    for label in ("S0", result["checkpoint"]["checkpoint_id"]):
+        effective = compiled(dict(job, parent="scratch/" + label), resolver)["effective_config"]
+        assert effective["compatibility"]["architecture_id"] == SIZE_ARCHITECTURE_ID
+        assert effective["extensions"]["validation_buckets"] == []
+        assert set(effective["replay"]["board_targets"]) == set(BOARDS)
+    source = root / "checkpoints/S0.pt"
+    args = dict(seed=cfg["training_seed"], learning_rate=.001, batch_size=2, allow_size_s0=True)
+    learner = OrdinaryTrainer(source, **args)
+    assert set(learner.clock_origin.values()) == {0}
+    weights = learner.model.size_input.weight.detach().clone()
+    board = BOARDS["13"]
+    game = {"observation": torch.ones(1, *board.observation_shape),
+            "pi": torch.full((1, board.action_count), 1 / board.action_count),
+            "z": torch.tensor([[1., 0., 0.]]), "score": torch.zeros(1),
+            "ownership": torch.zeros(1, board.point_count, dtype=torch.long)}
+    with _test_authority():
+        learner.step([game], board=board)
+    assert not torch.equal(weights, learner.model.size_input.weight)
+    assert all(s["step"] == 1 for s in learner.optimizer.state.values())
+    invalid = torch.load(source, weights_only=True)
+    invalid["optimizer_state_dict"]["state"][0]["exp_avg"].fill_(.01)
+    path = resolver.runs_root / "invalid.pt"
+    save_torch(path, invalid)
+    with pytest.raises(ValueError, match="zero Adam moments"):
+        OrdinaryTrainer(path, **args)
+    raw["run_id"] = "reuse"
+    cfg["initial_checkpoint"] = "scratch/S0"
+    assert compiled(raw, resolver)["initial"]["checkpoint_id"] == "S0"
+    del cfg["architecture_id"]
+    with pytest.raises(ValueError, match="initialization metadata"):
+        compiled(raw, resolver)
 
 
 def test_read_only_dataset_audit(fixture):

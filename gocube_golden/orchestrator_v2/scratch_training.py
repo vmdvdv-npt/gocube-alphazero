@@ -45,9 +45,11 @@ class ScratchTrainer(OrdinaryTrainer):
         self.seed = cfg["training_seed"]
         self.replay_sampling = {"mode": "uniform"}
         self.sampling_telemetry = None
+        self._views = {}
         with torch.random.fork_rng(devices=[]):
             torch.random.default_generator.manual_seed(cfg["initialization_seed"])
-            self.model = new_model(hidden=cfg["hidden"], blocks=cfg["blocks"], board=board)
+            self.model = new_model(hidden=cfg["hidden"], blocks=cfg["blocks"], board=board,
+                                   architecture_id=cfg.get("architecture_id"))
         if initial is not None:
             raw = torch.load(initial, map_location="cpu", weights_only=True)
             meta = raw["metadata"]

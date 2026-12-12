@@ -1,4 +1,4 @@
-"""Inference-only 5-channel conversion of the canonical Torus9 M137 model.
+"""Five-channel Torus models, including the inference-only M137 conversion.
 
 The legacy six-channel model and loader remain untouched.  This module owns
 the explicitly derived architecture and the deterministic 6->5 conversion;
@@ -108,6 +108,8 @@ class Torus9M137FiveChannelGraphNet(Torus9CurrentGraphNet):
 
 SCRATCH_ARCHITECTURE_ID = "GoldenGraphNetV2-Torus9-5CH"
 BOARD_ARCHITECTURE_ID = "GoldenGraphNetV2-Torus-5CH"
+SIZE_ARCHITECTURE_ID = "GoldenGraphNetV3-Torus-5CH"
+SCRATCH_ARCHITECTURE_IDS = (SCRATCH_ARCHITECTURE_ID, SIZE_ARCHITECTURE_ID)
 
 
 class ScratchGraphNet(Torus9OwnershipScoreGraphNet):
@@ -140,6 +142,46 @@ class ScratchGraphNet(Torus9OwnershipScoreGraphNet):
         if not isinstance(model, cls):
             raise ValueError("Expected scratch architecture")
         return model
+
+
+class SizeConditionedGraphNet(ScratchGraphNet):
+    """Scratch 5CH network with a board-wide input and direct WDL, PASS and score biases."""
+
+    def __init__(self, *, hidden: int, blocks: int, board: BoardSpec = TORUS9):
+        if board.input_channels != 5:
+            raise ValueError("Size conditioning requires a five-channel board")
+        super().__init__(hidden=hidden, blocks=blocks, board=board)
+        self.architecture_id = SIZE_ARCHITECTURE_ID
+        # One geometry per batch. Recompute from BoardSpec for each board view,
+        # including inference on sizes unseen in training. Never read it from weights.
+        self.register_buffer("size_features", torch.tensor([
+            (math.sqrt(board.point_count) - 9.) / 10.,
+            1. - TORUS9.score_scale / board.score_scale,
+        ]), persistent=False)
+        self.size_input = torch.nn.Linear(2, hidden, bias=False)
+        self.size_wdl_pass = torch.nn.Linear(2, board.wdl_classes + 1, bias=False)
+        self.size_score = torch.nn.Linear(2, 1, bias=False)
+        # A small initial signal avoids large random shifts in normalized score.
+        for projection in (self.size_input, self.size_wdl_pass, self.size_score):
+            torch.nn.init.normal_(projection.weight, std=0.01)
+
+    @property
+    def architecture_config(self):
+        return {**super().architecture_config, "size_conditioning": {
+            "features": ["(sqrt(points)-9)/10", "1-81.5/(points+0.5)"],
+            "projections": ["input", "wdl_pass", "score"],
+        }}
+
+    def project_input(self, observation):
+        return super().project_input(observation) + self.size_input(self.size_features)
+
+    def pass_value_from_nodes(self, nodes):
+        pass_logit, value = super().pass_value_from_nodes(nodes)
+        offsets = self.size_wdl_pass(self.size_features)
+        return pass_logit + offsets[-1:], value + offsets[:-1]
+
+    def score_from_nodes(self, nodes):
+        return super().score_from_nodes(nodes) + self.size_score(self.size_features)
 
 
 def build_m137_five_channel_observation(
@@ -197,7 +239,7 @@ def rule_search_logits(model, batch, *, wdl_only=False):
     policy, value = model.policy_value_from_nodes(nodes)
     if wdl_only:
         return policy, value
-    margin = model.score_head(nodes.mean(dim=1)) * model.board.score_scale
+    margin = model.score_from_nodes(nodes) * model.board.score_scale
     static = (2 / math.pi) * torch.atan(margin / SCORE_RADIUS)
     win, draw, loss = value.softmax(1).split(1, dim=1)
     half = SCORE_WEIGHT * 0.5
@@ -349,7 +391,10 @@ class Torus9M137FiveChannelEvaluator:
 __all__ = [
     "BOARD_ARCHITECTURE_ID",
     "SCRATCH_ARCHITECTURE_ID",
+    "SCRATCH_ARCHITECTURE_IDS",
+    "SIZE_ARCHITECTURE_ID",
     "ScratchGraphNet",
+    "SizeConditionedGraphNet",
     "build_five_channel_observation",
     "M137_FIVE_CHANNEL_ARCHITECTURE_ID",
     "M137_FIVE_CHANNEL_CHANNELS",

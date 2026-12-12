@@ -24,7 +24,7 @@ from .ordinary_adam import OrdinaryAdam
 from .board_spec import BoardSpec, TORUS9, TORUS9_RULES
 from .model_factory import load_model, model_metadata, shared_board_model, transfer_model
 from .orchestrator_v2.board_mix import BOARDS, BoardMix
-from .torus9_m137_5ch import ScratchGraphNet, RULES_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_ID
+from .torus9_m137_5ch import ScratchGraphNet, RULES_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_IDS, SIZE_ARCHITECTURE_ID
 
 from .training_profile import span, measured, sampled, transfer
 
@@ -44,7 +44,8 @@ SCHEMA = 'torus9-five-channel-ordinary-training-v1'
 
 class OrdinaryTrainer(AdaptationTrainer):
     def __init__(self, checkpoint, *, learning_rate, seed, gradient_clip=None, batch_size=None,
-                 device='cpu', replay_sampling=None, allow_seed_change=False, transfer_to=None):
+                 device='cpu', replay_sampling=None, allow_seed_change=False, transfer_to=None,
+                 allow_size_s0=False):
         from .policy_surprise import sampling_setting
         self.replay_sampling = sampling_setting(replay_sampling)
         self.sampling_telemetry = None
@@ -107,9 +108,13 @@ class OrdinaryTrainer(AdaptationTrainer):
             # The learner counter starts at zero. Adam bias correction continues
             # from S<step>, independently of the checkpoint graph generation.
             step = meta.get('optimizer_step')
-            if (type(step) is not int or step <= 0 or self.update or 'ordinary_schema' in meta
+            initial = allow_size_s0 is True and meta['architecture_id'] == SIZE_ARCHITECTURE_ID
+            if (type(step) is not int or step < (0 if initial else 1) or self.update or 'ordinary_schema' in meta
                     or raw.get('sampler') != [seed, step + 1]):
-                raise ValueError('Expected a trained scratch checkpoint with matching seed and step')
+                raise ValueError('Expected a trained scratch checkpoint or authorized V3 S0 with matching seed and step')
+            if step == 0 and any(torch.count_nonzero(s[k]) for s in self.optimizer.state.values()
+                                 for k in ('exp_avg', 'exp_avg_sq')):
+                raise ValueError('S0 must have zero Adam moments')
             self.clock_origin = dict.fromkeys(names, step)
         else:
             if 'ordinary_schema' in meta or self.update or raw.get('update') != 2400:
@@ -433,7 +438,7 @@ def board_mix(config):
         return None
     mix = BoardMix.parse(config.self_play["board_mix"], config.self_play["games_per_iteration"],
                          config.training["optimizer_steps_per_iteration"])
-    if (config.topology != TORUS9.name or config.compatibility.get("architecture_id") != SCRATCH_ARCHITECTURE_ID
+    if (config.topology != TORUS9.name or config.compatibility.get("architecture_id") not in SCRATCH_ARCHITECTURE_IDS
             or config.compatibility.get("target_fingerprint") != FINGERPRINT
             or config.compatibility.get("input_channels") != 5 or config.self_play["komi"] != TORUS9.komi
             or config.replay.get("board_targets") != mix.targets
@@ -701,15 +706,16 @@ def run_generation(resolved):
                                gradient_clip=cfg.training.get('gradient_clip', 1.0),
                                batch_size=cfg.training['batch_size'],
                                seed=seed, device=device, replay_sampling=cfg.replay.get("sampling"),
-                               allow_seed_change=allow_seed_change)
+                               allow_seed_change=allow_seed_change,
+                               allow_size_s0=mix is not None and 'scratch_parent' in cfg.extensions)
     raw_parent = torch.load(parent.path, map_location='cpu', weights_only=True)
     if board == TORUS9_RULES:
         trainer.enable_rule_inputs()
     if trainer.model.board != board:
         raise ValueError('Generation requires a matching checkpoint board')
     parent_contract = raw_parent['metadata']['target_fingerprint']
-    if mix and not isinstance(trainer.model, ScratchGraphNet):
-        raise ValueError('Mixed boards require scratch weights')
+    if mix and trainer.model.architecture_id != cfg.compatibility['architecture_id']:
+        raise ValueError('Mixed boards require the configured scratch architecture')
     if 'optimizer_step' not in raw_parent['metadata'] and (
             raw_parent['metadata'].get('board_targets') != (mix.targets if mix else None)):
         raise ValueError('Parent board mix differs from requested replay')

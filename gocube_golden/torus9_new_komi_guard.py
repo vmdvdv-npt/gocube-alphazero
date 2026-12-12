@@ -14,7 +14,7 @@ from .neural_observation_policy import (
     assert_no_komi_neural_observation_channels,
 )
 from .torus9_m137_5ch import (
-    M137_FIVE_CHANNEL_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_ID, BOARD_ARCHITECTURE_ID,
+    M137_FIVE_CHANNEL_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_IDS, BOARD_ARCHITECTURE_ID,
     M137_FIVE_CHANNEL_CHANNELS, RULES_ARCHITECTURE_ID, RULE_CHANNELS,
 )
 
@@ -52,7 +52,7 @@ def assert_new_komi_training_observation_contract(
         raise ValueError(
             "Torus9 new_komi training observation channels differ from the canonical 5CH contract"
         )
-    if architecture_id not in (M137_FIVE_CHANNEL_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_ID, BOARD_ARCHITECTURE_ID):
+    if architecture_id not in (M137_FIVE_CHANNEL_ARCHITECTURE_ID, *SCRATCH_ARCHITECTURE_IDS, BOARD_ARCHITECTURE_ID):
         raise ValueError(
             "Torus9 new_komi training requires a known 5CH architecture; "
             "legacy architecture selection is forbidden"

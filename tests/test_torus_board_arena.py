@@ -21,6 +21,7 @@ from gocube_golden.provenance import file_sha256
 from gocube_golden.rules import prepare_legal_actions
 from gocube_golden.run_storage import topology_for_profile
 from gocube_golden.state import PASS
+from gocube_golden.torus9_m137_5ch import SIZE_ARCHITECTURE_ID
 from test_offline_scratch import register
 from tools.arena_profiles import get_profile
 from test_orchestrator_v2_arena_runner import _resolved, SHA_A
@@ -32,9 +33,9 @@ def config(board):
                            self_play={"komi": board.komi}, training={}, replay={}, execution={})
 
 
-def synthetic_node(tmp_path, lineage, board=TORUS9):
+def synthetic_node(tmp_path, lineage, board=TORUS9, *, architecture_id=None):
     node = _resolved(tmp_path, lineage, 1, SHA_A)
-    model = new_model(hidden=8, blocks=1, board=board)
+    model = new_model(hidden=8, blocks=1, board=board, architecture_id=architecture_id)
     with torch.no_grad():
         model.pass_policy.bias.fill_(50)
     meta = model_metadata(model)
@@ -126,6 +127,26 @@ def test_native_and_transferred_models(tmp_path, size):
     wrong = BoardSpec(13 if size != 13 else 19, 13 if size != 13 else 19, 1.5)
     with pytest.raises(ValueError):
         profile.load_identity(synthetic_node(tmp_path, "wrong", wrong).path)
+
+
+@pytest.mark.parametrize("size", [9, 13, 16, 19])
+def test_size_conditioned_arena_uses_evaluation_geometry(tmp_path, size):
+    board = BoardSpec(size, size, 1.5)
+    profile = get_profile(f"torus{size}|komi=1.5|5ch")
+    for source in (TORUS9, board) if size != 9 else (TORUS9,):
+        path = synthetic_node(tmp_path, source.name, source, architecture_id=SIZE_ARCHITECTURE_ID).path
+        identity = profile.load_identity(path)
+        model = profile.load_parent_model(identity, torch.device("cpu"))
+        assert model.architecture_id == SIZE_ARCHITECTURE_ID and model.board == board
+        assert model.size_features[0].item() == pytest.approx((size - 9) / 10)
+        x = torch.zeros(2, *board.observation_shape)
+        x[:, 2] = x[:, 4] = 1
+        policy, wdl = profile.infer_batch(model, x, torch.device("cpu"))
+        assert policy.shape == (2, board.action_count) and wdl.shape == (2, 3)
+        assert torch.isfinite(policy).all() and torch.isfinite(wdl).all()
+    wrong = BoardSpec(13 if size != 13 else 19, 13 if size != 13 else 19, 1.5)
+    with pytest.raises(ValueError):
+        profile.load_identity(synthetic_node(tmp_path, "wrong", wrong, architecture_id=SIZE_ARCHITECTURE_ID).path)
 
 
 @pytest.mark.parametrize("size", [True, 16.0, "13", None, 17, 0])
