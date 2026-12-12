@@ -248,6 +248,23 @@ Ownership и Score. У каждой головы своя шкала. Числа
 памяти CUDA, доступны в `metrics/validation.json` и в итоговом `report.json`.
 [Описание полей](operator-job.md#offline_scratch). Параметры job не меняются.
 
+### Однократное продолжение завершённого offline_scratch
+
+Пример [16×128 от S92000](../../configs/operator/torus9-offline-scratch-16x128-continue.json).
+Для завершённой активной lineage укажите run_id вида `<lineage>-continue`,
+`offline_scratch.continue_sha256` с префиксом sha256: и `arena.reference`
+равным исходному победителю `<lineage>/S<step>`. Повторите исходные параметры
+и бюджет, оставьте хвост адаптивного расписания от текущего LR и warmup 0.
+Поддерживается одна финальная Arena. Проверьте job с --check и запустите
+тем же способом, для status/pause/resume используйте файл продолжения.
+Новая регистрация V2 сохраняет прежний каталог, SHA родителя, Adam, RNG,
+счётчики плато и минимум validation. Шаги абсолютные, интервалы и бюджет
+отсчитываются от родителя. Для шагов в пределах прежнего бюджета используется
+суффикс -continue. Manifest сохраняет исходный git_commit и фиксирует
+execution_code_commit продолжения. Старые report.json и metrics остаются
+на месте, новые находятся в continuation/. Загрузка replay выполняется
+штатным worker с проверкой прежних dataset.json и split.json.
+
 ### Из offline_scratch в обычный self-play
 
 Создайте новый обычный job с другим `run_id`. В `parent` укажите
@@ -947,7 +964,7 @@ Policy Surprise weight. This provenance does not change either sampler or Adam.
 маркера ломают contract test и блокируют новый запуск. Старые job продолжают
 исполняться на своём прежнем commit; новую инструкцию читайте вместе с этим pin.
 
-<!-- reviewed-interface-sha256: 6b16a77f77cda405f4cd38129f91a45ed446b79e6f8ad7fe19692989cc65ff85 -->
+<!-- reviewed-interface-sha256: 94e34c26f8a70df981c95cb72592d9d79a3b74080ae0b2e66cff87d552c63f26 -->
 
 ## B64 bounded performance audit
 

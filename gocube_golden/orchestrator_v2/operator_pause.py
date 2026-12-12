@@ -93,9 +93,12 @@ def shutdown_delivery_guard(owner_root, event):
         yield False
         return
     base = owner_root.parent.parent / "orchestration"
-    workflow = base / "workflows" / owner_root.name
+    job_id = owner_root.name
+    if (owner_root / "runtime/original-state.json").exists():
+        job_id += "-continue"
+    workflow = base / "workflows" / job_id
     try:
-        lock = (base / "jobs" / owner_root.name / ".registration.lock").open("r")
+        lock = (base / "jobs" / job_id / ".registration.lock").open("r")
     except FileNotFoundError:
         yield False
         return
@@ -132,14 +135,17 @@ class RegisteredTraining:
         if _read(self.plan / "parameters.json") != job:
             raise ValueError("parameters differ from registered job")
         spec = WorkflowSpec.from_dict(resolved["workflow"])
+        lineage_id = self.job_id
+        if "continue_sha256" in job.get("offline_scratch", {}):
+            lineage_id = job["offline_scratch"]["arena"]["reference"].split("/")[0]
         if (spec.workflow_id != self.job_id or len(spec.steps) != 1
                 or spec.steps[0].action != "continuous_training"
-                or spec.steps[0].config["lineage_id"] != self.job_id):
+                or spec.steps[0].config["lineage_id"] != lineage_id):
             raise ValueError("pause requires an ordinary training job with a single continuous step")
         self.workflow = base / "orchestration" / "workflows" / self.job_id
-        self.paths = PausePaths(base / "active" / self.job_id)
+        self.paths = PausePaths(base / "active" / lineage_id)
         manifest = _read(self.paths.lineage / "manifest.json")
-        if (manifest["status"] != "ACTIVE" or manifest["lineage_id"] != self.job_id
+        if (manifest["status"] != "ACTIVE" or manifest["lineage_id"] != lineage_id
                 or manifest["topology"] != job["topology"]
                 or execution_commit_from_lineage(self.paths.lineage) != _read(self.plan / "execution-commit.json")["commit"]):
             raise ValueError("lineage identity or execution pin differs from registered job")
