@@ -265,3 +265,40 @@ def test_replay_corruption(size):
     draw = replace(board, komi=0.)
     validate_game(dict(game, contract=draw.target_fingerprint(), ownership=torch.full_like(game["ownership"], 2),
                        z=torch.tensor([[0., 1., 0.]] * 2), score=torch.zeros(2)), board=draw)
+
+
+def test_16x128_job_transfers_one_checkpoint_to_both_larger_boards(tmp_path):
+    import json
+    from pathlib import Path
+
+    from gocube_golden.orchestrator_v2.operator_job import parse_job
+    from gocube_golden.orchestrator_v2.scratch_benchmark import synthetic_window
+
+    root = Path(__file__).resolve().parents[1]
+    job = parse_job(json.loads((root / "configs/operator/torus9-offline-scratch-16x128.json").read_text()))
+    cfg = job["offline_scratch"]
+    assert (cfg["blocks"], cfg["hidden"]) == (16, 128)
+    assert "initial_checkpoint" not in cfg
+    trainer = ScratchTrainer({**cfg, "batch_size": 2}, "cpu")
+    with _test_authority():
+        trainer.step(synthetic_window())
+    assert sum(p.numel() for p in trainer.model.parameters()) == 848393
+    path = tmp_path / "S1.pt"
+    seed = cfg["training_seed"]
+    save_torch(path, {"metadata": {**model_metadata(trainer.model), "optimizer_step": 1},
+                      "sampler": [seed, 2], "model_state_dict": trainer.model.state_dict(),
+                      "optimizer_state_dict": trainer.optimizer.state_dict()})
+    source = dict(trainer.model.named_parameters())
+    for size in (13, 19):
+        board = BoardSpec(size, size, komi=1.5)
+        learner = OrdinaryTrainer(path, learning_rate=.0001, seed=seed, transfer_to=board)
+        assert learner.model.board == board
+        for name, param in learner.model.named_parameters():
+            assert torch.equal(param, source[name])
+            for key in ("exp_avg", "exp_avg_sq", "step"):
+                assert torch.equal(learner.optimizer.state[param][key], trainer.optimizer.state[source[name]][key])
+        with torch.no_grad():
+            outputs = learner.model.forward_auxiliary(torch.zeros(1, *board.observation_shape))
+        assert [tuple(t.shape) for t in outputs] == [
+            (1, size * size + 1), (1, 3), (1, size * size, 3), (1,)]
+        assert all(torch.isfinite(t).all() for t in outputs)

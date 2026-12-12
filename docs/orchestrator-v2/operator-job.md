@@ -453,3 +453,22 @@ See [learning-curve.md](learning-curve.md) and the tracked launch guide for the
 strict schema, inherited Adam, position-weighted objective, immutable snapshots,
 resume and whole-game exclusion interface. Example:
 `configs/diagnostics/h269-m270-learning-curve-20261011.json`.
+
+## Одна сеть 16×128 для переноса между торами
+
+[Задание Torus9 16×128](../../configs/operator/torus9-offline-scratch-16x128.json)
+инициализирует 848 393 параметра с нуля и использует только replay M250–M313.
+При [проверенном разбиении](../diagnostics/torus9-m250-m313/README.md)
+на 2 439 756 тренировочных позиций и batch 128 бюджет составляет до 95 302
+обновлений с возможной досрочной остановкой. Лучший по validation снимок
+проходит Arena с M313 по Golden (768 партий, 64 симуляции).
+
+Для переноса возьмите один и тот же `best_checkpoint` из `report.json` как
+исходный снимок для 13×13 и 19×19. Для каждого размера используйте свой
+`BoardSpec` с отдельно выбранным komi. При переносе сохраняются все обученные
+параметры и Adam, а таблицы соседей строятся заново. Размер Policy с PASS
+меняется с 82 на 170 и 362. Данные self-play и validation собираются отдельно
+на каждой доске. Дообучение каждой копии создаёт отдельную линию весов.
+
+Публичный job выполняет только этап 9×9. Совместное обучение на нескольких
+размерах и автоматический запуск больших досок в это задание не входят.
