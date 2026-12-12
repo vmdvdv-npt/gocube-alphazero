@@ -12,7 +12,7 @@ from typing import Mapping
 
 import torch
 
-from .board_spec import BoardSpec, TORUS9
+from .board_spec import BoardSpec, TORUS9, TORUS9_RULES
 from .neural import model_hash
 from .provenance import file_sha256
 from .rules import LegalActionContext, prepare_legal_actions
@@ -40,6 +40,11 @@ M137_FIVE_CHANNEL_CHANNELS = (
     "side_to_move_color",
     "previous_pass",
     "legal_point_mask",
+)
+RULES_ARCHITECTURE_ID = "GoldenGraphNetV2-Torus9-Rules-v1"
+RULE_CHANNELS = M137_FIVE_CHANNEL_CHANNELS + (
+    "territory_scoring", "first_or_second_encore", "second_encore",
+    "move_bonus_for_player", "ko_recap_blocked", "second_start_own", "second_start_opponent",
 )
 M137_FIVE_CHANNEL_FORMULA = (
     "W5 = W[:, 0:5]; b5 = b + 0.5 * W[:, 5]; "
@@ -113,6 +118,8 @@ class ScratchGraphNet(Torus9OwnershipScoreGraphNet):
             raise ValueError("Torus9 width and depth must be integers")
         super().__init__(hidden=hidden, blocks=blocks, board=board)
         self.architecture_id = SCRATCH_ARCHITECTURE_ID if board == TORUS9 else BOARD_ARCHITECTURE_ID
+        if board == TORUS9_RULES:
+            self.architecture_id = RULES_ARCHITECTURE_ID
         self.input_projection = torch.nn.Linear(board.input_channels, hidden)
 
     encode = Torus9M137FiveChannelGraphNet.encode
@@ -122,6 +129,7 @@ class ScratchGraphNet(Torus9OwnershipScoreGraphNet):
     @property
     def architecture_config(self):
         return {**super().architecture_config, "input_channels": self.board.input_channels,
+                **({"observation_channels": list(RULE_CHANNELS)} if self.board == TORUS9_RULES else {}),
                 "explicit_symmetry_augmentation": False, "training_contract": self.board.target_fingerprint(),
                 "training_ready": True}
 
@@ -152,7 +160,10 @@ def build_five_channel_observation(state: GoldenState, board: BoardSpec, *, lega
     """Komi is a referee setting and never appears in these five planes."""
     if state.is_terminal or state.topology.fingerprint != board.graph.fingerprint:
         raise ValueError("Expected a nonterminal state on the selected board")
-    context = legal_context if legal_context is not None else prepare_legal_actions(state)
+    if board == TORUS9_RULES:
+        context = legal_context if legal_context is not None else state.context()
+    else:
+        context = legal_context if legal_context is not None else prepare_legal_actions(state)
     context.assert_compatible(state)
     own = state.side_to_move
     other = WHITE if own == BLACK else BLACK
@@ -163,7 +174,33 @@ def build_five_channel_observation(state: GoldenState, board: BoardSpec, *, lega
     observation[2].fill_(1.0 if own == BLACK else -1.0)
     observation[3].fill_(1.0 if state.consecutive_passes == 1 else 0.0)
     observation[4].copy_(torch.tensor(context.action_mask[:board.point_count], dtype=torch.float32))
+    if board == TORUS9_RULES:
+        observation[5].fill_(float(state.profile == "japanese"))
+        observation[6].fill_(float(state.phase >= 1))
+        observation[7].fill_(float(state.phase == 2))
+        observation[8].fill_(state.white_bonus * (1 if own == WHITE else -1) / board.width)
+        observation[9, list(state.blocked)] = 1
+        start = torch.tensor(state.second_start)
+        observation[10] = start == own
+        observation[11] = start == other
     return observation
+
+
+def rule_search_logits(model, batch):
+    """Transport normalized W-L plus static score utility over the search-only WDL slot.
+
+    The supervised WDL logits, policy, ownership and score heads remain independent.
+    The old network gets the same utility in cross-architecture Arena matches.
+    """
+    from .torus9_rules import SCORE_RADIUS, SCORE_WEIGHT
+    nodes = model.encode(batch[:, :model.board.input_channels])
+    policy, value = model.policy_value_from_nodes(nodes)
+    margin = model.score_head(nodes.mean(dim=1)) * model.board.score_scale
+    static = (2 / math.pi) * torch.atan(margin / SCORE_RADIUS)
+    win, draw, loss = value.softmax(1).split(1, dim=1)
+    half = SCORE_WEIGHT * 0.5
+    probabilities = torch.cat((win + half * (1 + static), draw, loss + half * (1 - static)), dim=1)
+    return policy, probabilities.clamp_min(1e-30).log()
 
 
 def load_canonical_m137(
@@ -289,11 +326,12 @@ class Torus9M137FiveChannelEvaluator:
         *,
         legal_context: LegalActionContext | None = None,
     ) -> Evaluation:
-        context = legal_context if legal_context is not None else prepare_legal_actions(state)
-        context.assert_compatible(state)
-        observation = build_five_channel_observation(state, self.model.board, legal_context=context).to(self.device)
+        observation = build_five_channel_observation(state, self.model.board, legal_context=legal_context).to(self.device)
         with torch.inference_mode():
-            policy_logits, value_logits = self.model(observation.unsqueeze(0))
+            if self.model.board == TORUS9_RULES:
+                policy_logits, value_logits = rule_search_logits(self.model, observation.unsqueeze(0))
+            else:
+                policy_logits, value_logits = self.model(observation.unsqueeze(0))
             policy = torch.softmax(policy_logits[0], dim=0)
             wdl = torch.softmax(value_logits[0], dim=0)
         self.nn_evaluations += 1

@@ -73,7 +73,7 @@ class ArenaRunner(_core.ArenaRunner):
     def _identity(request: ArenaRunRequest) -> EvaluationIdentity:
         profile = get_profile(request.profile)
         scientific = dict(request.scientific_contract or profile.scientific_contract(request.config))
-        if getattr(profile, "referee", None) == "daoqi":
+        if getattr(profile, "referee", "golden") != "golden":
             expected = profile.scientific_contract(request.config)["referee"]
             if scientific.get("referee", expected) != expected:
                 raise ValueError("Arena scientific contract conflicts with the selected Daoqi referee")

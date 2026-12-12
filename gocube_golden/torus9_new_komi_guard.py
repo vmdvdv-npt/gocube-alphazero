@@ -15,7 +15,7 @@ from .neural_observation_policy import (
 )
 from .torus9_m137_5ch import (
     M137_FIVE_CHANNEL_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_ID, BOARD_ARCHITECTURE_ID,
-    M137_FIVE_CHANNEL_CHANNELS,
+    M137_FIVE_CHANNEL_CHANNELS, RULES_ARCHITECTURE_ID, RULE_CHANNELS,
 )
 
 
@@ -33,6 +33,12 @@ def assert_new_komi_training_observation_contract(
         observation_channels,
         context="Torus9 new_komi training observation",
     )
+    if architecture_id == RULES_ARCHITECTURE_ID:
+        if channels != RULE_CHANNELS or input_channels != len(RULE_CHANNELS):
+            raise ValueError("Torus9 rule observation contract mismatch")
+        return {"policy_id": NO_KOMI_OBSERVATION_POLICY_ID, "global_policy_id": NO_KOMI_NEURAL_OBSERVATION_POLICY_ID,
+                "architecture_id": architecture_id, "input_channels": len(channels),
+                "observation_channels": list(channels), "komi_channel": False}
     if int(input_channels) != 5 or len(channels) != 5:
         raise ValueError(
             "Torus9 new_komi training requires exactly 5 neural observation channels; "
