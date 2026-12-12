@@ -369,7 +369,8 @@ self-play settings. See the launch guide for the full configuration and paths.
 
 | Поля offline_scratch | Контракт |
 | --- | --- |
-| blocks, hidden | Положительные целые. Глубина и ширина GoldenGraphNetV2 5CH. |
+| architecture_id | Необязательно. По умолчанию `GoldenGraphNetV2-Torus9-5CH`. Для новой сети с размером доски выберите `GoldenGraphNetV3-Torus-5CH`. |
+| blocks, hidden | Положительные целые. Глубина и ширина графовой сети 5CH. |
 | initialization_seed, training_seed | Независимые целые от 0 до 2⁶³−1. Инициализация на CPU, свежий Adam с нулевыми часами. |
 | initial_checkpoint | Опционально `lineage/S0` для той же архитектуры и initialization_seed. Закрепляется SHA, читаются только веса для инициализации. Вторая копия S0 не создаётся. |
 | dataset | first, last включительно и массив sources. Каждая запись задаёт lineage, first и last внутри диапазона. Выбирайте исходных владельцев партий. |
@@ -380,6 +381,16 @@ self-play settings. See the launch guide for the full configuration and paths.
 | validate_every, save_every | Положительные интервалы в optimizer steps. Дополнительные checkpoints на новом минимуме, смене LR, паузе, остановке, перед Arena и при завершении. |
 | schedule | Обязательный rates и опциональные warmup, stage_steps, patience, min_steps, min_delta, stop_on_plateau. |
 | arena | Опциональная финальная Arena. reference обязателен. games (по умолчанию 192, чётное ≥192), mcts_simulations (128), master_seed, tree_reuse, board_size и referee как у отдельной Arena. На больших досках доступен только Golden. every_steps добавляет промежуточные сравнения текущих весов. |
+
+В V3 для площади A берутся признаки `(sqrt(A) - 9) / 10` и
+`1 - 81.5 / (A + 0.5)`. Три линейные проекции без смещения добавляют
+поправки ко всем вершинам до первого блока, логитам WDL и PASS и нормированному
+Score. Веса проекций получают независимую инициализацию N(0, 0.01²).
+При ширине 128 добавляется 266 параметров. Веса общие для всех размеров,
+признаки заново вычисляются для каждого графа и сохраняют симметрии тора.
+На 9×9 обе компоненты равны нулю. Для обучения поправок используйте
+`self_play.board_mix` с зарегистрированным `S0` V3 или обученным scratch-снимком
+в отдельном задании. Для старта с `S0` требуется нулевой weight_decay.
 
 Один элемент rates задаёт постоянный LR. Несколько положительных значений
 должны строго убывать. Первые warmup шагов (по умолчанию 0) линейно повышают
@@ -437,6 +448,12 @@ lineage целиком через rename в archive (ARCHIVED). Перед во�
 причиной, полезными результатами и PR/commit в `docs/experiments/discarded/`.
 
 ### Продолжение scratch через parent
+
+Для V3 16×128 есть [два последовательных задания с проверками](ORCHESTRATOR_V2_LAUNCH_GUIDE.md#v3-16128-от-исторических-партий-до-трёх-досок).
+В заданиях с `self_play.board_mix` селектор `parent: "<lineage>/best-validation"`
+закрепляет зарегистрированную модель с минимальной потерей validation из
+исходного завершённого `offline_scratch`. Результат продолжения в этом
+выборе не участвует. В `final_arena.reference` допустим тот же селектор родителя.
 
 Для обычного online job укажите `parent` в формате `lineage/S<step>`.
 Используйте положительный шаг и отдельный run_id. Выбирайте модель по

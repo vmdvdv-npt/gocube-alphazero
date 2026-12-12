@@ -1304,9 +1304,9 @@ class ContinuousTrainingRunnerV2:
             workload=self.config.arena_workload,
             scientific_contract=self.config.arena_scientific_contract,
             execution_contract=self.config.arena_execution_contract,
-            candidate_label=f"M{current.generation}",
-            reference_label=f"M{reference.generation}",
-            comparison=f"M{current.generation}-vs-M{reference.generation}",
+            candidate_label=current.checkpoint_id,
+            reference_label=reference.checkpoint_id,
+            comparison=f"{current.checkpoint_id}-vs-{reference.checkpoint_id}",
             output_dir=output_dir,
         )
         try:
@@ -1326,7 +1326,7 @@ class ContinuousTrainingRunnerV2:
             self._write_lineage_arena_projection(current, reference, result)
         self._report(
             "arena_completed",
-            f"Arena M{current.generation} vs M{reference.generation}: "
+            f"Arena {current.checkpoint_id} vs {reference.checkpoint_id}: "
             f"{result.validity} W/L/D={result.wld[0]}/{result.wld[1]}/{result.wld[2]}",
             generation=current.generation,
             reference_generation=reference.generation,
@@ -1338,7 +1338,7 @@ class ContinuousTrainingRunnerV2:
         if not (isinstance(self.arena_runner, ArenaRunnerV2) and arena_sink is self._event_sink):
             self._notify_operator(
                 "ARENA_COMPLETED",
-                f"Arena completed for M{current.generation} vs M{reference.generation}: "
+                f"Arena completed for {current.checkpoint_id} vs {reference.checkpoint_id}: "
                 f"{result.validity} W/L/D={result.wld[0]}/{result.wld[1]}/{result.wld[2]}.",
                 key_suffix=f"arena:{current.generation}:{result.evaluation_id}",
             )

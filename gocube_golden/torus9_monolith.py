@@ -348,12 +348,16 @@ class Torus9GraphNet(nn.Module):
             nodes = block(nodes)
         return F.relu(self.output_norm(nodes))
 
+    def pass_value_from_nodes(self, nodes: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        return self.pass_policy(nodes.mean(dim=1)), self.value_head(nodes.mean(dim=1))
+
     def policy_value_from_nodes(self, nodes: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Apply the policy/WDL heads to an already encoded node tensor."""
         if nodes.ndim != 3 or nodes.shape[1:] != (self.board.point_count, self.hidden):
             raise ValueError("Encoded nodes must have shape [batch,points,hidden]")
-        policy = torch.cat((self.point_policy(nodes).squeeze(-1), self.pass_policy(nodes.mean(dim=1))), dim=1)
-        return policy, self.value_head(nodes.mean(dim=1))
+        points = self.point_policy(nodes).squeeze(-1)
+        pass_logit, value = self.pass_value_from_nodes(nodes)
+        return torch.cat((points, pass_logit), dim=1), value
 
     def forward(self, observation: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         nodes = self.encode(observation)
@@ -420,10 +424,13 @@ class Torus9OwnershipScoreGraphNet(Torus9OwnershipGraphNet):
         config["heads"] = self.board.heads
         return config
 
+    def score_from_nodes(self, nodes: torch.Tensor) -> torch.Tensor:
+        return self.score_head(nodes.mean(dim=1))
+
     def forward_auxiliary(self, observation: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         policy, value, ownership = super().forward_auxiliary(observation)
         nodes = self.encode(observation)
-        return policy, value, ownership, self.score_head(nodes.mean(dim=1)).squeeze(-1)
+        return policy, value, ownership, self.score_from_nodes(nodes).squeeze(-1)
 
 
 class Torus9CurrentGraphNet(Torus9OwnershipScoreGraphNet):
@@ -458,7 +465,7 @@ class Torus9CurrentGraphNet(Torus9OwnershipScoreGraphNet):
         nodes = self.encode(observation)
         policy, value = self.policy_value_from_nodes(nodes)
         ownership = self.ownership_head(nodes)
-        score = self.score_head(nodes.mean(dim=1)).squeeze(-1)
+        score = self.score_from_nodes(nodes).squeeze(-1)
         return policy, value, ownership, score
 
 

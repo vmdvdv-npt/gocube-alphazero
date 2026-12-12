@@ -21,7 +21,9 @@ from ..artifact_graph import CheckpointNode, EffectiveConfig
 from ..artifact_resolver import ArtifactResolver
 from ..provenance import file_sha256
 from ..torus9_pcr import resolve_search_mode
-from ..torus9_m137_5ch import SCRATCH_ARCHITECTURE_ID, RULES_ARCHITECTURE_ID
+from ..torus9_m137_5ch import (
+    RULES_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_IDS, SIZE_ARCHITECTURE_ID,
+)
 from ..board_spec import TORUS9_RULES
 from ..torus9_rules import MODES, contract as rule_contract
 from ..torus9_five_channel_training import SCHEMA as DRIVER, validate_config
@@ -580,6 +582,8 @@ def _base_config(parent, *, historical_replay=True, board_sizes=None):
             from ..torus9_five_channel_training import OrdinaryTrainer
             learner = OrdinaryTrainer(parent.path, seed=effective.execution["training_master_seed"],
                                       learning_rate=effective.training["learning_rate"])
+            if learner.model.architecture_id != effective.compatibility["architecture_id"]:
+                raise ValueError("Checkpoint disagrees with board_mix architecture")
             if learner.parent_metadata.get("board_targets") != config["replay"].get("board_targets"):
                 raise ValueError("Checkpoint disagrees with board_mix targets")
             _check_board_models(learner, board_sizes)
@@ -595,15 +599,22 @@ def _base_config(parent, *, historical_replay=True, board_sizes=None):
     if scratch:
         from ..torus9_five_channel_training import OrdinaryTrainer
         step = meta.get("optimizer_step")
-        if (type(step) is not int or step <= 0 or parent.ref.checkpoint_id != f"S{step}"
+        architecture = effective.training.get("architecture_id", SCRATCH_ARCHITECTURE_ID)
+        initial = (step == 0 and bool(board_sizes) and architecture == SIZE_ARCHITECTURE_ID
+                   and parent.generation == 0 and parent.node.genesis)
+        if (type(step) is not int or step < (0 if initial else 1) or parent.ref.checkpoint_id != f"S{step}"
                 or meta.get("artifact_sha256") != parent.ref.sha256
-                or meta.get("architecture_id") != SCRATCH_ARCHITECTURE_ID
+                or architecture not in SCRATCH_ARCHITECTURE_IDS or meta.get("architecture_id") != architecture
                 or meta.get("architecture_config") != effective.to_dict()["compatibility"]
                 or meta.get("identity") != effective.to_dict()["replay"]):
-            raise ValueError("Expected a registered trained scratch checkpoint (S > 0)")
+            raise ValueError("Expected a registered trained scratch checkpoint or a V3 S0 for board_mix")
+        if initial:
+            # Verify S0 against a fresh CPU initialization with the registered seed.
+            from .scratch_training import ScratchTrainer
+            ScratchTrainer(effective.training, "cpu", initial=parent.path)
         seed = effective.training["training_seed"]
         # Check the actual weights, named Adam state and all clocks during --check.
-        learner = OrdinaryTrainer(parent.path, seed=seed, learning_rate=meta["learning_rate"])
+        learner = OrdinaryTrainer(parent.path, seed=seed, learning_rate=meta["learning_rate"], allow_size_s0=initial)
         if meta != {**learner.parent_metadata, "artifact_sha256": parent.ref.sha256}:
             raise ValueError("Scratch checkpoint differs from registered metadata")
         if board_sizes:
@@ -732,14 +743,14 @@ def _effective(base, training, arena, self_play=None, offline=None, *, daoqi):
         cfg["extensions"]["offline_ab_replay"] = offline
     mode = (self_play or {}).get("rules")
     if "board_mix" in cfg["self_play"]:
-        if (offline is not None or cfg["compatibility"].get("architecture_id") != SCRATCH_ARCHITECTURE_ID
+        if (offline is not None or cfg["compatibility"].get("architecture_id") not in SCRATCH_ARCHITECTURE_IDS
                 or "board_mix" not in (self_play or {})):
             raise ValueError("board_mix requires an explicit mix and online 5CH scratch parent")
         mix = BoardMix.parse(self_play["board_mix"], training["games_per_iteration"], training["updates_per_iteration"])
         if "board_mix" in base["self_play"] and set(base["self_play"]["board_mix"]) != set(mix.games):
             raise ValueError("Changing the set of board_mix sizes requires a fresh scratch parent")
         if "board_mix" not in base["self_play"] and "scratch_parent" not in cfg["extensions"]:
-            raise ValueError("Start board_mix from a trained offline scratch checkpoint")
+            raise ValueError("Start board_mix from a trained offline scratch checkpoint or a V3 S0")
         cfg["replay"]["board_targets"] = mix.targets
     elif mode is not None:
         if (offline is not None or not daoqi or cfg["compatibility"].get("architecture_id")
@@ -994,7 +1005,11 @@ def compile_job(value, *, runs_root=None, resolver=None, default_daoqi=True, exe
             main_config = {"$ref": "winner.outputs.selected_effective_config"}
             parent_ref = {"$ref": "winner.outputs.selected"}
         else:
-            parent = resolve_parent(job["parent"], resolver=resolver)
+            if mixed_boards and job["parent"].endswith("/best-validation"):
+                from .scratch_job import validation_winner
+                parent = validation_winner(job["parent"].split("/")[0], resolver)
+            else:
+                parent = resolve_parent(job["parent"], resolver=resolver)
             need_history = not default_daoqi or any("offline_replay" in test for test in job["ab_tests"])
             if mixed_boards:
                 base = _base_config(parent, historical_replay=False, board_sizes=job["self_play"]["board_mix"])
@@ -1121,7 +1136,8 @@ def compile_job(value, *, runs_root=None, resolver=None, default_daoqi=True, exe
 
     if job.get('final_arena'):
         item = {'id': 'final', **job['final_arena']}
-        reference = resolve_checkpoint(item['reference'], resolver=resolver)
+        reference = (parent if item['reference'] == job['parent']
+                     else resolve_checkpoint(item['reference'], resolver=resolver))
         if 'rules' in job.get('self_play', {}):
             item['referee'] = job['self_play']['rules']
         _require_five_channel_checkpoint(reference, 'Final Arena reference', rules=item.get('referee'), board_size=item.get('board_size', 9))
@@ -1148,7 +1164,7 @@ def compile_job(value, *, runs_root=None, resolver=None, default_daoqi=True, exe
                            daoqi=default_daoqi, execution_commit=execution_commit)
         if not isinstance(reference, DaoqiPlayer) and (
                 reference.effective_config.config.extensions.get("training_driver") == "offline_scratch"
-                or reference.effective_config.config.compatibility.get("architecture_id") == SCRATCH_ARCHITECTURE_ID):
+                or reference.effective_config.config.compatibility.get("architecture_id") in SCRATCH_ARCHITECTURE_IDS):
             # A historical candidate's runtime predates scratch metadata.
             step["config"]["execution_code_commit"] = execution_commit or resolve_execution_commit(Path(__file__).resolve().parents[2], "HEAD")
         steps.append(step)

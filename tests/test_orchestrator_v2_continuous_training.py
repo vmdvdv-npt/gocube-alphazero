@@ -136,13 +136,15 @@ def _node(
     lineage: str,
     generation: int,
     parent: CheckpointRef | None,
+    checkpoint_id: str | None = None,
 ) -> ResolvedCheckpointNode:
+    checkpoint_id = checkpoint_id or f"M{generation}"
     checkpoint = CheckpointRef(
         "torus9",
         lineage,
-        f"M{generation}",
+        checkpoint_id,
         generation,
-        f"checkpoints/M{generation}.pt",
+        f"checkpoints/{checkpoint_id}.pt",
         SHA,
     )
     node = CheckpointNode(
@@ -386,6 +388,29 @@ def test_cross_lineage_arena_uses_canonical_evaluation_scope(tmp_path: Path) -> 
     assert len(arena.requests) == 1
     assert arena.requests[0].candidate.lineage_id != arena.requests[0].reference.lineage_id
     assert arena.requests[0].output_dir is None
+
+
+def test_scratch_parent_keeps_its_step_in_the_periodic_arena(tmp_path: Path) -> None:
+    parent_config = EffectiveConfig(topology="torus9", compatibility={"input_channels": 5},
+                                    training={"training_seed": 12345},
+                                    extensions={"training_driver": "offline_scratch"})
+    parent = _node(tmp_path, parent_config, "offline", 20, None, checkpoint_id="S92000")
+    resolver = FakeResolver(tmp_path / "runs", parent)
+    arena = FakeArena()
+    reports = []
+    config = _config()
+    runner = ContinuousTrainingRunnerV2(
+        parent_checkpoint=parent.ref, lineage_id="online", effective_config=config,
+        generations=1, arena_cadence=1, arena_reference_parent=True, arena_config=_arena_config(),
+        resolver=resolver, lineage_factory=FakeLineageFactory(resolver.runs_root, config),
+        train_one=FakeTrainOne(resolver, resolver.runs_root, config), arena_runner=arena,
+        reporter=lambda message, *_: reports.append(message), notifier=FakeNotifier())
+    runner.run()
+    request, = arena.requests
+    assert request.reference.ref == parent.ref and request.reference_label == "S92000"
+    assert request.comparison == "M21-vs-S92000"
+    assert "Parent training seed: 12345" in reports[0]
+    assert any("Arena M21 vs S92000" in line for line in reports)
 
 
 def test_start_report_contains_resolved_operator_values(tmp_path: Path) -> None:

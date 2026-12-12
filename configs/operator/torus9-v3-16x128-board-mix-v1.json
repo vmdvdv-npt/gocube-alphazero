@@ -1,0 +1,29 @@
+{
+  "schema": "gocube-operator-job-v1",
+  "run_id": "torus9-v3-16x128-board-mix-v1",
+  "topology": "torus9",
+  "parent": "torus9-v3-16x128-m250-m313-v1/best-validation",
+  "self_play": {
+    "board_mix": {"9": 2, "13": 3, "19": 5},
+    "search_mode": "fixed",
+    "tree_reuse": true
+  },
+  "training": {
+    "iterations": 1,
+    "games_per_iteration": 160,
+    "mcts_simulations": 64,
+    "learning_rate": 0.000025,
+    "updates_per_iteration": 160,
+    "batch_size": 64,
+    "gradient_clip": 1.0,
+    "replay_generations": 6
+  },
+  "arena": {
+    "board_size": 19,
+    "every_iterations": 1,
+    "compare_to_parent": true,
+    "games": 64,
+    "mcts_simulations": 64,
+    "tree_reuse": true
+  }
+}

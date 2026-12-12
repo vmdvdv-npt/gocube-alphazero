@@ -6,12 +6,9 @@ from gocube_golden.model_factory import board_from_metadata, inference_board_mod
 from gocube_golden.provenance import derive_seed
 from gocube_golden.rules import apply_action, legal_actions
 from gocube_golden.state import PASS, initial_state
-from gocube_golden.torus9_m137_5ch import (
-    BOARD_ARCHITECTURE_ID, M137_FIVE_CHANNEL_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_ID,
-    build_five_channel_observation,
-)
+from gocube_golden.torus9_m137_5ch import build_five_channel_observation
 from tools.arena_profiles import _RunOwnedTorus9ProfileMixin
-from tools.arena_profiles.torus9 import Torus9ArenaProfile
+from tools.arena_profiles.torus9 import FIVE_CHANNEL_ARCHITECTURES, Torus9ArenaProfile, native_board_checkpoint
 
 
 def paired_starts(topology, komi, master_seed, pairs):
@@ -50,9 +47,9 @@ class TorusBoardArenaProfile(_RunOwnedTorus9ProfileMixin, Torus9ArenaProfile):
         super().__init__(**kwargs)
 
     def matches_metadata(self, metadata):
-        if metadata.get("architecture_id") == BOARD_ARCHITECTURE_ID:
+        if native_board_checkpoint(metadata):
             return board_from_metadata(metadata) == self.board
-        return (metadata.get("architecture_id") in (M137_FIVE_CHANNEL_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_ID)
+        return (metadata.get("architecture_id") in FIVE_CHANNEL_ARCHITECTURES
                 and board_from_metadata(metadata) == TORUS9 and super().matches_metadata(metadata))
 
     def load_parent_model(self, identity, device):

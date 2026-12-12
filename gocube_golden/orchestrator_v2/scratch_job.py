@@ -11,7 +11,7 @@ from ..provenance import file_sha256
 from ..state import rules_fingerprint_for
 from ..topology import TORUS_9X9
 from ..torus9_adaptation import FINGERPRINT
-from ..torus9_m137_5ch import SCRATCH_ARCHITECTURE_ID
+from ..torus9_m137_5ch import SCRATCH_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_IDS
 from ..torus9_five_channel_training import SCHEMA as ORDINARY
 from .operator_job import (ARENA_DEFAULTS, _arena_runs, _integer, _name, _object,
                            _require_five_channel_checkpoint, _selector, resolve_checkpoint)
@@ -71,10 +71,12 @@ def schedule(raw):
 def normalize(raw):
     _object(raw, {"schema", "run_id", "topology", "offline_scratch"}, "scratch job")
     cfg = _object(raw["offline_scratch"], {
-        "continue_sha256", "blocks", "hidden", "initialization_seed", "initial_checkpoint", "training_seed",
+        "continue_sha256", "architecture_id", "blocks", "hidden", "initialization_seed", "initial_checkpoint", "training_seed",
         "dataset", "split", "batch_size", "adam", "schedule", "sampling", "gradient_clip",
         "max_steps", "max_passes", "validate_every", "save_every", "arena",
     }, "offline_scratch")
+    if cfg.get("architecture_id", SCRATCH_ARCHITECTURE_ID) not in SCRATCH_ARCHITECTURE_IDS:
+        raise ValueError("Unsupported offline_scratch.architecture_id")
     for key in ("blocks", "hidden", "batch_size", "validate_every", "save_every"):
         _integer(cfg.get(key), key)
     for key in ("initialization_seed", "training_seed"):
@@ -146,6 +148,36 @@ def verified(root, ref):
     return json.loads(path.read_text())
 
 
+def validation_winner(lineage, resolver):
+    """Pin the original completed scratch run's winner, even after a continuation."""
+    base = resolver.runs_root / "torus9"
+    roots = [base / state / lineage for state in ("active", "archive")
+             if (base / state / lineage).is_dir()]
+    if len(roots) != 1:
+        raise ValueError(f"best-validation requires one completed offline_scratch lineage: {lineage}")
+    root, = roots
+    try:
+        manifest = json.loads(owned(root, "manifest.json").read_text())
+        report = json.loads(owned(root, "report.json").read_text())
+        state_file = "runtime/original-state.json" if manifest.get("continuation") else "runtime/state.json"
+        state = json.loads(owned(root, state_file).read_text())
+        winner = report["best_checkpoint"]
+        row = min(report["validation"], key=lambda item: number(item["total"], "validation loss", zero=True))
+        step = _integer(row["step"], "validation step")
+        if (manifest["mode"] != "offline_scratch" or report["state"] != "COMPLETED"
+                or state["state"] != "COMPLETED" or state["checkpoint"] != winner
+                or report["checkpoint"] != winner or winner["lineage_id"] != lineage
+                or winner["topology"] != "torus9" or winner["checkpoint_id"] != f"S{step}"
+                or report["best"] != {"step": step, "loss": row["total"]}):
+            raise ValueError("inconsistent scratch winner")
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        raise ValueError(f"best-validation requires a consistent completed offline_scratch report: {lineage}") from exc
+    node = resolver.checkpoint(winner)
+    if node.effective_config.config.extensions.get("training_driver") != "offline_scratch":
+        raise ValueError("best-validation requires a registered offline_scratch checkpoint")
+    return node
+
+
 def source_record(resolver, lineage, generation):
     base = resolver.runs_root / "torus9"
     roots = [base / state / lineage for state in ("active", "archive")
@@ -214,7 +246,8 @@ def compile_scratch(job, resolver):
         if node.generation != 0 or not node.node.genesis or node.checkpoint_id != "S0":
             raise ValueError("only a registered scratch initialization S0 may be reused")
         meta = json.loads(node.path.with_suffix(".metadata.json").read_text())
-        if (meta["architecture_id"] != SCRATCH_ARCHITECTURE_ID or meta["optimizer_step"] != 0
+        if (meta["architecture_id"] != cfg.get("architecture_id", SCRATCH_ARCHITECTURE_ID)
+                or meta["optimizer_step"] != 0
                 or meta["artifact_sha256"] != node.ref.sha256):
             raise ValueError("invalid scratch initialization metadata")
         for key in ("hidden", "blocks"):

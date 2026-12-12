@@ -19,7 +19,7 @@ from gocube_golden.orchestrator_v2.production_lineage import ProductionLineage
 from gocube_golden.orchestrator_v2.topology_binding import production_path_for
 from gocube_golden.provenance import file_sha256
 from gocube_golden.torus9_five_channel_training import SCHEMA, OrdinaryTrainer, load_replay
-from gocube_golden.torus9_m137_5ch import SCRATCH_ARCHITECTURE_ID
+from gocube_golden.torus9_m137_5ch import SCRATCH_ARCHITECTURE_ID, SIZE_ARCHITECTURE_ID
 from test_five_channel_boards import scratch_parent
 
 
@@ -72,17 +72,18 @@ def test_shared_parameters_and_gradients(tmp_path):
         assert learner.model.input_projection.weight.grad.abs().sum() > 0
 
 
-def test_mixed_generation_and_reload(tmp_path):
+@pytest.mark.parametrize("architecture", [SCRATCH_ARCHITECTURE_ID, SIZE_ARCHITECTURE_ID])
+def test_mixed_generation_and_reload(tmp_path, architecture):
     torch.set_num_threads(1)
     path = tmp_path / "S1.pt"
-    scratch_parent(path)
+    scratch_parent(path, architecture)
     ref = CheckpointRef("torus9", "source", path.stem, 0, path.name, file_sha256(path))
     parent = SimpleNamespace(ref=ref, path=path, generation=0)
     weights = {"19": 2, "13": 1, "9": 1}
     mix = BoardMix.parse(weights, 8, 4)
     base = EffectiveConfig(
         topology="torus9", compatibility={"input_channels": 5, "board_spec": asdict(TORUS9),
-            "architecture_id": SCRATCH_ARCHITECTURE_ID, "target_fingerprint": TORUS9.target_fingerprint()},
+            "architecture_id": architecture, "target_fingerprint": TORUS9.target_fingerprint()},
         self_play={"komi": 1.5}, training={"optimizer": "Adam", "weight_decay": 0., "l2_sp": False},
         replay={"cap": None}, execution={"training_master_seed": 7, "selfplay_master_seed": 99},
         extensions={"training_driver": SCHEMA, "scratch_parent": ref.to_dict()}).to_dict()
@@ -102,6 +103,7 @@ def test_mixed_generation_and_reload(tmp_path):
                 ResolvedGenerationInput(parent, generation, resolved, output))
         parent = ArtifactResolver(tmp_path).checkpoint(result.checkpoint)
         raw = torch.load(parent.path, weights_only=True)
+        assert raw["metadata"]["architecture_id"] == architecture
         assert raw["metadata"]["board_targets"] == mix.targets
         assert raw["ordinary_update"] == generation * 4
         assert all(s["step"] == 1 + generation * 4 for s in raw["optimizer_state_dict"]["state"].values())
@@ -141,14 +143,16 @@ def test_mixed_generation_and_reload(tmp_path):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-def test_full_width_cuda_batches_share_adam(tmp_path):
-    """Exercise the S118 architecture with synthetic weights and native B64 batches."""
+@pytest.mark.parametrize("architecture", [SCRATCH_ARCHITECTURE_ID, SIZE_ARCHITECTURE_ID])
+def test_full_width_cuda_batches_share_adam(tmp_path, architecture):
+    """Exercise both 16×128 architectures with synthetic weights and native B64 batches."""
     from gocube_golden.model_factory import model_metadata
     from gocube_golden.orchestrator_v2.scratch_benchmark import synthetic_window
     from gocube_golden.orchestrator_v2.scratch_training import ScratchTrainer
     from gocube_golden.torus9_adaptation import save_torch
 
     scratch = ScratchTrainer({
+        "architecture_id": architecture,
         "batch_size": 2, "gradient_clip": 1., "initialization_seed": 4, "training_seed": 7,
         "hidden": 128, "blocks": 16, "schedule": {"rates": [.001]},
         "adam": {"beta1": .9, "beta2": .999, "eps": 1e-8, "weight_decay": 0.},
@@ -170,6 +174,10 @@ def test_full_width_cuda_batches_share_adam(tmp_path):
             learner.step([game], board=board)
             assert not torch.equal(original, learner.model.input_projection.weight)
             assert all(s["step"] == index for s in learner.optimizer.state.values())
+            if architecture == SIZE_ARCHITECTURE_ID:
+                assert learner.board_model(board).size_features.is_cuda
+                grad = learner.model.size_score.weight.grad
+                assert torch.isfinite(grad).all() and bool(grad.any()) == (board != TORUS9)
 
 
 @pytest.mark.parametrize("size", ["13", "19"])
