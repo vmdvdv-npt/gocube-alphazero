@@ -10,12 +10,18 @@ from .board_spec import BoardSpec, TORUS9, TORUS9_RULES
 from .neural import model_hash
 from .torus9_m137_5ch import (
     RULES_ARCHITECTURE_ID, RULE_CHANNELS, BOARD_ARCHITECTURE_ID, M137_FIVE_CHANNEL_ARCHITECTURE_ID, M137_FIVE_CHANNEL_CHANNELS,
-    SCRATCH_ARCHITECTURE_ID, ScratchGraphNet, Torus9M137FiveChannelGraphNet,
+    SCRATCH_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_IDS, SIZE_ARCHITECTURE_ID,
+    ScratchGraphNet, SizeConditionedGraphNet, Torus9M137FiveChannelGraphNet,
 )
 
 
-def new_model(*, hidden: int, blocks: int, board: BoardSpec = TORUS9):
-    return ScratchGraphNet(hidden=hidden, blocks=blocks, board=board)
+def new_model(*, hidden: int, blocks: int, board: BoardSpec = TORUS9, architecture_id: str | None = None):
+    if architecture_id == SIZE_ARCHITECTURE_ID:
+        return SizeConditionedGraphNet(hidden=hidden, blocks=blocks, board=board)
+    model = ScratchGraphNet(hidden=hidden, blocks=blocks, board=board)
+    if architecture_id is not None and architecture_id != model.architecture_id:
+        raise ValueError("Invalid scratch architecture for selected board")
+    return model
 
 
 def channels(board):
@@ -65,8 +71,9 @@ def model_from_metadata(meta, *, expected_board=None):
         else:
             from .torus9_adaptation import AdaptationModel
             model = AdaptationModel()
-    elif architecture in (SCRATCH_ARCHITECTURE_ID, BOARD_ARCHITECTURE_ID, RULES_ARCHITECTURE_ID):
-        model = new_model(hidden=config.get("hidden"), blocks=config.get("blocks"), board=board)
+    elif architecture in (*SCRATCH_ARCHITECTURE_IDS, BOARD_ARCHITECTURE_ID, RULES_ARCHITECTURE_ID):
+        model = new_model(hidden=config.get("hidden"), blocks=config.get("blocks"), board=board,
+                          architecture_id=architecture)
     else:
         raise ValueError("Unknown five-channel architecture")
     validate_metadata(model, meta)
@@ -140,11 +147,14 @@ def inference_board_model(source, board: BoardSpec):
 
 
 def _copy_to_board(source, board):
-    target = new_model(hidden=source.hidden, blocks=source.blocks_count, board=board)
+    architecture = SIZE_ARCHITECTURE_ID if isinstance(source, SizeConditionedGraphNet) else None
+    target = new_model(hidden=source.hidden, blocks=source.blocks_count, board=board,
+                       architecture_id=architecture)
     parameters = dict(source.named_parameters())
     if parameters.keys() != dict(target.named_parameters()).keys():
         raise ValueError("Incompatible parameter names for board transfer")
-    target.load_state_dict({**dict(target.named_buffers()), **parameters}, strict=True)
+    # Keep only the target's persistent buffers. Derived geometry stays local.
+    target.load_state_dict({**target.state_dict(), **parameters}, strict=True)
     return target.to(next(source.parameters()).device)
 
 
@@ -156,7 +166,7 @@ def shared_board_model(source, board: BoardSpec):
         return source
     target = transfer_model(source, board)
     parameters = dict(source.named_parameters())
-    target.load_state_dict({**dict(target.named_buffers()), **parameters}, strict=True, assign=True)
+    target.load_state_dict({**target.state_dict(), **parameters}, strict=True, assign=True)
     if any(p is not parameters[name] for name, p in target.named_parameters()):
         raise RuntimeError("Board view lost shared parameters")
     return target
@@ -164,7 +174,8 @@ def shared_board_model(source, board: BoardSpec):
 
 def extend_rule_inputs(source):
     """Zero-initialize only the additional input columns for a fresh lineage."""
-    if source.board != TORUS9 or not isinstance(source, ScratchGraphNet):
+    if (not isinstance(source, ScratchGraphNet) or source.board != TORUS9
+            or source.architecture_id != SCRATCH_ARCHITECTURE_ID):
         raise ValueError("Rule conditioning requires a Torus9 scratch or derived ordinary parent")
     target = new_model(hidden=source.hidden, blocks=source.blocks_count, board=TORUS9_RULES)
     state = source.state_dict()

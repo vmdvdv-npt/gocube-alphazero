@@ -23,7 +23,8 @@ from gocube_golden.provenance import derive_seed, file_sha256, sha256_fingerprin
 from gocube_golden.result import result_from_terminal
 from gocube_golden.rules import IllegalMoveError, apply_action
 from gocube_golden import torus9_rules as rule_play
-from gocube_golden.board_spec import TORUS9_RULES
+from gocube_golden.board_spec import TORUS9, TORUS9_RULES
+from gocube_golden.model_factory import board_from_metadata
 from gocube_golden.scoring import score_terminal
 from gocube_golden.search_adapter import GoldenSearchAdapter
 from gocube_golden.topology import TORUS_9X9
@@ -38,7 +39,8 @@ from gocube_golden.torus9 import (
     torus9_state_from_identity,
 )
 from gocube_golden.torus9_m137_5ch import (
-    BOARD_ARCHITECTURE_ID, M137_FIVE_CHANNEL_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_ID, ScratchGraphNet,
+    BOARD_ARCHITECTURE_ID, M137_FIVE_CHANNEL_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_IDS, SIZE_ARCHITECTURE_ID,
+    ScratchGraphNet,
     build_m137_five_channel_observation, build_five_channel_observation,
     RULES_ARCHITECTURE_ID, rule_search_logits,
 )
@@ -64,6 +66,14 @@ PROFILE_ID = "torus9"
 PRODUCTION_WORKERS = 16
 PRODUCTION_MIN_GAMES = 192
 PRODUCTION_MIN_BATCH_ROWS = 16
+FIVE_CHANNEL_ARCHITECTURES = (M137_FIVE_CHANNEL_ARCHITECTURE_ID, *SCRATCH_ARCHITECTURE_IDS, BOARD_ARCHITECTURE_ID)
+
+
+def native_board_checkpoint(metadata):
+    """V3 uses one architecture ID on both the training and evaluation boards."""
+    architecture = metadata.get("architecture_id")
+    return architecture == BOARD_ARCHITECTURE_ID or (
+        architecture == SIZE_ARCHITECTURE_ID and board_from_metadata(metadata) != TORUS9)
 
 
 @dataclass
@@ -344,7 +354,8 @@ class Torus9ArenaProfile:
             and topology_fingerprint == TORUS9_TOPOLOGY_FINGERPRINT
         )
         five_channel = (
-            metadata.get("architecture_id") in (M137_FIVE_CHANNEL_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_ID)
+            metadata.get("architecture_id") in FIVE_CHANNEL_ARCHITECTURES
+            and not native_board_checkpoint(metadata)
             and topology_fingerprint == TORUS9_TOPOLOGY_FINGERPRINT
             and metadata.get("observation_shape") == [5, TORUS9_POINT_COUNT]
         )
@@ -391,8 +402,8 @@ class Torus9ArenaProfile:
         architecture = metadata.get("architecture_config")
         if not isinstance(architecture, Mapping):
             raise ValueError("Torus9 checkpoint architecture metadata is malformed")
-        native_board = metadata.get("architecture_id") == BOARD_ARCHITECTURE_ID
-        is_five_channel = native_board or metadata.get("architecture_id") in (M137_FIVE_CHANNEL_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_ID)
+        native_board = native_board_checkpoint(metadata)
+        is_five_channel = metadata.get("architecture_id") in FIVE_CHANNEL_ARCHITECTURES
         if is_five_channel:
             if architecture.get("input_channels") != 5:
                 raise ValueError("Torus9 5CH checkpoint input_channels drift")
@@ -428,21 +439,20 @@ class Torus9ArenaProfile:
             if model_hash(model) != identity.model_hash:
                 raise RuntimeError("Experimental model identity changed")
             return model.to(device).eval()
-        if identity.metadata.get("architecture_id") in (M137_FIVE_CHANNEL_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_ID, BOARD_ARCHITECTURE_ID, RULES_ARCHITECTURE_ID):
+        if identity.metadata.get("architecture_id") in (*FIVE_CHANNEL_ARCHITECTURES, RULES_ARCHITECTURE_ID):
             try:
                 payload = torch.load(identity.path, map_location=device, weights_only=False)
             except TypeError:
                 payload = torch.load(identity.path, map_location=device)
             if not isinstance(payload, Mapping) or not isinstance(payload.get("model_state_dict"), Mapping):
                 raise ValueError("Torus9 5CH checkpoint payload is malformed")
-            from gocube_golden.board_spec import TORUS9
             from gocube_golden.model_factory import load_model
-            if (identity.metadata["architecture_id"] in (SCRATCH_ARCHITECTURE_ID, BOARD_ARCHITECTURE_ID)
+            if (identity.metadata["architecture_id"] in (*SCRATCH_ARCHITECTURE_IDS, BOARD_ARCHITECTURE_ID)
                     and not identity.metadata.get("diagnostic_only")
                     and payload.get("metadata") != {k: v for k, v in identity.metadata.items() if k != "artifact_sha256"}):
                 raise ValueError("scratch payload/metadata mismatch")
             board = TORUS9_RULES if identity.metadata["architecture_id"] == RULES_ARCHITECTURE_ID else TORUS9
-            if identity.metadata["architecture_id"] == BOARD_ARCHITECTURE_ID:
+            if native_board_checkpoint(identity.metadata):
                 board = self.board
             model = load_model(payload, metadata=identity.metadata, expected_board=board, device=device)
             if model_hash(model) != identity.model_hash:
@@ -760,8 +770,8 @@ class Torus9ArenaProfile:
                 if self.referee in rule_play.MODES else self.forward_policy_wdl_logits
             ),
             cuda_graph_rows=64 if (
-                self._five_channel and type(model) is ScratchGraphNet
-                and model.architecture_id == SCRATCH_ARCHITECTURE_ID
+                self._five_channel and isinstance(model, ScratchGraphNet) and model.board == TORUS9
+                and model.architecture_id in SCRATCH_ARCHITECTURE_IDS
                 and model.hidden == 128 and model.blocks_count == 16
             ) else 0,
         )

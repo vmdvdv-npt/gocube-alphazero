@@ -13,11 +13,12 @@ from gocube_golden.state import PASS, initial_state
 from gocube_golden.topology import TORUS_9X9
 from gocube_golden.torus9_adaptation import game_targets, save_torch, selfplay, validate_game
 from gocube_golden.torus9_five_channel_training import OrdinaryTrainer
-from gocube_golden.torus9_m137_5ch import Torus9M137FiveChannelEvaluator
+from gocube_golden.torus9_m137_5ch import SCRATCH_ARCHITECTURE_ID, Torus9M137FiveChannelEvaluator
 
 
-def scratch_parent(path):
+def scratch_parent(path, architecture_id=SCRATCH_ARCHITECTURE_ID):
     trainer = ScratchTrainer({
+        "architecture_id": architecture_id,
         "batch_size": 2, "gradient_clip": 1., "initialization_seed": 4, "training_seed": 7,
         "hidden": 12, "blocks": 2, "schedule": {"rates": [.001]},
         "adam": {"beta1": .89, "beta2": .99, "eps": 1e-7, "weight_decay": 0.},
@@ -31,7 +32,8 @@ def scratch_parent(path):
         trainer.step([game])
     meta = model_metadata(trainer.model)
     # Pre-board_spec offline artifacts must still be valid.
-    del meta["board_spec"], meta["observation_channels"], meta["training_ready"]
+    if architecture_id == SCRATCH_ARCHITECTURE_ID:
+        del meta["board_spec"], meta["observation_channels"], meta["training_ready"]
     raw = {"metadata": {**meta, "optimizer_step": 1}, "sampler": [7, 2],
            "model_state_dict": trainer.model.state_dict(), "optimizer_state_dict": trainer.optimizer.state_dict()}
     save_torch(path, raw)
