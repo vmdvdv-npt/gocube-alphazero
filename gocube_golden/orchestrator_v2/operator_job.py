@@ -1005,7 +1005,11 @@ def compile_job(value, *, runs_root=None, resolver=None, default_daoqi=True, exe
             main_config = {"$ref": "winner.outputs.selected_effective_config"}
             parent_ref = {"$ref": "winner.outputs.selected"}
         else:
-            parent = resolve_parent(job["parent"], resolver=resolver)
+            if mixed_boards and job["parent"].endswith("/best-validation"):
+                from .scratch_job import validation_winner
+                parent = validation_winner(job["parent"].split("/")[0], resolver)
+            else:
+                parent = resolve_parent(job["parent"], resolver=resolver)
             need_history = not default_daoqi or any("offline_replay" in test for test in job["ab_tests"])
             if mixed_boards:
                 base = _base_config(parent, historical_replay=False, board_sizes=job["self_play"]["board_mix"])
@@ -1132,7 +1136,8 @@ def compile_job(value, *, runs_root=None, resolver=None, default_daoqi=True, exe
 
     if job.get('final_arena'):
         item = {'id': 'final', **job['final_arena']}
-        reference = resolve_checkpoint(item['reference'], resolver=resolver)
+        reference = (parent if item['reference'] == job['parent']
+                     else resolve_checkpoint(item['reference'], resolver=resolver))
         if 'rules' in job.get('self_play', {}):
             item['referee'] = job['self_play']['rules']
         _require_five_channel_checkpoint(reference, 'Final Arena reference', rules=item.get('referee'), board_size=item.get('board_size', 9))
