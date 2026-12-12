@@ -37,7 +37,7 @@ def paired_starts(topology, komi, master_seed, pairs):
 
 class TorusBoardArenaProfile(_RunOwnedTorus9ProfileMixin, Torus9ArenaProfile):
     def __init__(self, *, size, **kwargs):
-        if not kwargs["five_channel"] or kwargs["referee"] != "golden":
+        if not kwargs["five_channel"] or kwargs["referee"] not in ("golden", "golden-2"):
             raise ValueError("Large-board Arena requires Golden and five-channel checkpoints")
         self.board = BoardSpec(size, size, kwargs["komi"])
         self.topology = self.board.graph

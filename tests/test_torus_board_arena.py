@@ -54,7 +54,8 @@ def match(size):
 
 
 @pytest.mark.parametrize("size", [13, 16, 19])
-def test_operator_to_cpu_worker_and_result(tmp_path, size, monkeypatch):
+@pytest.mark.parametrize("referee", ["golden", "golden-2"])
+def test_operator_to_cpu_worker_and_result(tmp_path, size, monkeypatch, referee):
     monkeypatch.setenv("AZ_ORCHESTRATOR_RUNTIME_ROOT", str(tmp_path / "execution"))
     monkeypatch.setenv("OMP_NUM_THREADS", "1")
     torch.set_num_threads(1)
@@ -62,6 +63,8 @@ def test_operator_to_cpu_worker_and_result(tmp_path, size, monkeypatch):
         register(tmp_path, name=line)
     resolver = ArtifactResolver(tmp_path)
     raw = match(size)
+    if referee == "golden-2":
+        raw["arenas"][0]["referee"] = referee
     normalized = job.parse_job(raw)
     assert job.parse_job(normalized) == normalized
     step, = launch_operator_job(raw, runs_root=tmp_path, check_only=True)["resolved"]["workflow"]["steps"]
@@ -95,6 +98,11 @@ def test_operator_to_cpu_worker_and_result(tmp_path, size, monkeypatch):
     assert {r["candidate_black"] for r in rows} == {True, False}
     assert rows[0]["start_trace"] == rows[1]["start_trace"]
     for row in rows:
+        if referee == "golden-2":
+            assert row["referee"] == summary["referee"] == identity.scientific_contract["referee"]
+            assert row["rules_fingerprint"] == identity.scientific_contract["rules_fingerprint"]
+            assert len(row["formal_area"]) == size**2
+            assert not summary["historical_golden_elo"]
         assert len(row["final_board"]) == size**2
         assert row["topology_fingerprint"] == identity.scientific_contract["topology_fingerprint"]
         assert [m["action"] for m in row["action_trace"]] == [PASS, PASS]

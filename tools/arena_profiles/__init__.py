@@ -151,7 +151,7 @@ def _parse_torus_fields(value: str) -> tuple[float, int, float, float, int, bool
                 if raw_reuse not in {"true", "false"}:
                     raise ValueError("tree_reuse must be true or false")
                 tree_reuse = raw_reuse == "true"
-            elif field in ("referee=daoqi", "referee=chinese", "referee=japanese", "referee=mixed"):
+            elif field in ("referee=golden-2", "referee=daoqi", "referee=chinese", "referee=japanese", "referee=mixed"):
                 if referee != "golden":
                     raise ValueError("duplicate referee field")
                 referee = field.split("=", 1)[1]

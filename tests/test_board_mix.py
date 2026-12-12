@@ -73,14 +73,17 @@ def test_shared_parameters_and_gradients(tmp_path):
 
 
 @pytest.mark.parametrize("architecture", [SCRATCH_ARCHITECTURE_ID, SIZE_ARCHITECTURE_ID])
-def test_mixed_generation_and_reload(tmp_path, architecture):
+@pytest.mark.parametrize("golden2", [False, True])
+def test_mixed_generation_and_reload(tmp_path, architecture, golden2):
+    from gocube_golden.golden2 import referee_contract
+    referee = referee_contract(1.5) if golden2 else None
     torch.set_num_threads(1)
     path = tmp_path / "S1.pt"
     scratch_parent(path, architecture)
     ref = CheckpointRef("torus9", "source", path.stem, 0, path.name, file_sha256(path))
     parent = SimpleNamespace(ref=ref, path=path, generation=0)
     weights = {"19": 2, "13": 1, "9": 1}
-    mix = BoardMix.parse(weights, 8, 4)
+    mix = BoardMix.parse(weights, 8, 4, referee=referee)
     base = EffectiveConfig(
         topology="torus9", compatibility={"input_channels": 5, "board_spec": asdict(TORUS9),
             "architecture_id": architecture, "target_fingerprint": TORUS9.target_fingerprint()},
@@ -90,8 +93,10 @@ def test_mixed_generation_and_reload(tmp_path, architecture):
     job = example()
     settings = dict(job["training"], games_per_iteration=8, updates_per_iteration=4,
                     mcts_simulations=1, batch_size=2, replay_generations=2)
-    cfg = operator_job._effective(base, settings, job["arena"], {"board_mix": weights}, daoqi=True)
-    assert "referee" not in cfg["self_play"] and "referee" not in cfg["arena"]
+    if golden2:
+        job["self_play"]["referee"] = "golden-2"
+    cfg = operator_job._effective(base, settings, job["arena"], dict(job["self_play"], board_mix=weights), daoqi=True)
+    assert cfg["self_play"].get("referee") == cfg["arena"].get("referee") == referee
     cfg["execution"].update(device="cpu", workers=1)
     root, resolved = ProductionLineage(tmp_path).prepare(
         topology="torus9", lineage_id="online", parent=parent, effective_config=EffectiveConfig.from_dict(cfg),
@@ -131,10 +136,10 @@ def test_mixed_generation_and_reload(tmp_path, architecture):
     with pytest.raises(ValueError, match="contract"):
         load_replay(raw["replay_buckets"], split="train", mix=mix)
     continued = operator_job.compile_job(
-        {**example(), "parent": "online/M2", "run_id": "continued"}, runs_root=tmp_path)
+        {**job, "parent": "online/M2", "run_id": "continued"}, runs_root=tmp_path)
     plan = continued["workflow"]["steps"][0]["config"]
     assert plan["effective_config"]["replay"]["board_targets"] == mix.targets
-    assert "referee=" not in plan["arena_profile"] and plan["arena_profile"].startswith("torus9|")
+    assert ("referee=golden-2" in plan["arena_profile"]) == golden2 and plan["arena_profile"].startswith("torus9|")
     base = operator_job._base_config(parent)
     with pytest.raises(ValueError, match="explicit mix"):
         operator_job._effective(base, settings, job["arena"], daoqi=True)

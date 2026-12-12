@@ -25,6 +25,7 @@ torch = importlib.import_module("torch")
 nn = torch.nn
 F = importlib.import_module("torch.nn.functional")
 
+from . import golden2
 from .board_spec import BoardSpec, TORUS9, TORUS9_RULES
 from .arena_contract import SearchSettings
 from .neural import model_hash
@@ -686,9 +687,10 @@ class Torus9SelfPlayPosition:
                 raise ValueError("Position differs from the rule-state trace")
             state = rule_state
             context = state.context()
-        elif rule_state is not None and board != TORUS9:
+        elif rule_state is not None:
             state = rule_state
-            if self.state != {"trace_prefix": self.ply - 1} and self.state != torus9_state_identity(state, board=board):
+            compact = board != TORUS9 and self.state == {"trace_prefix": self.ply - 1}
+            if not compact and self.state != torus9_state_identity(state, board=board):
                 raise ValueError("Board position differs from the trace")
             context = prepare_legal_actions(state)
         else:
@@ -739,7 +741,11 @@ class Torus9SelfPlayGameRecord:
     formal_area: tuple[int, ...] | None = None
 
     def validate(self, *, board: BoardSpec = TORUS9):
-        if board not in (TORUS9, TORUS9_RULES) and (self.referee is not None or self.profile_fingerprint != board.target_fingerprint()):
+        local = self.referee == golden2.referee_contract(board.komi) and board != TORUS9_RULES
+        if local and self.profile_fingerprint != board.target_fingerprint(self.referee):
+            raise ValueError("Golden-2 profile mismatch")
+        if (not local and board not in (TORUS9, TORUS9_RULES)
+                and (self.referee is not None or self.profile_fingerprint != board.target_fingerprint())):
             raise ValueError("Self-play board or referee mismatch")
         if self.profile_id != profile_id_for(board) or self.selfplay_contract_id != search_id_for(board):
             raise ValueError("Torus 9×9 self-play contract identity drift")
@@ -752,14 +758,21 @@ class Torus9SelfPlayGameRecord:
         if board == TORUS9_RULES:
             from .torus9_rules import validate_record
             return validate_record(self)
-        if board != TORUS9:
+        if local or board != TORUS9:
             state = torus9_state_from_identity(self.start_state, expected_komi=board.komi, board=board)
+            if local and (state != initial_state(topology=board.graph, komi=board.komi)
+                          or len(self.positions) != len(self.final_action_trace)):
+                raise ValueError("Golden-2 requires the complete self-play trace")
             for ply, (position, action) in enumerate(zip(self.positions, self.final_action_trace), 1):
                 if position.ply != ply or position.selected_action != action:
                     raise ValueError("Board action differs from the trace")
                 position.validate(expected_model_hash=self.model_hash, board=board, rule_state=state)
                 state = apply_action(state, action).after
-            if self.formal_area is not None:
+            if local and self.formal_result is not None:
+                exact = golden2.score_terminal(state)
+                if self.formal_area != exact.ownership or self.formal_result != exact.winner:
+                    raise ValueError("Golden-2 result differs from the trace")
+            elif self.formal_area is not None:
                 raise ValueError("Unexpected external area for Golden board")
             return state
         if self.referee is not None:

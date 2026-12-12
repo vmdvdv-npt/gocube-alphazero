@@ -56,6 +56,7 @@ from gocube_golden.torus9_contract import (
 from tools.arena_engine import ArenaExecutionConfig, CheckpointIdentity
 from tools.arena_inference import infer_policy_wdl_batch
 from tools.arena_profiles import daoqi_referee
+from gocube_golden import golden2
 from tools.arena_daoqi import DaoqiPlayer
 from tools.arena_worker import (
     CooperativeArenaCallbacks,
@@ -124,6 +125,10 @@ def _finish_game(game: _WorkerGame, *, referee: str = "golden") -> dict[str, obj
             game.technical = "NO_RESULT"
         else:
             score, formal = final.score, final.score.winner
+    elif referee == golden2.ID and game.technical is None:
+        actions = [*task["trace"], *(step["action"] for step in game.trace)]
+        score = golden2.score_game(state, actions)
+        formal = score.winner
     elif referee == "daoqi" and game.technical is None:
         actions = [*task["trace"], *(step["action"] for step in game.trace)]
         try:
@@ -164,7 +169,9 @@ def _finish_game(game: _WorkerGame, *, referee: str = "golden") -> dict[str, obj
     }
     if referee in rule_play.MODES:
         row.update(rules_profile=task["rules_profile"], white_bonus=state.white_bonus)
-    if referee == "daoqi" or referee in rule_play.MODES:
+    if referee == golden2.ID:
+        row["rules_fingerprint"] = golden2.rules_fingerprint(state.topology, state.komi)
+    if referee != "golden":
         row["referee"] = task["referee"]
         if score is not None:
             row["formal_area"] = list(score.ownership)
@@ -332,7 +339,7 @@ class Torus9ArenaProfile:
             self.observation_shape = (5 if self._five_channel else 6, self.topology.point_count)
 
     def _configure_referee(self, referee: str) -> None:
-        if referee not in ("golden", "daoqi", *rule_play.MODES):
+        if referee not in ("golden", golden2.ID, "daoqi", *rule_play.MODES):
             raise ValueError(f"Unsupported Torus9 referee: {referee!r}")
         self.wdl_only = "utility=wdl" in self.profile_id.split("|")
         self.referee = referee
@@ -525,12 +532,14 @@ class Torus9ArenaProfile:
                     self.komi, self.topology, reference.options.installation / "KataGo"
                 )
             referee_task = {"daoqi_oracle": str(oracle), "referee": referee}
+        elif self.referee == golden2.ID:
+            referee_task = {"referee": golden2.referee_contract(self.komi)}
         tasks: list[dict[str, object]] = []
         for pair_index, row in enumerate(starts):
             if self.referee in rule_play.MODES:
                 ordinal = pair_indices[pair_index] if pair_indices is not None else pair_index + offset_pairs
                 referee_task["rules_profile"] = rule_play.arena_profile(self.referee, int(ordinal))
-            if referee_task and not isinstance(reference, DaoqiPlayer):
+            if referee_task and self.topology == TORUS_9X9 and not isinstance(reference, DaoqiPlayer):
                 state = torus9_state_from_identity(row["state"], expected_komi=self.komi)
                 daoqi_referee.validate_start_history(state, row["trace"])
             pair_id = str(row.get("pair_id") or f"{comparison}--{row['start_id']}")
@@ -579,7 +588,9 @@ class Torus9ArenaProfile:
         search_adapter = (daoqi_referee.DaoqiSearchAdapter(daoqi_referee.installed_oracle())
                           if self.referee == "daoqi" else GoldenSearchAdapter())
 
-        if self.referee in rule_play.MODES:
+        if self.referee == golden2.ID:
+            search_adapter = golden2.Golden2SearchAdapter()
+        elif self.referee in rule_play.MODES:
             search_adapter = rule_play.RuleSearchAdapter(daoqi_referee.installed_oracle(), wdl_only=self.wdl_only)
 
         def apply_action_result(game: _WorkerGame, action: int | str, visits: int | None = None, simulations=None) -> bool:
@@ -802,6 +813,12 @@ class Torus9ArenaProfile:
                 if subset:
                     summary["by_rules"][key] = summarize_torus9_arena(
                         subset, candidate_label=candidate_label, reference_label=reference_label, pairs=len(subset) // 2)
+        elif self.referee == golden2.ID:
+            referee = golden2.referee_contract(self.komi)
+            fingerprint = golden2.rules_fingerprint(self.topology, self.komi)
+            if any(row.get("referee") != referee or row.get("rules_fingerprint") != fingerprint for row in records):
+                raise ValueError("Golden-2 Arena referee mismatch")
+            summary.update(referee=referee, rules_fingerprint=fingerprint, historical_golden_elo=False)
         elif self.referee == "daoqi":
             referee = records[0]["referee"]
             if any(row.get("referee") != referee for row in records):
@@ -838,6 +855,9 @@ class Torus9ArenaProfile:
                if self.referee in rule_play.MODES else {}),
             "input_channels": self.observation_shape[0],
             "komi_observation_channel": self.observation_shape[0] == 6,
+            **({"referee": golden2.referee_contract(self.komi),
+                "rules_fingerprint": golden2.rules_fingerprint(self.topology, self.komi)}
+               if self.referee == golden2.ID else {}),
             **({"referee": self._daoqi_contract,
                 "rules_fingerprint": self._daoqi_contract["rules_fingerprint"]} if self._daoqi_contract else {}),
         }

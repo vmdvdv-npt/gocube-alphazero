@@ -17,6 +17,7 @@ from tools.arena_daoqi import DaoqiOptions, DaoqiPlayer
 from tools.arena_profiles import LARGE_TORI, arena_move_limit
 from tools.arena_profiles.torus9 import _load_frozen_starts
 
+from .. import golden2
 from ..artifact_graph import CheckpointNode, EffectiveConfig
 from ..artifact_resolver import ArtifactResolver
 from ..provenance import file_sha256
@@ -24,7 +25,7 @@ from ..torus9_pcr import resolve_search_mode
 from ..torus9_m137_5ch import (
     RULES_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_IDS, SIZE_ARCHITECTURE_ID,
 )
-from ..board_spec import TORUS9_RULES
+from ..board_spec import TORUS9, TORUS9_RULES
 from ..torus9_rules import MODES, contract as rule_contract
 from ..torus9_five_channel_training import SCHEMA as DRIVER, validate_config
 from .board_mix import BOARDS, BoardMix
@@ -218,16 +219,16 @@ def _arena_runs(value, *, defaults, legacy_referee=False):
         size = _board_size(item.get("board_size", defaults.get("board_size", 9)))
         if external is not None and ("board_size" in item or "board_size" in defaults):
             raise ValueError("External Daoqi uses external_player settings, not Arena board_size")
-        if size != 9 and referee != "golden":
-            raise ValueError("Large-board Arena requires referee=golden")
+        if size != 9 and referee not in ("golden", "golden-2"):
+            raise ValueError("Large-board Arena requires referee=golden or golden-2")
         if external is not None and referee != "daoqi":
             raise ValueError("External Daoqi comparisons require referee=daoqi")
         if "utility" in item and (item["utility"] != "wdl" or referee not in MODES):
             raise ValueError("utility=wdl requires a chinese, japanese or mixed Arena")
-        if legacy_referee and referee in MODES:
+        if legacy_referee and referee in (*MODES, "golden-2"):
             raise ValueError("Rule-conditioned Arena requires a new job")
-        if referee not in ("golden", "daoqi", *MODES):
-            raise ValueError(f"arenas[{index}].referee must be golden, daoqi, chinese, japanese or mixed")
+        if referee not in ("golden", "golden-2", "daoqi", *MODES):
+            raise ValueError(f"arenas[{index}].referee must be golden, golden-2, daoqi, chinese, japanese or mixed")
         normalized.append(
             {
                 "id": arena_id,
@@ -307,7 +308,7 @@ def parse_job(value, *, legacy_referee=False):
 
     self_play = None
     if 'self_play' in raw:
-        self_play = _object(raw['self_play'], {'search_mode', 'pcr', 'master_seed', 'tree_reuse', 'rules', 'board_mix'}, 'self_play')
+        self_play = _object(raw['self_play'], {'search_mode', 'pcr', 'master_seed', 'tree_reuse', 'rules', 'board_mix', 'referee'}, 'self_play')
         if 'rules' in self_play and (legacy_referee or self_play['rules'] not in MODES):
             raise ValueError('self_play.rules requires chinese, japanese or mixed on the current Daoqi runtime')
         if 'tree_reuse' in self_play:
@@ -449,6 +450,10 @@ def parse_job(value, *, legacy_referee=False):
 
     parent = raw.get("parent")
     training_requested = training["iterations"] != 0
+    if self_play and "referee" in self_play:
+        if (legacy_referee or self_play["referee"] != "golden-2" or "rules" in self_play
+                or not training_requested or normalized_tests or winner_selection or "replay_budget" in raw):
+            raise ValueError("self_play.referee requires golden-2 and ordinary online training without rules or A/B")
     if self_play and "board_mix" in self_play:
         if (legacy_referee or not training_requested or normalized_tests or winner_selection
                 or "replay_budget" in raw or "rules" in self_play):
@@ -742,15 +747,26 @@ def _effective(base, training, arena, self_play=None, offline=None, *, daoqi):
     if offline is not None:
         cfg["extensions"]["offline_ab_replay"] = offline
     mode = (self_play or {}).get("rules")
+    local_referee = golden2.referee_contract(1.5) if (self_play or {}).get("referee") == golden2.ID else None
+    if local_referee:
+        if offline is not None or not daoqi or mode or cfg["compatibility"].get("input_channels") != 5:
+            raise ValueError("Golden-2 requires online 5CH training")
+        cfg["self_play"]["referee"] = cfg["arena"]["referee"] = local_referee
+        cfg["compatibility"]["target_fingerprint"] = TORUS9.target_fingerprint(local_referee)
+        for field in ("initial_replay_buckets", "validation_buckets"):
+            cfg["extensions"].pop(field, None)
     if "board_mix" in cfg["self_play"]:
         if (offline is not None or cfg["compatibility"].get("architecture_id") not in SCRATCH_ARCHITECTURE_IDS
                 or "board_mix" not in (self_play or {})):
             raise ValueError("board_mix requires an explicit mix and online 5CH scratch parent")
-        mix = BoardMix.parse(self_play["board_mix"], training["games_per_iteration"], training["updates_per_iteration"])
+        mix = BoardMix.parse(self_play["board_mix"], training["games_per_iteration"], training["updates_per_iteration"],
+                             referee=local_referee)
         if "board_mix" in base["self_play"] and set(base["self_play"]["board_mix"]) != set(mix.games):
             raise ValueError("Changing the set of board_mix sizes requires a fresh scratch parent")
         if "board_mix" not in base["self_play"] and "scratch_parent" not in cfg["extensions"]:
             raise ValueError("Start board_mix from a trained offline scratch checkpoint or a V3 S0")
+        if "board_mix" in base["self_play"] and base["replay"]["board_targets"] != mix.targets:
+            raise ValueError("Changing board_mix referee requires a fresh scratch parent")
         cfg["replay"]["board_targets"] = mix.targets
     elif mode is not None:
         if (offline is not None or not daoqi or cfg["compatibility"].get("architecture_id")
@@ -765,7 +781,12 @@ def _effective(base, training, arena, self_play=None, offline=None, *, daoqi):
             cfg["extensions"].pop(field, None)
     elif cfg["compatibility"].get("architecture_id") == RULES_ARCHITECTURE_ID:
         raise ValueError("Rule-conditioned parent requires explicit self_play.rules")
+    elif local_referee:
+        if base["self_play"].get("referee") not in (None, local_referee):
+            raise ValueError("Incompatible parent referee for Golden-2")
     elif daoqi and offline is None:
+        if base["self_play"].get("referee") == golden2.referee_contract(1.5):
+            raise ValueError("Continue Golden-2 with explicit self_play.referee")
         from tools.arena_profiles.daoqi_referee import referee_contract
         from ..torus9_adaptation import target_fingerprint
         referee = referee_contract(1.5)
@@ -823,7 +844,7 @@ def _arena_profile(arena, *, daoqi=False, rules=None):
         f"|cpuct=1.25|fpu=0|watchdog={arena_move_limit(size)}"
         + ("" if rules in MODES else "|5ch")
         + ("|tree_reuse=true" if arena.get("tree_reuse", False) else "")
-        + (f"|referee={rules}" if rules in MODES else "|referee=daoqi" if daoqi else "")
+        + (f"|referee={rules}" if rules in (*MODES, "golden-2") else "|referee=daoqi" if daoqi else "")
     )
 
 
@@ -871,7 +892,7 @@ def _arena_step(job, item, candidate, reference, previous, *, daoqi, execution_c
         config.update(startset)
         config["workload"].update(workload)
         config["arena_config"].update(item["execution"], strict_production=False)
-    if arena["board_size"] != 9 or use_daoqi or item.get("referee") in MODES:
+    if arena["board_size"] != 9 or use_daoqi or item.get("referee") in (*MODES, "golden-2"):
         # The new Arena implementation can use older checkpoints without moving
         # either checkpoint owner's immutable execution pin.
         config["execution_code_commit"] = execution_commit or resolve_execution_commit(Path(__file__).resolve().parents[2], "HEAD")
@@ -1032,7 +1053,8 @@ def compile_job(value, *, runs_root=None, resolver=None, default_daoqi=True, exe
                 "arena_reference_gap": arena["every_iterations"],
                 "arena_reference_parent": arena.get("compare_to_parent", False),
                 "arena_config": _arena_execution(arena),
-                "arena_profile": _arena_profile(arena, daoqi=default_daoqi and not mixed_boards, rules=job.get("self_play", {}).get("rules")),
+                "arena_profile": _arena_profile(arena, daoqi=default_daoqi and not mixed_boards,
+                                                rules=job.get("self_play", {}).get("rules") or job.get("self_play", {}).get("referee")),
                 "arena_master_seed": ARENA_RUN_MASTER_SEED,
                 "arena_workload": {
                     "mode": "diagnostic-only",
@@ -1138,6 +1160,8 @@ def compile_job(value, *, runs_root=None, resolver=None, default_daoqi=True, exe
         item = {'id': 'final', **job['final_arena']}
         reference = (parent if item['reference'] == job['parent']
                      else resolve_checkpoint(item['reference'], resolver=resolver))
+        if 'referee' in job.get('self_play', {}):
+            item['referee'] = job['self_play']['referee']
         if 'rules' in job.get('self_play', {}):
             item['referee'] = job['self_play']['rules']
         _require_five_channel_checkpoint(reference, 'Final Arena reference', rules=item.get('referee'), board_size=item.get('board_size', 9))
