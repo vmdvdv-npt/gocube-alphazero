@@ -257,3 +257,46 @@ class RegisteredTraining:
                 print(json.dumps(state, sort_keys=True), file=sys.stderr, flush=True)
                 next_report = time.monotonic() + 5
             time.sleep(0.25)
+
+
+def arena_series_control(payload, runs_root, *, request_stop=False):
+    """Observe a registered series or request a stop before its next match."""
+    from .workflow import arena_boundary_lock, pending_arena_stop
+
+    job = parse_job(payload)
+    if "arena_series" not in job:
+        raise ValueError("stop-after-arena requires an arena_series job")
+    base = Path(runs_root).resolve() / job["topology"] / "orchestration"
+    plan = base / "jobs" / job["run_id"]
+    root = base / "workflows" / job["run_id"]
+    if _read(plan / "parameters.json") != job:
+        raise ValueError("parameters differ from registered job")
+    spec = WorkflowSpec.from_dict(_read(plan / "resolved.json")["workflow"])
+    if spec.workflow_id != job["run_id"] or spec.topology != job["topology"]:
+        raise ValueError("registered arena series identity mismatch")
+    if _read(root / "state.json").get("arena_stop_protocol") != 1:
+        raise ValueError("this pinned workflow does not support stop-after-arena")
+    with arena_boundary_lock(root):
+        state = _read(root / "state.json")
+        if state["spec_fingerprint"] != spec.fingerprint:
+            raise ValueError("registered arena series spec mismatch")
+        busy = workflow_busy(root)
+        steps = state["steps"]
+        arenas = spec.steps[::2]
+        started = [i for i, step in enumerate(arenas) if steps[step.step_id]["attempts"]]
+        index = started[-1] if started else None
+        request = pending_arena_stop(root, state)
+        if request_stop and state["state"] not in {"SOFT_STOPPED", "COMPLETED"}:
+            if state["state"] != "RUNNING" or not busy or index is None:
+                raise ValueError("stop-after-arena requires an active series controller")
+            if request is None and index + 1 < len(arenas):
+                request = {"spec_fingerprint": spec.fingerprint,
+                           "winner": spec.steps[index * 2 + 1].step_id,
+                           "before": arenas[index + 1].step_id}
+                atomic_write_json(root / "runtime" / "stop-after-arena.json", request, strict=True)
+        return {"workflow_id": spec.workflow_id, "state": state["state"],
+                "controller_active": busy, "stop_requested": request is not None,
+                "last_started": arenas[index].step_id if index is not None else None,
+                "last_arena": index == len(arenas) - 1,
+                "completed_comparisons": sum(steps[s.step_id]["status"] == "COMPLETED"
+                                             for s in spec.steps[1::2])}

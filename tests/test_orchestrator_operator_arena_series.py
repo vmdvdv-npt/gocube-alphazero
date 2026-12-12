@@ -83,3 +83,71 @@ def test_series_runs_order_and_stops_on_invalid(monkeypatch, tmp_path):
     state = WorkflowRunner(WorkflowSpec.from_dict(plan["workflow"]), root=tmp_path / "invalid", handlers={"arena": invalid}).run()
     assert state["state"] != "COMPLETED"
     assert len(seen) == 1
+
+
+def test_series_operator_stop_commits_winner_and_resumes_once(monkeypatch, tmp_path, capsys):
+    import json
+    from gocube_golden.orchestrator_v2 import production_entrypoint as entry
+    from gocube_golden.orchestrator_v2.operator_pause import arena_series_control
+    from gocube_golden.orchestrator_v2.workflow import WorkflowSpec
+
+    nodes = {f"lineage/S{i}": node(f"S{i}", i) for i in range(1, 5)}
+    monkeypatch.setattr(job, "resolve_checkpoint", lambda selector, *, resolver: nodes[selector])
+    plan = job.compile_job(params(), resolver=SimpleNamespace(), execution_commit="a" * 40)
+    base = tmp_path / "torus9" / "orchestration"
+    folder = base / "jobs" / "series"
+    folder.mkdir(parents=True)
+    parameters = folder / "parameters.json"
+    from gocube_golden.provenance import canonical_json
+    from gocube_golden.notifications import telegram
+    from gocube_golden.orchestrator_v2.immutable_runtime import ImmutableRuntimeManager
+    parameters.write_text(canonical_json(job.parse_job(params())) + "\n")
+    (folder / "resolved.json").write_text(canonical_json(plan) + "\n")
+    (folder / "execution-commit.json").write_text(canonical_json({"commit": "a" * 40}) + "\n")
+    monkeypatch.setattr(telegram, "load_config", lambda: ("mock", "mock"))
+    monkeypatch.setattr(entry, "_require_committed_job_code", lambda: None)
+    monkeypatch.setattr(ImmutableRuntimeManager, "ensure", lambda _, commit: commit)
+    monkeypatch.setattr(entry, "_launch_durable_workflow_controller",
+                        lambda path, **kw: {"runtime": kw["runtime"]})
+    root = base / "workflows" / "series"
+    seen = []
+
+    def command(name):
+        assert entry.main([name, str(parameters), "--runs-root", str(tmp_path)]) == 0
+        return json.loads(capsys.readouterr().out)
+
+    def arena(config, **kwargs):
+        seen.append((config["candidate_label"], config["reference_label"]))
+        if len(seen) == 1:
+            assert command("stop-after-arena")["stop_requested"]
+            assert command("stop-after-arena")["last_started"] == "arena-1"
+        elif len(seen) == 2:
+            assert not command("status")["stop_requested"]
+        else:
+            assert command("stop-after-arena")["last_arena"]
+        return {"candidate_checkpoint": config["candidate_checkpoint"], "reference_checkpoint": config["reference_checkpoint"],
+                "validity": "VALID", "metrics": {"candidate_wins": 400, "reference_wins": 368,
+                "draws": 0, "valid_games": 768}, "summary": {"technical_games": 0}}
+
+    def run():
+        return WorkflowRunner(WorkflowSpec.from_dict(plan["workflow"]), root=root, handlers={"arena": arena}).run()
+
+    stopped = run()
+    assert stopped["state"] == "SOFT_STOPPED"
+    assert stopped["steps"]["winner-1"]["outputs"]["selected"]["checkpoint_id"] == "S3"
+    assert stopped["steps"]["arena-2"]["attempts"] == 0
+    assert command("status")["controller_active"] is False
+    assert command("stop-after-arena")["state"] == "SOFT_STOPPED"
+    assert command("resume")["runtime"] == "a" * 40
+    assert run()["state"] == "COMPLETED"
+    assert seen == [("S3", "S4"), ("S2", "S3"), ("S1", "S2")]
+    assert command("status")["completed_comparisons"] == 3
+    wrong = params()
+    wrong["arena_series"]["games"] = 64
+    with pytest.raises(ValueError, match="parameters differ"):
+        arena_series_control(wrong, tmp_path, request_stop=True)
+    legacy = json.loads((root / "state.json").read_text())
+    del legacy["arena_stop_protocol"]
+    (root / "state.json").write_text(json.dumps(legacy))
+    with pytest.raises(ValueError, match="pinned workflow"):
+        arena_series_control(params(), tmp_path, request_stop=True)

@@ -1304,7 +1304,9 @@ def launch_operator_job(payload: Mapping[str, object], *, runs_root: str | Path 
         return {"state": "VALIDATED", "operator_guide": guide, "telegram_configured": configured,
                 "parameters": normalized, "resolved": resolved}
     pause_paths = PausePaths(root / normalized["topology"] / ACTIVE / normalized["run_id"])
-    if not configured and not (pin_path.is_file() and (resume_only or pause_paths.request.is_file())):
+    recovering_training = ("arena_series" not in normalized and pin_path.is_file()
+                           and (resume_only or pause_paths.request.is_file()))
+    if not configured and not recovering_training:
         raise ValueError("Telegram is not configured. Configure the standard telegram.env before launching; "
                          "operator jobs cannot disable lifecycle notifications.")
     _require_file_backed_entrypoint()
@@ -1330,7 +1332,12 @@ def launch_operator_job(payload: Mapping[str, object], *, runs_root: str | Path 
         new_registration = not pin_path.exists()
         if pin_path.exists():
             commit = str(load_v2_config(pin_path)["commit"])
-        if resume_only:
+        if resume_only and "arena_series" in normalized:
+            from .operator_pause import arena_series_control
+            status = arena_series_control(payload, root)
+            if status["controller_active"] or status["state"] != "SOFT_STOPPED":
+                raise ValueError("resume requires an idle SOFT_STOPPED arena series")
+        elif resume_only:
             from .operator_pause import RegisteredTraining
             existing = RegisteredTraining(payload, root).authorize_resume()
             if existing is not None:
@@ -1587,8 +1594,8 @@ def main(argv: list[str] | None = None) -> int:
     job.add_argument("--check", action="store_true", help="validate and show the resolved plan without writes or computation")
     job.add_argument("--recover-runtime", action="store_true", help="repair the pinned Git runtime of an interrupted generation")
     job.set_defaults(kind="job")
-    for name in ("pause", "resume", "status", "stop"):
-        control = subparsers.add_parser(name, help=f"{name} a registered training job")
+    for name in ("pause", "resume", "status", "stop", "stop-after-arena"):
+        control = subparsers.add_parser(name, help=f"{name} a registered operator job")
         control.add_argument("config", type=Path)
         control.add_argument("--runs-root", type=Path, default=RUNS_ROOT)
         control.set_defaults(kind=name)
@@ -1697,6 +1704,9 @@ def main(argv: list[str] | None = None) -> int:
                                          run_id="b64-perf-audit", code_identity=_entrypoint_code_identity()):
                 subprocess.run([sys.executable, "-m", "gocube_golden.b64_perf_audit", str(args.config.resolve())], check=True)
         result = {"output": payload["output"]}
+    elif args.kind == "stop-after-arena" or (args.kind == "status" and "arena_series" in payload):
+        from .operator_pause import arena_series_control
+        result = arena_series_control(payload, args.runs_root, request_stop=args.kind == "stop-after-arena")
     elif args.kind in {"pause", "status", "stop"}:
         from .operator_pause import RegisteredTraining
         control = RegisteredTraining(payload, args.runs_root)
