@@ -999,7 +999,7 @@ Policy Surprise weight. This provenance does not change either sampler or Adam.
 маркера ломают contract test и блокируют новый запуск. Старые job продолжают
 исполняться на своём прежнем commit; новую инструкцию читайте вместе с этим pin.
 
-<!-- reviewed-interface-sha256: 22c0635cd57c08f4bd10b7d14cbb4c7fe15c81c011980898939f53661e97bb46 -->
+<!-- reviewed-interface-sha256: 0829347ad45b89594e8397aae3cbbbe3cbca7ba89139a3deca11c221218003f4 -->
 
 ## B64 bounded performance audit
 
@@ -1311,7 +1311,15 @@ must share this exclusion set and start from the pre-fresh parent. Never label
 existing models that trained on these games as holdout models. Freeze the
 confirmation split and short budget before running that second job.
 
-### Zero-shot M313 на Torus16
+### Zero-shot M313 и S118000 на Torus16
+
+Для S118000 (ScratchGraphNet 16×128) используйте сначала
+`configs/operator/torus16-s118000-vs-daoqi-diagnostic.json` (16 партий),
+затем `configs/operator/torus16-s118000-vs-daoqi-main.json` (64 партии).
+Допускаются только два исходных SHA256. При переносе меняется геометрия
+доски, все обученные параметры сохраняются. Средняя разница очков
+со стороны кандидата записана в `mean_margin_candidate`. Для M313
+также сохраняется `mean_margin_m313`.
 
 Для отдельной Arena с исходным M313 используйте последовательно
 `configs/operator/torus16-m313-vs-daoqi-diagnostic.json` и
@@ -1319,7 +1327,7 @@ confirmation split and short budget before running that second job.
 сначала выполните `job --check` для каждого запуска. После диагностики
 проверьте отсутствие технических результатов, бюджеты и FP32.
 Поле `external_player.board_size` по умолчанию равно 9. Значение 16
-выбирает только исследовательскую Arena M313, без обучения, tree reuse
+выбирает только исследовательскую Arena M313 или S118000, без обучения, tree reuse
 и внешнего startset. Контракт фиксирует 64/64, коми 1,5, предел 3160
 ходов с префиксом, судью Daoqi и пересчёт Golden. Селектор и разрешение
 на чтение checkpoint относятся к Torus9. Партии и результаты находятся

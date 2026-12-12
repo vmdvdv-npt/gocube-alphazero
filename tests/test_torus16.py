@@ -9,7 +9,7 @@ from gocube_golden.rules import (
 from gocube_golden.search_adapter import GoldenSearchAdapter
 from gocube_golden.state import PASS, initial_state
 from gocube_golden.topology import TORUS_16X16
-from gocube_golden.torus9_m137_5ch import Torus9M137FiveChannelGraphNet
+from gocube_golden.torus9_m137_5ch import ScratchGraphNet, Torus9M137FiveChannelGraphNet
 from tools.arena_daoqi import analysis_query, selected_action
 from tools.arena_profiles import get_profile
 from tools.arena_profiles.torus16 import TransferredNet, starts
@@ -64,9 +64,10 @@ def test_coordinates_and_full_history():
         assert selected_action(reply, query) == (point, 64)
 
 
+@pytest.mark.parametrize("scratch", [False, True])
 @torch.no_grad()
-def test_transfer_symmetries_and_source_inference():
-    source = Torus9M137FiveChannelGraphNet().eval()
+def test_transfer_symmetries_and_source_inference(scratch):
+    source = (ScratchGraphNet(hidden=128, blocks=16) if scratch else Torus9M137FiveChannelGraphNet()).eval()
     old = torch.randn(1, 5, 81)
     before = source(old)
     model = TransferredNet.transfer(source)
