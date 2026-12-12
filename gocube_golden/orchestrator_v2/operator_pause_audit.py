@@ -222,7 +222,9 @@ def run_stage(output, stage):
     cfg = EffectiveConfig.from_dict(request["config"])
     referee = request["config"]["self_play"].get("referee")
     referee_options = {}
-    if referee is not None:
+    if (referee or {}).get("id") == "golden-2":
+        referee_options = {"referee": referee}
+    elif referee is not None:
         from tools.arena_profiles.daoqi_referee import prepare_oracle
         oracle, actual = prepare_oracle(cfg.self_play["komi"])
         if any(actual.get(key) != value for key, value in referee.items()):

@@ -20,6 +20,7 @@ import threading
 import time
 
 import torch
+from . import golden2
 from .ordinary_adam import OrdinaryAdam
 from .board_spec import BoardSpec, TORUS9, TORUS9_RULES
 from .model_factory import load_model, model_metadata, shared_board_model, transfer_model
@@ -61,7 +62,7 @@ class OrdinaryTrainer(AdaptationTrainer):
             raise ValueError('Parent checkpoint is not training ready')
         if meta.get('referee') is not None and self.model.board != TORUS9_RULES:
             from tools.arena_profiles.daoqi_referee import referee_contract
-            if meta['referee'] != referee_contract(TORUS9.komi):
+            if meta['referee'] not in (referee_contract(TORUS9.komi), golden2.referee_contract(self.model.board.komi)):
                 raise ValueError('Ordinary 5CH referee mismatch')
         scratch = isinstance(self.model, ScratchGraphNet)
         if transfer_to is not None:
@@ -412,7 +413,7 @@ def load_replay(buckets, *, split, contract=None, board=TORUS9, mix=None):
                 if key not in mix.games:
                     raise ValueError("Unexpected board in mixed replay")
                 board = BOARDS[key]
-                contract = board.target_fingerprint()
+                contract = mix.targets[key]
             elif 'board_size' in ref:
                 raise ValueError("Mixed replay requires board_mix")
             raw = read_replay_shard(ref['path'], ref['sha'], contract=contract)
@@ -436,13 +437,16 @@ def board_mix(config):
         if "board_targets" in config.replay:
             raise ValueError("Missing board_mix")
         return None
+    referee = config.to_dict()["self_play"].get("referee")
+    if referee not in (None, golden2.referee_contract(TORUS9.komi)):
+        raise ValueError("Unsupported board_mix referee")
     mix = BoardMix.parse(config.self_play["board_mix"], config.self_play["games_per_iteration"],
-                         config.training["optimizer_steps_per_iteration"])
+                         config.training["optimizer_steps_per_iteration"], referee=referee)
     if (config.topology != TORUS9.name or config.compatibility.get("architecture_id") not in SCRATCH_ARCHITECTURE_IDS
-            or config.compatibility.get("target_fingerprint") != FINGERPRINT
+            or config.compatibility.get("target_fingerprint") != TORUS9.target_fingerprint(referee)
             or config.compatibility.get("input_channels") != 5 or config.self_play["komi"] != TORUS9.komi
             or config.replay.get("board_targets") != mix.targets
-            or "referee" in config.self_play or "referee" in config.arena or "rules" in config.self_play
+            or config.arena.get("referee") != referee or "rules" in config.self_play
             or config.extensions.get("offline_ab_replay") or config.extensions.get("replay_budget")):
         raise ValueError("board_mix requires online Golden 5CH scratch training and matching targets")
     return mix
@@ -492,8 +496,9 @@ def validate_config(config):
             or config.replay.get('cap') is not None
             or tuple(config.compatibility.get('observation_shape', board.observation_shape)) != board.observation_shape):
         raise ValueError('Ordinary training requires a matching topology, komi, observation and uncapped replay')
-    if board not in (TORUS9, TORUS9_RULES) and (config.compatibility.get('target_fingerprint') != board.target_fingerprint()
-                            or config.extensions.get('offline_ab_replay') or config.extensions.get('replay_budget')):
+    if board not in (TORUS9, TORUS9_RULES) and (
+            config.compatibility.get('target_fingerprint') != board.target_fingerprint(config.to_dict()['self_play'].get('referee'))
+            or config.extensions.get('offline_ab_replay') or config.extensions.get('replay_budget')):
         raise ValueError('Expected board-specific targets and fresh self-play')
     if board == TORUS9_RULES:
         from .torus9_rules import contract
@@ -508,6 +513,13 @@ def validate_config(config):
             raise ValueError('Rule conditioning requires matching online self-play, targets and Arena')
     elif 'rules' in config.self_play:
         raise ValueError('Rule selection requires a rule-conditioned board')
+    elif config.self_play.get('referee') == golden2.referee_contract(board.komi):
+        referee = golden2.referee_contract(board.komi)
+        if (config.arena.get('referee') != referee
+                or config.compatibility.get('target_fingerprint') != board.target_fingerprint(referee)
+                or config.extensions.get('offline_ab_replay') or config.extensions.get('replay_budget')
+                or config.self_play['games_per_iteration'] < 2):
+            raise ValueError('Golden-2 requires matching online self-play, targets and Arena')
     elif 'referee' in config.self_play:
         from tools.arena_profiles.daoqi_referee import referee_contract
         referee = referee_contract(1.5)
@@ -681,6 +693,8 @@ def run_generation(resolved):
     if board == TORUS9_RULES:
         from .torus9_rules import prepare
         referee_options = {'referee': referee, 'daoqi_oracle': prepare(referee['mode'])}
+    elif referee == golden2.referee_contract(board.komi):
+        referee_options = {'referee': referee}
     elif referee is not None:
         from tools.arena_profiles.daoqi_referee import prepare_oracle
         oracle, actual = prepare_oracle(cfg.self_play['komi'])
@@ -729,7 +743,7 @@ def run_generation(resolved):
         compatible = parent_contract == contract and raw_parent['metadata'].get('referee') == referee
         if not compatible and (parent.ref.lineage_id == root.name
                                or (board != TORUS9_RULES and parent_contract != FINGERPRINT)):
-            raise ValueError('Incompatible Daoqi parent replay contract')
+            raise ValueError('Incompatible Daoqi or Golden-2 parent replay contract')
         buckets = raw_parent['replay_buckets'] if compatible else []
         validation_buckets = raw_parent['validation_buckets'] if compatible else []
     elif parent_contract != contract:

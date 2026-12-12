@@ -11,6 +11,7 @@ import math
 import time
 from typing import Any, Mapping, MutableMapping, Sequence
 
+from . import golden2
 from .neural import model_hash
 from .execution_reference import (
     assess_legion_torus9_selfplay_execution,
@@ -181,6 +182,8 @@ class _Torus9CooperativeGame:
         if self.context.board == TORUS9_RULES:
             from .torus9_rules import RuleSearchAdapter
             return RuleSearchAdapter(self.context.daoqi_oracle)
+        if (self.context.referee or {}).get("id") == golden2.ID:
+            return golden2.Golden2SearchAdapter()
         if self.context.daoqi_oracle is not None:
             from tools.arena_profiles.daoqi_referee import DaoqiSearchAdapter
             return DaoqiSearchAdapter(self.context.daoqi_oracle)
@@ -246,6 +249,9 @@ class _Torus9CooperativeGame:
                         else:
                             self.formal = self.state.score.winner
                             self.formal_area = self.state.score.ownership
+                    elif (self.context.referee or {}).get("id") == golden2.ID:
+                        exact = golden2.score_terminal(self.state)
+                        self.formal, self.formal_area = exact.winner, exact.ownership
                     elif self.context.daoqi_oracle is None:
                         self.formal = _t9.result_from_terminal(self.state).winner.value
                     else:

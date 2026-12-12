@@ -112,4 +112,5 @@ assert score.winner == "WHITE" and score.margin_black == -1.5
 `SequentialPUCT` через `adapter`. Для разных судей используйте отдельные
 деревья поиска. Состояния и легальность остаются общими с Golden.
 Идентификатор судьи `golden-2` и отпечаток правил результата отделяют его
-от исторического подсчёта. Выбор судьи в заданиях V2 остаётся прежним.
+от исторического подсчёта. В [заданиях V2](orchestrator-v2/ORCHESTRATOR_V2_LAUNCH_GUIDE.md#golden-2-в-self-play-replay-и-arena)
+задайте `"referee": "golden-2"` внутри `self_play` или элемента `arenas`.

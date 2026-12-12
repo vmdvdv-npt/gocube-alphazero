@@ -53,8 +53,11 @@ def match(size):
          "mcts_simulations": 2, "games": 2, "small_diagnostic": True, "tree_reuse": True}]}
 
 
-@pytest.mark.parametrize("size", [13, 16, 19])
-def test_operator_to_cpu_worker_and_result(tmp_path, size, monkeypatch):
+@pytest.mark.parametrize("size,referee", [
+    (13, "golden"), (16, "golden"), (19, "golden"),
+    (9, "golden-2"), (13, "golden-2"), (16, "golden-2"), (19, "golden-2"),
+])
+def test_operator_to_cpu_worker_and_result(tmp_path, size, monkeypatch, referee):
     monkeypatch.setenv("AZ_ORCHESTRATOR_RUNTIME_ROOT", str(tmp_path / "execution"))
     monkeypatch.setenv("OMP_NUM_THREADS", "1")
     torch.set_num_threads(1)
@@ -62,6 +65,8 @@ def test_operator_to_cpu_worker_and_result(tmp_path, size, monkeypatch):
         register(tmp_path, name=line)
     resolver = ArtifactResolver(tmp_path)
     raw = match(size)
+    if referee == "golden-2":
+        raw["arenas"][0]["referee"] = referee
     normalized = job.parse_job(raw)
     assert job.parse_job(normalized) == normalized
     step, = launch_operator_job(raw, runs_root=tmp_path, check_only=True)["resolved"]["workflow"]["steps"]
@@ -71,15 +76,16 @@ def test_operator_to_cpu_worker_and_result(tmp_path, size, monkeypatch):
     request = _standalone_arena_request(plan, resolver)
     name = f"torus{size}"
     assert request.evaluation_topology == topology_for_profile(request.profile) == name
-    assert request.startset.id == name + "-evaluation-starts-v2"
     identity = ArenaRunner._identity(request)
-    assert identity.scientific_contract["policy_size"] == size**2 + 1
+    if size != 9:
+        assert request.startset.id == name + "-evaluation-starts-v2"
+        assert identity.scientific_contract["policy_size"] == size**2 + 1
+        with pytest.raises(ValueError, match="startset"):
+            replace(request, startset=get_topology_binding("torus9").arena_startset(master_seed=request.master_seed, games=2))
     assert identity.scientific_contract["tree_reuse"]
     assert identity.scientific_contract["simulations"] == 2
     assert identity.scientific_contract["watchdog"] == (1000 * size**2 + 80) // 81
     assert identity.candidate.topology == identity.reference.topology == "torus9"
-    with pytest.raises(ValueError, match="startset"):
-        replace(request, startset=get_topology_binding("torus9").arena_startset(master_seed=request.master_seed, games=2))
     sink = RecordingEventSink()
     runner = ArenaRunner(runs_root=tmp_path, event_sink=sink)
     with _test_authority(code_identity=request.execution_code_commit):
@@ -87,16 +93,26 @@ def test_operator_to_cpu_worker_and_result(tmp_path, size, monkeypatch):
     output = result.output_dir
     assert output.parent == tmp_path / name / "evaluations"
     assert [e.topology for e in sink.events] == [name, name]
-    assert Path(sink.events[-1].payload["evaluation_report"]) == output / "summary.json"
+    report = "result.json" if size == 9 else "summary.json"
+    assert Path(sink.events[-1].payload["evaluation_report"]) == output / report
     summary = json.loads((output / "summary.json").read_text())
-    assert summary["board_size"] == size and summary["validity"] == "VALID"
+    if size != 9:
+        assert summary["board_size"] == size
+    assert summary["validity"] == "VALID"
     assert summary["W/L/D"] == [1, 1, 0]
     rows = [json.loads(line) for line in (output / "games.jsonl").read_text().splitlines()]
     assert {r["candidate_black"] for r in rows} == {True, False}
     assert rows[0]["start_trace"] == rows[1]["start_trace"]
     for row in rows:
+        if referee == "golden-2":
+            assert row["referee"] == summary["referee"] == identity.scientific_contract["referee"]
+            assert row["rules_fingerprint"] == identity.scientific_contract["rules_fingerprint"]
+            assert len(row["formal_area"]) == size**2
+            assert not summary["historical_golden_elo"]
         assert len(row["final_board"]) == size**2
-        assert row["topology_fingerprint"] == identity.scientific_contract["topology_fingerprint"]
+        assert row["topology_fingerprint"] == BoardSpec(size, size, 1.5).graph.fingerprint
+        if size != 9:
+            assert row["topology_fingerprint"] == identity.scientific_contract["topology_fingerprint"]
         assert [m["action"] for m in row["action_trace"]] == [PASS, PASS]
 
 

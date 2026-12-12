@@ -17,6 +17,7 @@ from typing import Any
 import torch
 from torch.nn import functional as F
 
+from . import golden2
 from . import torus9_monolith as core
 from .board_spec import BoardSpec, TORUS9, TORUS9_RULES
 from .inference import BatchedPolicyWDLInferenceOwner
@@ -128,17 +129,18 @@ class AdaptationSelfPlayAdapter(Torus9SelfPlayAdapter):
                  referee=None, daoqi_oracle=None):
         caps = resolve_search_mode({'search_mode': search_mode, 'pcr': pcr})
         board = model.board
+        local = referee == golden2.referee_contract(board.komi)
         settings = dict(simulations=simulations, komi=board.komi, tree_reuse=tree_reuse)
         if board == TORUS9:
             contract = (AdaptationSearchContract(**settings) if caps is None
                         else PCRSearchContract(**settings, pcr=caps))
         else:
-            if referee is not None and board != TORUS9_RULES:
+            if referee is not None and not local and board != TORUS9_RULES:
                 raise ValueError('Daoqi requires Torus9')
             contract = BoardSearchContract(**settings, board=board, contract_id=core.search_id_for(board),
                                            watchdog=BoardSearchContract.move_limit(board), pcr=caps)
         contract.validate()
-        if (referee is None) != (daoqi_oracle is None):
+        if (referee is None or local) != (daoqi_oracle is None):
             raise ValueError('Daoqi self-play requires both the pinned rules and a prepared oracle')
         forward = model
         if board == TORUS9_RULES:
@@ -147,7 +149,7 @@ class AdaptationSelfPlayAdapter(Torus9SelfPlayAdapter):
             if referee != rules_contract((referee or {}).get("mode")):
                 raise ValueError("Rule-conditioned self-play referee mismatch")
             forward = partial(rule_search_logits, model)
-        elif referee is not None:
+        elif referee is not None and not local:
             from tools.arena_profiles.daoqi_referee import referee_contract
             if referee != referee_contract(contract.komi):
                 raise ValueError("Incompatible Daoqi self-play referee contract")
@@ -161,7 +163,7 @@ class AdaptationSelfPlayAdapter(Torus9SelfPlayAdapter):
         self.worker_context = Torus9SelfPlayWorkerContext(
             run_id=run_id, model_checkpoint_label=Path(checkpoint).stem,
             checkpoint_artifact_hash=file_sha256(checkpoint), master_seed=seed,
-            board=board, profile_fingerprint=board.target_fingerprint(), code_identity=capture_code_identity(),
+            board=board, profile_fingerprint=board.target_fingerprint(referee if local else None), code_identity=capture_code_identity(),
             contract=contract,
             profile_id=core.profile_id_for(board), expected_model_hash=model_hash(model),
             referee=referee, daoqi_oracle=daoqi_oracle)
@@ -286,7 +288,10 @@ def game_targets(game, *, board=TORUS9) -> dict | None:
         score = {color: core.torus9_score_target(final, color) for color in (core.BLACK, core.WHITE)}
     else:
         from tools.arena_profiles.daoqi_referee import score_from_area
-        exact = final.score if board == TORUS9_RULES else score_from_area(final.komi, game.formal_area)
+        if game.referee.get("id") == golden2.ID:
+            exact = golden2.score_terminal(final)
+        else:
+            exact = final.score if board == TORUS9_RULES else score_from_area(final.komi, game.formal_area)
         ownership = {color: tuple(2 if owner == 0 else int(owner != color) for owner in exact.ownership)
                      for color in (core.BLACK, core.WHITE)}
         score = {core.BLACK: exact.margin_black, core.WHITE: -exact.margin_black}
@@ -341,10 +346,11 @@ def _replay_contracts(board):
         from .torus9_rules import MODES, contract
         return tuple(board.target_fingerprint(contract(mode)) for mode in MODES)
     golden = board.target_fingerprint()
+    local = board.target_fingerprint(golden2.referee_contract(board.komi))
     if board != TORUS9:
-        return (golden,)
+        return golden, local
     from tools.arena_profiles.daoqi_referee import referee_contract
-    return golden, board.target_fingerprint(referee_contract(board.komi))
+    return golden, local, board.target_fingerprint(referee_contract(board.komi))
 
 
 def validate_game(g, *, contract=None, board=TORUS9):

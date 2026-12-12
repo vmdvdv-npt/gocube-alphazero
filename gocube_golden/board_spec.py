@@ -85,6 +85,11 @@ class BoardSpec:
                 from .torus9_rules import contract
                 if referee != contract(referee.get("mode")):
                     raise ValueError("Rule-conditioned referee mismatch")
+            elif referee.get("id") == "golden-2":
+                from . import golden2
+                if referee != golden2.referee_contract(self.komi):
+                    raise ValueError("Golden-2 referee mismatch")
+                targets["rules_fingerprint"] = golden2.rules_fingerprint(self.graph, self.komi)
             elif self != TORUS9:
                 raise ValueError("Daoqi is only available for the Torus9 training contract")
             targets = {"targets": targets, "referee": referee}

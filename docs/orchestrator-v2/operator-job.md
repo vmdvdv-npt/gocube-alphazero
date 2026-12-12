@@ -13,7 +13,12 @@ JSON и передаёт исполнение существующим continuou
 [`arenas[].board_size`](ORCHESTRATOR_V2_LAUNCH_GUIDE.md#arena-на-больших-досках).
 [Пример трёх матчей](../../configs/operator/arena-torus-13-16-19-v1.json)
 оставляет обе исходные модели в Torus9. Размер периодической Arena задаёт
-`arena.board_size`. На больших досках используется Golden, коми 1,5.
+`arena.board_size`. На больших досках по умолчанию используется Golden, коми 1,5.
+
+Для [Golden-2](ORCHESTRATOR_V2_LAUNCH_GUIDE.md#golden-2-в-self-play-replay-и-arena)
+задайте `"referee": "golden-2"` в `self_play` обычного online job Torus9 5CH
+или в элементе `arenas` отдельного матча. Выбор в `self_play` распространяется
+на replay, периодическую и финальную Arena, включая режим `board_mix`.
 
 Для обучения одной сети на нескольких размерах тора возьмите
 [задание S118000 с приоритетом 19×19](../../configs/operator/torus9-s118-board-mix-v1.json).
@@ -380,7 +385,7 @@ self-play settings. See the launch guide for the full configuration and paths.
 | max_steps, max_passes | Хотя бы один положительный лимит. Первый целый. Используется меньший бюджет, число полных batches по лимиту проходов округляется вниз. |
 | validate_every, save_every | Положительные интервалы в optimizer steps. Дополнительные checkpoints на новом минимуме, смене LR, паузе, остановке, перед Arena и при завершении. |
 | schedule | Обязательный rates и опциональные warmup, stage_steps, patience, min_steps, min_delta, stop_on_plateau. |
-| arena | Опциональная финальная Arena. reference обязателен. games (по умолчанию 192, чётное ≥192), mcts_simulations (128), master_seed, tree_reuse, board_size и referee как у отдельной Arena. На больших досках доступен только Golden. every_steps добавляет промежуточные сравнения текущих весов. |
+| arena | Опциональная финальная Arena. reference обязателен. games (по умолчанию 192, чётное ≥192), mcts_simulations (128), master_seed, tree_reuse, board_size и referee как у отдельной Arena. На больших досках доступны Golden и Golden-2. every_steps добавляет промежуточные сравнения текущих весов. |
 
 В V3 для площади A берутся признаки `(sqrt(A) - 9) / 10` и
 `1 - 81.5 / (A + 0.5)`. Три линейные проекции без смещения добавляют
