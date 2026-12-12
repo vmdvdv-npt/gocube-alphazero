@@ -204,6 +204,8 @@ def _arena_runs(value, *, defaults, legacy_referee=False):
         referee = item.get("referee", "daoqi" if external is not None else "golden")
         if external is not None and referee != "daoqi":
             raise ValueError("External Daoqi comparisons require referee=daoqi")
+        if legacy_referee and referee in MODES:
+            raise ValueError("Rule-conditioned Arena requires a new job")
         if referee not in ("golden", "daoqi", *MODES):
             raise ValueError(f"arenas[{index}].referee must be golden, daoqi, chinese, japanese or mixed")
         normalized.append(

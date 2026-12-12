@@ -18,7 +18,7 @@ from gocube_golden.state import PASS
 from gocube_golden.torus9_adaptation import validate_game
 from gocube_golden.torus9_five_channel_training import OrdinaryTrainer, SCHEMA, load_replay
 from gocube_golden.torus9_m137_5ch import RULES_ARCHITECTURE_ID, build_five_channel_observation
-from gocube_golden.torus9_rules import RuleSearchAdapter, contract, prepare, read_state
+from gocube_golden.torus9_rules import RuleSearchAdapter, arena_profile, contract, prepare, read_state
 from tools.arena_profiles import get_profile
 from tools.arena_profiles.daoqi_referee import DaoqiRefereeError
 from tools.daoqi.positions import TRIPLE_KO_CAPTURES, point, triple_ko_history
@@ -63,6 +63,8 @@ def test_operator_round_trip_and_model_contract():
         operator_job.parse_job(dict(payload, self_play={"rules": "guess"}))
     with pytest.raises(ValueError, match="validation"):
         operator_job.parse_job(dict(payload, training={"games_per_iteration": 2}))
+    for length_index in range(8):
+        assert {arena_profile("mixed", i) for i in (length_index, length_index + 8)} == {"chinese", "japanese"}
     for mode in ("chinese", "japanese", "mixed"):
         profile = get_profile(operator_job._arena_profile(job["arena"], rules=mode))
         assert profile.observation_shape == BOARD.observation_shape
@@ -265,3 +267,35 @@ def test_same_ownership_opposite_winners_replay_and_tamper(oracle):
     assert torch.equal(targets[0]["ownership"][0], targets[1]["ownership"][0])
     assert targets[0]["z"][0].tolist() == [1, 0, 0]
     assert targets[1]["z"][0].tolist() == [0, 0, 1]
+
+
+@pytest.mark.katago_reference
+@pytest.mark.parametrize("seed", range(8))
+def test_japanese_against_separate_graph_v3_implementation(oracle, seed):
+    import random
+    from alphazero.envs.gocube import katago_v3 as v3
+    from alphazero.envs.gocube.core import torus_topology
+
+    rng = random.Random(seed)
+    topology = torus_topology(9)
+    reference = v3.initial_v3_state(topology)
+    current = read_state(oracle, "japanese")
+    for ply in range(200):
+        assert current.stones == tuple(reference.board)
+        assert current.white_bonus == reference.white_bonus_score
+        assert current.is_terminal == bool(reference.terminal_kind)
+        assert current.legal == tuple(v3.v3_valid_moves(reference, topology))
+        if current.is_terminal:
+            terminal = v3.terminal_from_state(reference, topology, BOARD.komi)
+            assert current.no_result == terminal.no_result
+            if not current.no_result:
+                assert current.score.margin_black == terminal.score.black - terminal.score.white
+                assert current.score.winner == terminal.score.winner.upper()
+                assert current.score.ownership == tuple((i + 1) % 3 for i in terminal.ownership.argmax(1))
+            return
+        points = current.context().actions[:-1]
+        passing = not points or ply >= 155 or rng.random() < (0.025 if ply < 65 else 0.22)
+        action = PASS if passing else rng.choice(points)
+        reference = v3.apply_v3_action(reference, 81 if passing else action, topology)
+        current = RuleSearchAdapter(oracle).apply_action(current, action)
+    pytest.fail("Forced passes did not resolve the Japanese game")

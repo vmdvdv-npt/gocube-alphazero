@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 import math
 import os
 
@@ -21,7 +22,8 @@ SCORE_WEIGHT = 0.1
 SCORE_RADIUS = 2 * TORUS9.width
 
 
-def rules(profile):
+@lru_cache(maxsize=2)
+def _profile_rules(profile):
     area = daoqi.referee_contract(TORUS9.komi)["rules"]
     if profile == "chinese":
         return area
@@ -36,8 +38,8 @@ def contract(mode):
     data = {
         "id": "daoqi-rules-v1", "name": f"{daoqi.NAME} ({mode})", "mode": mode, "protocol": PROTOCOL,
         "source_commit": daoqi.SOURCE_COMMIT, "topology": TORUS9.graph.fingerprint,
-        "profiles": {p: rules(p) for p in (PROFILES if mode == "mixed" else (mode,))},
-        "selection": "alternating-games-paired-arena-v1", "benson_auto_ending": False,
+        "profiles": {p: dict(_profile_rules(p)) for p in (PROFILES if mode == "mixed" else (mode,))},
+        "selection": "alternate-games-balance-eight-start-lengths-v1", "benson_auto_ending": False,
         "score": "formal-area-minus-white-bonus-and-komi-v1",
         "utility": {"static_atan_weight": SCORE_WEIGHT, "radius": SCORE_RADIUS},
         "no_result": "exclude",
@@ -51,6 +53,12 @@ def profile_for(mode, index):
     if mode not in PROFILES:
         raise ValueError("Unknown rules mode")
     return mode
+
+
+def arena_profile(mode, pair_index):
+    # Arena cycles through eight opening lengths. Reverse the assignment
+    # on every new cycle so both rules see every opening length.
+    return profile_for(mode, pair_index + pair_index // 8)
 
 
 def game_profile(mode, game_id):
@@ -98,7 +106,7 @@ class RuleState:
 
 def read_state(oracle, profile, actions=()):
     trace = tuple(actions)
-    expected_rules = rules(profile)
+    expected_rules = _profile_rules(profile)
     reply = daoqi._connection(os.getpid(), str(oracle)).request(
         {"op": "rule_state", "profile": profile, "actions": trace})
     if not isinstance(reply, dict) or reply.get("ok") is not True:

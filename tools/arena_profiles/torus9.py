@@ -515,7 +515,7 @@ class Torus9ArenaProfile:
         for pair_index, row in enumerate(starts):
             if self.referee in rule_play.MODES:
                 ordinal = pair_indices[pair_index] if pair_indices is not None else pair_index + offset_pairs
-                referee_task["rules_profile"] = rule_play.profile_for(self.referee, int(ordinal))
+                referee_task["rules_profile"] = rule_play.arena_profile(self.referee, int(ordinal))
             if referee_task and not isinstance(reference, DaoqiPlayer):
                 state = torus9_state_from_identity(row["state"], expected_komi=self.komi)
                 daoqi_referee.validate_start_history(state, row["trace"])
