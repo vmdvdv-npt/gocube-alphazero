@@ -230,7 +230,7 @@ def parse_job(value, *, legacy_referee=False):
             "schema", "run_id", "topology", "parent", "training", "arena",
             "execution", "ab_tests", "arenas", "self_play", "winner_selection", "offline_scratch", "replay_budget", "final_arena",
             "policy_target_mix",
-            "learning_curve",
+            "learning_curve", "arena_series",
         },
         "job",
     )
@@ -242,6 +242,28 @@ def parse_job(value, *, legacy_referee=False):
             "The simple operator job currently supports Torus9 5CH; "
             "other topologies use the existing V2 run-spec"
         )
+
+    if "arena_series" in raw:
+        if set(raw) - {"schema", "run_id", "topology", "arena_series"}:
+            raise ValueError("arena_series is an exclusive Arena-only job")
+        series = _object(raw["arena_series"], {"leader", "challengers", "games", "mcts_simulations", "master_seed", "tree_reuse", "execution"}, "arena_series")
+        leader = _selector(series.get("leader"), "arena_series.leader")
+        challengers = series.get("challengers")
+        if not isinstance(challengers, list) or not challengers:
+            raise ValueError("arena_series.challengers must be a nonempty list")
+        challengers = [_selector(x, "arena_series.challengers") for x in challengers]
+        if len(set([leader] + challengers)) != len(challengers) + 1:
+            raise ValueError("arena_series checkpoints must be distinct")
+        item = _arena_runs([{"id": "series", "candidate": challengers[0], "reference": leader,
+                             **{k: series[k] for k in ("games", "mcts_simulations", "master_seed", "tree_reuse") if k in series}}], defaults=_arena({}))[0]
+        execution = _external_execution({"workers": 16, **_object(series.get("execution", {}),
+            {"workers", "games_per_worker", "inference_batch_rows", "inference_batch_wait_ms"}, "arena_series.execution")})
+        if execution["workers"] != 16:
+            raise ValueError("arena_series requires 16 workers")
+        return {"schema": SCHEMA, "run_id": raw["run_id"], "topology": "torus9", "arena_series": {
+            "leader": leader, "challengers": challengers, "games": item["games"],
+            "mcts_simulations": item["mcts_simulations"], "master_seed": item["master_seed"],
+            "tree_reuse": item.get("tree_reuse", False), "execution": execution}}
 
     if "offline_scratch" in raw:
         from .scratch_job import normalize
@@ -749,6 +771,35 @@ def compile_job(value, *, runs_root=None, resolver=None, default_daoqi=True, exe
     """Read/verify input identities and return a deterministic standard workflow."""
     job = parse_job(value, legacy_referee=not default_daoqi)
     resolver = resolver or ArtifactResolver(runs_root)
+    if "arena_series" in job:
+        series = job["arena_series"]
+        nodes = [resolve_checkpoint(selector, resolver=resolver) for selector in [series["leader"], *series["challengers"]]]
+        for node in nodes:
+            _require_five_channel_checkpoint(node, "Arena series checkpoint")
+        steps = []
+        previous = None
+        for index, candidate in enumerate(nodes[1:], start=1):
+            item = {"id": str(index), "games": series["games"], "mcts_simulations": series["mcts_simulations"],
+                    "master_seed": series["master_seed"], "tree_reuse": series["tree_reuse"], "referee": "golden"}
+            step = _arena_step(job, item, candidate, nodes[0], previous, daoqi=False, execution_commit=execution_commit)
+            step["config"]["arena_config"].update(series["execution"])
+            step["config"]["execution_code_commit"] = execution_commit or resolve_execution_commit(Path(__file__).resolve().parents[2], "HEAD")
+            reference = nodes[0].ref.to_dict() if previous is None else {"$ref": previous + ".outputs.selected"}
+            step["config"]["reference_checkpoint"] = reference
+            if previous is not None:
+                step["config"]["reference_label"] = {"$ref": previous + ".outputs.selected.checkpoint_id"}
+            steps.append(step)
+            select_id = "winner-" + str(index)
+            steps.append({"step_id": select_id, "action": "select", "dependencies": [step["step_id"]], "config": {
+                "rule": "arena-series-winner", "arena_result": {"$ref": step["step_id"] + ".outputs"},
+                "expected_games": series["games"], "candidates": {
+                    "candidate": {"checkpoint": candidate.ref.to_dict(), "effective_config": {}},
+                    "reference": {"checkpoint": reference, "effective_config": {}}}}})
+            previous = select_id
+        result = {"referee_default": "daoqi", "schema": "gocube-orchestrator-v2-run-spec-v1", "mode": "workflow",
+                  "workflow": {"workflow_id": job["run_id"], "topology": "torus9", "steps": steps}}
+        WorkflowSpec.from_dict(result["workflow"])
+        return result
     if "offline_scratch" in job:
         from .scratch_job import compile_scratch
         workflow = {"workflow_id": job["run_id"], "topology": "torus9",

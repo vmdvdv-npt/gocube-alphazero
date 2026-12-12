@@ -72,7 +72,7 @@ job**, проверьте реальные артефакты и выполни�
 ## Параметры и наследование
 
 Верхний уровень: `schema`, `run_id`, `topology`, `parent`, `training`, `arena`,
-`execution`, `ab_tests`, `arenas`, `self_play`, `winner_selection`, `offline_scratch`, `replay_budget`, `final_arena`, `policy_target_mix`, `learning_curve`. Неизвестные поля
+`execution`, `ab_tests`, `arenas`, `self_play`, `winner_selection`, `offline_scratch`, `replay_budget`, `final_arena`, `policy_target_mix`, `learning_curve`, `arena_series`. Неизвестные поля
 отвергаются. `run_id`, id теста/арены и имена arms: буквы, цифры, `_`, `-`, `.`,
 первый символ — буква или цифра. Один run_id нельзя перепрофилировать изменением JSON.
 `topology` по умолчанию `torus9`; остальные значения этим публичным job не поддерживаются.
@@ -964,7 +964,7 @@ Policy Surprise weight. This provenance does not change either sampler or Adam.
 маркера ломают contract test и блокируют новый запуск. Старые job продолжают
 исполняться на своём прежнем commit; новую инструкцию читайте вместе с этим pin.
 
-<!-- reviewed-interface-sha256: 94e34c26f8a70df981c95cb72592d9d79a3b74080ae0b2e66cff87d552c63f26 -->
+<!-- reviewed-interface-sha256: cbc7175208d5e3fe65129a600c77272fe7fbb8724c96ed188ef62b9a5b3ac8e0 -->
 
 ## B64 bounded performance audit
 
@@ -1290,3 +1290,43 @@ confirmation split and short budget before running that second job.
 на чтение checkpoint относятся к Torus9. Партии и результаты находятся
 в `runs/torus16/evaluations/<evaluation-id>/`. Страты стартов содержат
 2, 4, …, 16 случайных легальных ходов без пасов, цвета меняются в паре.
+
+## Sequential Arena selection
+
+The exclusive `arena_series` operator section runs registered checkpoints in order without training or self-play. Example:
+
+```json
+{"schema":"gocube-operator-job-v1", "run_id":"arena-series-example",
+ "arena_series":{"leader":"lineage/S122000", "challengers":["lineage/S118000","lineage/S114000","lineage/S104000"],
+ "games":768, "mcts_simulations":64, "master_seed":2026092902,
+ "tree_reuse":false, "execution":{"workers":16,"games_per_worker":12,
+ "inference_batch_rows":64,"inference_batch_wait_ms":4}}}
+```
+
+All selectors are resolved and SHA-verified before launch. Each challenger is the candidate against the current leader as reference; candidate replaces the leader only with more than half the points. A tie retains the reference. A complete VALID Arena with zero technical games and matching checkpoint identities is required before selection and the next Arena. The final `winner-N` workflow output contains the winner and the metrics of the final comparison. Each Arena uses the same seed and number of pairs, so it receives the same generated starting positions and color swaps. Each uses Golden, CUDA central inference, standard notifications, path resolver, and strict production checks. `execution` accepts workers (must be 16), games_per_worker, inference_batch_rows and inference_batch_wait_ms. Defaults are 8 contexts, cap 64 and wait 4 ms. Run the normal `job --check` and `job` commands; no other sections can accompany `arena_series`.
+
+### Остановка между сравнениями arena_series
+
+Для серии, запущенной с поддержкой этой команды, укажите исходные параметры и тот же каталог запусков.
+
+```bash
+V2=gocube_golden.orchestrator_v2.production_entrypoint
+.venv/bin/python -m "$V2" stop-after-arena "$PARAMETERS" --runs-root "$RUNS_ROOT"
+.venv/bin/python -m "$V2" status "$PARAMETERS" --runs-root "$RUNS_ROOT"
+```
+
+Команда возвращает ответ сразу. При `stop_requested: true` контроллер доиграет
+`last_started`, проверит результат, сохранит `winner-N` и освободит блокировку.
+Повторный запрос безопасен. Если следующая арена уже начала выполняться, запрос
+относится к ней. При `last_arena: true` серия завершается обычным `COMPLETED`.
+Ошибки проверки результата сохраняют обычное поведение. Старые версии протокола
+эту команду не поддерживают.
+
+Дождитесь `state: SOFT_STOPPED` и `controller_active: false`. Для продолжения
+с первого незавершённого сравнения на той же ревизии выполните проверку и
+возобновление. Повторный запуск через `job` также продолжает такую серию.
+
+```bash
+.venv/bin/python -m "$V2" job "$PARAMETERS" --runs-root "$RUNS_ROOT" --check
+.venv/bin/python -m "$V2" resume "$PARAMETERS" --runs-root "$RUNS_ROOT"
+```

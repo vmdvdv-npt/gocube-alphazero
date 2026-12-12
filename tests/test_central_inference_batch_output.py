@@ -156,8 +156,8 @@ def test_cuda_dispatch_materializes_once_without_per_row_d2h(rows):
     with TransportCounter() as counter:
         broker._dispatch(_requests(rows))
     assert counter.d2h == 1
-    # Preserve the original two scalar GPU validation checks per batch.
-    assert counter.cuda_scalars == 2
+    # Validation runs on the materialized CPU batch.
+    assert counter.cuda_scalars == 0
 
 
 def test_dispatcher_reports_invalid_batch_as_technical_failure_to_every_envelope():
