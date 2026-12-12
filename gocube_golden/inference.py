@@ -7,7 +7,6 @@ normalization, shape and finite-value checks exactly once.
 
 from __future__ import annotations
 
-import math
 import time
 from typing import Any, Callable
 
@@ -43,6 +42,7 @@ class BatchedPolicyWDLInferenceOwner:
             raise ValueError("Inference owner observation shape must be positive")
         if int(expected_policy_size) <= 0 or int(wdl_size) <= 0:
             raise ValueError("Inference owner output dimensions must be positive")
+        self._last_d2h_ms = 0.0
         self.model = model
         self.device = torch.device(device)
         self.expected_observation_shape = tuple(int(value) for value in expected_observation_shape)
@@ -96,16 +96,13 @@ class BatchedPolicyWDLInferenceOwner:
         if tuple(wdls.shape) != (rows, self.wdl_size):
             raise ValueError("Central WDL head shape drift")
         outputs = torch.cat((policies, wdls), dim=1)
+        # One blocking transfer covers both heads. Validate the exact values
+        # consumed by workers without scalar CUDA reads or Python lists.
+        transfer_started = time.perf_counter()
+        outputs = outputs.detach().to("cpu")
+        self._last_d2h_ms = (time.perf_counter() - transfer_started) * 1000.0
         if not bool(torch.isfinite(outputs).all()) or bool((outputs < 0.0).any()):
             raise ValueError("Central inference produced invalid probabilities")
-        # Materialize the complete batch once. Validation and shared-slot
-        # dispatch must use these same CPU values; returning the CUDA heads
-        # would cause two more blocking D2H copies for every dispatched row.
-        outputs = outputs.detach().to("cpu")
-        # Softmax should guarantee this, but the explicit check catches custom
-        # kernels and dtype/device regressions at the common boundary.
-        if any(not math.isfinite(float(value)) for value in outputs.flatten().tolist()):
-            raise ValueError("Central inference produced non-finite probabilities")
         return SharedInferenceResult(
             policy=outputs[:, :self.expected_policy_size],
             wdl=outputs[:, self.expected_policy_size:],
