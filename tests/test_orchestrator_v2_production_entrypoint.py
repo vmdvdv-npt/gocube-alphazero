@@ -125,3 +125,27 @@ def test_arena_provenance_persists_execution_code_commit(tmp_path) -> None:
     assert json.loads((output / "provenance.json").read_text())["execution_code_commit"] == (
         "d8306b8f4897f5e67681e9cc65df58640074c090"
     )
+
+
+def test_standalone_arena_uses_requested_runs_root(monkeypatch, tmp_path):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    seen = {}
+    request = SimpleNamespace(candidate=SimpleNamespace(topology="torus9"))
+    class Runner:
+        def __init__(self, *, runs_root):
+            seen["root"] = runs_root
+        def _evaluation_id(self, _request):
+            return "evaluation"
+        def run(self, _request):
+            return "done"
+    monkeypatch.setattr(entrypoint, "ArenaRunnerV2", Runner)
+    monkeypatch.setattr(entrypoint, "_require_file_backed_entrypoint", lambda: None)
+    monkeypatch.setattr(entrypoint, "_require_controller_owned_arena", lambda: None)
+    monkeypatch.setattr(entrypoint, "_standalone_arena_request", lambda raw, resolver: request)
+    monkeypatch.setattr(entrypoint, "TelegramNotifier", lambda paths: object())
+    monkeypatch.setattr(entrypoint, "_authority", lambda **kwargs: nullcontext())
+    monkeypatch.setattr(entrypoint, "flush_all", lambda: None)
+    root = tmp_path / "runs"
+    assert entrypoint.run_arena_from_config({"arena": {}}, runs_root=root) == "done"
+    assert seen["root"] == root.resolve()
