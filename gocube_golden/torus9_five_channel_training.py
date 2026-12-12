@@ -22,8 +22,9 @@ import time
 import torch
 from .ordinary_adam import OrdinaryAdam
 from .board_spec import BoardSpec, TORUS9, TORUS9_RULES
-from .model_factory import load_model, model_metadata, transfer_model
-from .torus9_m137_5ch import ScratchGraphNet, RULES_ARCHITECTURE_ID
+from .model_factory import load_model, model_metadata, shared_board_model, transfer_model
+from .orchestrator_v2.board_mix import BOARDS, BoardMix
+from .torus9_m137_5ch import ScratchGraphNet, RULES_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_ID
 
 from .training_profile import span, measured, sampled, transfer
 
@@ -52,6 +53,7 @@ class OrdinaryTrainer(AdaptationTrainer):
         raw = torch.load(checkpoint, map_location='cpu', weights_only=True)
         meta = raw['metadata']
         self.parent_metadata = meta
+        self._views = {}
         assert_new_komi_training_checkpoint_metadata(meta)
         self.model = load_model(raw, device=device)
         if not self.model.architecture_config.get('training_ready') or meta.get('evaluation_only') or meta.get('diagnostic_only'):
@@ -229,29 +231,40 @@ class OrdinaryTrainer(AdaptationTrainer):
         return {k: transfer(k, measured('stack.' + k, lambda: torch.stack([g[k][i] for g, i in indices])), device)
                 for k in ('observation', 'pi', 'z', 'ownership', 'score')}
 
-    def evaluate(self, games, batches=32):
+    def board_model(self, board):
+        if board is None or board == self.model.board:
+            return self.model
+        if board not in BOARDS.values():
+            raise ValueError("Unsupported mixed board")
+        if board not in self._views:
+            self._views[board] = shared_board_model(self.model, board)
+        return self._views[board]
+
+    def evaluate(self, games, batches=32, *, board=None):
         # Keep the original fixed validation sampler for comparability.
         with torch.no_grad():
-            self.model.eval()
+            model = self.board_model(board)
+            model.eval()
             totals = {}
             for i in range(batches):
-                losses, metrics = self.losses(AdaptationTrainer.batch(self, games, -10000-i))
+                losses, metrics = self.losses(AdaptationTrainer.batch(self, games, -10000-i), model=model)
                 for k, value in {**losses, **metrics}.items():
                     totals[k] = totals.get(k, 0.) + float(value) / batches
             return totals
 
-    def step(self, games):
+    def step(self, games, *, board=None):
         from .orchestrator_v2.execution_permit import require_engine_execution
         with span('execution_permit'):
             require_engine_execution(__name__, action='training', topology=self.model.board.name)
         with span('validate.pre'):
             self.validate_clocks()
         with span('model.train'):
-            self.model.train()
+            model = self.board_model(board)
+            model.train()
         with span('zero_grad'):
             self.optimizer.zero_grad(set_to_none=True)
         with span('batch_and_losses'):
-            losses, _ = self.losses(self.batch(games, self.update + 1))
+            losses, _ = self.losses(self.batch(games, self.update + 1), model=model)
         with span('loss.sum'):
             total = sum(losses.values())
         with span('loss.finite'):
@@ -278,12 +291,14 @@ class OrdinaryTrainer(AdaptationTrainer):
                     'gradient_clip': self.gradient_clip, 'batch_size': self.batch_size,
                     'l2_sp_coefficient': 0.}
 
-    def save(self, path, *, config_hash, parent, replay_buckets, referee=None, validation_buckets=None):
+    def save(self, path, *, config_hash, parent, replay_buckets, referee=None, validation_buckets=None, board_targets=None):
         self.validate_clocks()
         meta = {**model_metadata(self.model, referee=referee), 'ordinary_schema': SCHEMA,
                 'ordinary_update': self.update, 'config_hash': config_hash,
                 'parent_checkpoint': parent, 'learning_rate': self.learning_rate,
                 'gradient_clip': self.gradient_clip, 'batch_size': self.batch_size}
+        if board_targets is not None:
+            meta['board_targets'] = board_targets
         save_torch(path, {'metadata': meta, 'model_state_dict': self.model.state_dict(),
             'optimizer_state_dict': self.optimizer.state_dict(), 'ordinary_update': self.update,
             'clock_origin': self.clock_origin, 'seed': self.seed, 'replay_buckets': replay_buckets,
@@ -381,12 +396,20 @@ def read_replay_shard(path, sha, *, contract=FINGERPRINT):
     return raw
 
 
-def load_replay(buckets, *, split, contract=None, board=TORUS9):
+def load_replay(buckets, *, split, contract=None, board=TORUS9, mix=None):
     if contract is None:
         contract = board.target_fingerprint()
     games, seen = [], set()
     for bucket in buckets:
         for ref in bucket['shards']:
+            if mix:
+                key = ref.get('board_size')
+                if key not in mix.games:
+                    raise ValueError("Unexpected board in mixed replay")
+                board = BOARDS[key]
+                contract = board.target_fingerprint()
+            elif 'board_size' in ref:
+                raise ValueError("Mixed replay requires board_mix")
             raw = read_replay_shard(ref['path'], ref['sha'], contract=contract)
             for game in raw['games']:
                 if game.get('split') != split:
@@ -401,6 +424,43 @@ def load_replay(buckets, *, split, contract=None, board=TORUS9):
     if not games:
         raise ValueError('Empty replay split: ' + split)
     return OrdinaryReplayWindow.from_games(games)
+
+
+def board_mix(config):
+    if "board_mix" not in config.self_play:
+        if "board_targets" in config.replay:
+            raise ValueError("Missing board_mix")
+        return None
+    mix = BoardMix.parse(config.self_play["board_mix"], config.self_play["games_per_iteration"],
+                         config.training["optimizer_steps_per_iteration"])
+    if (config.topology != TORUS9.name or config.compatibility.get("architecture_id") != SCRATCH_ARCHITECTURE_ID
+            or config.compatibility.get("target_fingerprint") != FINGERPRINT
+            or config.compatibility.get("input_channels") != 5 or config.self_play["komi"] != TORUS9.komi
+            or config.replay.get("board_targets") != mix.targets
+            or "referee" in config.self_play or "referee" in config.arena or "rules" in config.self_play
+            or config.extensions.get("offline_ab_replay") or config.extensions.get("replay_budget")):
+        raise ValueError("board_mix requires online Golden 5CH scratch training and matching targets")
+    return mix
+
+
+def board_windows(games, mix):
+    windows = {key: OrdinaryReplayWindow.from_games(g for g in games if g["contract"] == target)
+               for key, target in mix.targets.items()}
+    if not all(windows.values()) or sum(map(len, windows.values())) != len(games):
+        raise ValueError("Missing or unknown board in replay split")
+    return windows
+
+
+def evaluate_boards(trainer, games, mix):
+    if not mix:
+        return trainer.evaluate(games), {}
+    rows = {key: trainer.evaluate(window, board=BOARDS[key])
+            for key, window in board_windows(games, mix).items()}
+    if not all(math.isfinite(v) for row in rows.values() for v in row.values()):
+        raise FloatingPointError("Nonfinite board validation")
+    total = sum(mix.updates.values())
+    return {metric: sum(row[metric] * mix.updates[k] for k, row in rows.items()) / total
+            for metric in next(iter(rows.values()))}, rows
 
 
 def validate_config(config):
@@ -477,6 +537,7 @@ def validate_config(config):
     for values, expected_values in ((config.self_play, search), (config.execution, execution)):
         if any(values.get(k, v) != v for k, v in expected_values.items()):
             raise ValueError('Unsupported 5CH search/execution override')
+    board_mix(config)
     if config.training.get('lr_scheduler') is not None:
         raise ValueError('Ordinary block requires a fixed LR')
     return board
@@ -535,12 +596,13 @@ def publish_selfplay_shard(path, result, model, cfg, caps, *, expected, generati
         raw.flush()
         os.fsync(raw.fileno())
     os.replace(temporary,raw_path)
+    mixed = 'board_mix' in cfg.self_play
     games = []
     for i, record in enumerate(result.records):
         mark('target-build', offset+i,games_count)
         if board == TORUS9_RULES and record.technical_termination == 'NO_RESULT':
             continue
-        if referee is not None and record.technical_termination == 'TRUNCATED_MOVE_LIMIT':
+        if (mixed or referee is not None) and record.technical_termination == 'TRUNCATED_MOVE_LIMIT':
             continue
         game = game_targets(record, board=board)
         if game is None:
@@ -567,6 +629,9 @@ def publish_selfplay_shard(path, result, model, cfg, caps, *, expected, generati
         'selfplay_simulations': None if caps else cfg.self_play['mcts_simulations'],
         **({'search_mode': 'pcr', 'pcr': dict(cfg.self_play['pcr'])} if caps else {})})
     shard = {'path': str(path), 'sha': file_sha256(path), 'games': number}
+    if mixed:
+        shard.update(board_size=str(board.width), train_games=sum(g['split'] == 'train' for g in games),
+                     truncated=sum(r.technical_termination == 'TRUNCATED_MOVE_LIMIT' for r in result.records))
     telemetry = dict(result.telemetry)
     if board == TORUS9_RULES:
         shard["rules"] = rule_game_counts(result.records, games, referee["profiles"])
@@ -574,10 +639,10 @@ def publish_selfplay_shard(path, result, model, cfg, caps, *, expected, generati
     pcr_telemetry = position_telemetry(result.records, caps) if caps else {}
     if caps:
         excluded = sum(p.training_eligible for record in result.records
-                       if referee is not None and record.technical_termination is not None for p in record.positions)
+                       if (mixed or referee is not None) and record.technical_termination is not None for p in record.positions)
         if pcr_telemetry['training_positions'] - excluded != sum(len(g['score']) for g in games):
             raise ValueError('PCR learner position count drift')
-        if referee is not None or heldout_ids or new_validation:
+        if mixed or referee is not None or heldout_ids or new_validation:
             heldout = sum(len(g['score']) for g in games if g['split'] == 'validation')
             pcr_telemetry['validation_positions'] = heldout
             pcr_telemetry['training_positions'] -= excluded + heldout
@@ -595,6 +660,7 @@ def run_generation(resolved):
     cfg = resolved.effective_config.config
     require_engine_execution(__name__, action='training', topology=cfg.topology)
     board = validate_config(cfg)
+    mix = board_mix(cfg)
     if resolved.output_lineage.topology != board.name or resolved.parent_checkpoint.ref.topology != board.name:
         raise ValueError('Generation topology mismatch')
     budget = cfg.to_dict()['extensions'].get('replay_budget')
@@ -642,6 +708,11 @@ def run_generation(resolved):
     if trainer.model.board != board:
         raise ValueError('Generation requires a matching checkpoint board')
     parent_contract = raw_parent['metadata']['target_fingerprint']
+    if mix and not isinstance(trainer.model, ScratchGraphNet):
+        raise ValueError('Mixed boards require scratch weights')
+    if 'optimizer_step' not in raw_parent['metadata'] and (
+            raw_parent['metadata'].get('board_targets') != (mix.targets if mix else None)):
+        raise ValueError('Parent board mix differs from requested replay')
     if 'optimizer_step' in raw_parent['metadata']:
         declared = cfg.to_dict()['extensions'].get('scratch_parent')
         if declared is not None and declared != parent.ref.to_dict():
@@ -672,15 +743,18 @@ def run_generation(resolved):
     new_validation = not validation_buckets
     if new_validation and (offline is not None or cfg.self_play['games_per_iteration'] < 2):
         raise ValueError('A new validation split requires at least two fresh self-play games')
-    validation = None if new_validation else load_replay(validation_buckets, split='validation', contract=contract, board=board)
+    validation = None if new_validation else load_replay(validation_buckets, split='validation', contract=contract, board=board, mix=mix)
     # Validate inherited data before allocating self-play workers.
     if buckets:
-        inherited = load_replay(buckets, split='train', contract=contract, board=board)
+        inherited = load_replay(buckets, split='train', contract=contract, board=board, mix=mix)
+        if mix:
+            board_windows(inherited, mix)
         if validation is not None and {g['game_id'] for g in inherited} & {g['game_id'] for g in validation}:
             raise ValueError('Validation leaked into replay')
         del inherited
     del raw_parent
-    baseline = None if new_validation else trainer.evaluate(validation)
+    if not new_validation:
+        baseline, baseline_boards = evaluate_boards(trainer, validation, mix)
     heartbeat = Path(os.environ.get('AZ_DRIVER_HEARTBEAT_PATH', root / 'runtime' / 'heartbeats' / f'generation-{generation:04d}.json'))
     heartbeat_writer = TrainingHeartbeat(heartbeat, generation)
     mark = heartbeat_writer.mark
@@ -701,12 +775,18 @@ def run_generation(resolved):
                 raise ValueError('replay_budget requires fresh self-play')
             heldout_ids = frozen_split(root, generation, games_count, budget)
         if offline is None:
-            for offset in range(0, games_count, 128):
-                number = min(128, games_count-offset)
+            plan = mix.shards() if mix else (
+                (i, min(128, games_count-i), board, i == 0) for i in range(0, games_count, 128))
+            validation_shards = []
+            for offset, number, play_board, first in plan:
+                if first:
+                    validation_shards.append(len(fresh_shards))
                 path = root / 'replay' / f'g{generation:04d}-{offset:04d}.pt'
                 identity_path = path.with_suffix('.identity.json')
                 expected = {'parent': parent.ref.to_dict(), 'config': cfg.fingerprint,
                             'generation': generation, 'offset': offset, 'games': number}
+                if mix:
+                    expected['board_size'] = str(play_board.width)
                 if identity_path.exists():
                     saved = json.loads(identity_path.read_text())
                     if saved['request'] != expected or file_sha256(path) != saved['shard']['sha']:
@@ -721,6 +801,7 @@ def run_generation(resolved):
                     raise GenerationPaused({"stage": "selfplay", "completed_games": offset, "saved_games": 0})
                 mark('selfplay', offset, games_count)
                 ids = [f'{root.name}-g{generation:04d}-game-{i:04d}' for i in range(offset,offset+number)]
+                actor = trainer.board_model(play_board)
                 result = selfplay(trainer.model, checkpoint=parent.path, run_id=root.name, ids=ids,
                     seed=int(cfg.execution['selfplay_master_seed']), device=device,
                     pause_signal=pause_signal, snapshot_factory=shard_snapshot, recovering=recovering, offset=offset,
@@ -728,11 +809,12 @@ def run_generation(resolved):
                     **({'search_mode': 'pcr', 'pcr': dict(cfg.self_play['pcr'])} if caps else {}),
                     **({'tree_reuse': True} if cfg.self_play.get('tree_reuse', False) else {}),
                     **referee_options,
+                    **({'board_model': actor} if mix else {}),
                     progress=lambda d,n: mark('selfplay',offset+d,games_count))
                 shard, pcr_telemetry = publish_selfplay_shard(
-                    path, result, trainer.model, cfg, caps, expected=expected, generation=generation,
+                    path, result, actor, cfg, caps, expected=expected, generation=generation,
                     offset=offset, number=number, games_count=games_count, mark=mark,
-                    heldout_ids=heldout_ids, new_validation=new_validation and offset == 0)
+                    heldout_ids=heldout_ids, new_validation=new_validation and first)
                 fresh_shards.append(shard)
                 if caps:
                     shard_telemetry.append(pcr_telemetry)
@@ -745,15 +827,25 @@ def run_generation(resolved):
         fresh_path = root / 'replay' / f'iter-{generation:02d}-fresh.json'
         fresh_bucket = {'generation': generation, 'shards': fresh_shards}
         if new_validation:
-            validation_buckets = [{'generation': generation, 'shards': fresh_shards[:1]}]
-            validation = load_replay(validation_buckets, split='validation', contract=contract, board=board)
-            baseline = trainer.evaluate(validation)
+            validation_buckets = [{'generation': generation, 'shards': [fresh_shards[i] for i in validation_shards]}]
+            validation = load_replay(validation_buckets, split='validation', contract=contract, board=board, mix=mix)
+            baseline, baseline_boards = evaluate_boards(trainer, validation, mix)
         atomic_write_json(fresh_path, fresh_bucket)
         buckets = (offline['buckets'] if offline is not None else
                    (list(buckets)+[fresh_bucket])[-int(cfg.replay['generations']):])
-        games = load_replay(buckets, split='train', contract=contract, board=board)
+        games = load_replay(buckets, split='train', contract=contract, board=board, mix=mix)
         if {g['game_id'] for g in games} & {g['game_id'] for g in validation}:
             raise ValueError('Validation leaked into training')
+        if mix:
+            windows = board_windows(games, mix)
+            schedule = list(mix.schedule())
+            fresh_stats = {}
+            for key, count in mix.games.items():
+                shards = [s for s in fresh_shards if s['board_size'] == key]
+                stats = {k: sum(s[k] for s in shards) for k in ('games', 'train_games', 'truncated')}
+                if stats['games'] != count or not stats['train_games']:
+                    raise ValueError(f"Missing fresh training games for board {key}")
+                fresh_stats[key] = stats
         if board == TORUS9_RULES:
             profiles = referee["profiles"]
             fresh_stats = {}
@@ -842,7 +934,11 @@ def run_generation(resolved):
                 }, stream))
                 raise GenerationPaused({"stage": "training", "completed_games": games_count,
                                         "saved_games": 0, "updates": i, "snapshot": snapshot.reference()})
-            metrics.append(trainer.step(games))
+            if mix:
+                key = schedule[i]
+                metrics.append({**trainer.step(windows[key], board=BOARDS[key]), "board_size": key})
+            else:
+                metrics.append(trainer.step(games))
             mark('training',i+1,updates)
             if budget and i+1 in budget['snapshots']:
                 evaluations[str(i+1)] = {'heldout_fresh': trainer.evaluate(holdout),
@@ -870,14 +966,15 @@ def run_generation(resolved):
                        'processed_samples': updates * trainer.batch_size,
                        'peak_allocated_vram_bytes': torch.cuda.max_memory_allocated() if device.startswith('cuda') else None,
                        'peak_reserved_vram_bytes': torch.cuda.max_memory_reserved() if device.startswith('cuda') else None}
-        result_validation = trainer.evaluate(validation)
+        result_validation, validation_boards = evaluate_boards(trainer, validation, mix)
         if not all(math.isfinite(v) for v in result_validation.values()):
             raise FloatingPointError('Nonfinite validation')
         if board == TORUS9_RULES:
             validation_rules = evaluate_rules(trainer, validation, profiles)
         checkpoint_path = root / 'checkpoints' / f'M{generation}.pt'
         trainer.save(checkpoint_path, config_hash=cfg.fingerprint, parent=parent.ref.to_dict(),
-                     replay_buckets=buckets, referee=referee, validation_buckets=validation_buckets)
+                     replay_buckets=buckets, referee=referee, validation_buckets=validation_buckets,
+                     board_targets=mix.targets if mix else None)
         reloaded = OrdinaryTrainer(checkpoint_path, learning_rate=cfg.training['learning_rate'],
                                    gradient_clip=cfg.training.get('gradient_clip', 1.0),
                                    batch_size=cfg.training['batch_size'],
@@ -909,6 +1006,14 @@ def run_generation(resolved):
                    'replay_positions':sum(len(g['score']) for g in games),
                    'validation':result_validation,'checkpoint_reload_verified':True}
         summary.update(performance, offline_replay=offline is not None)
+        if mix:
+            targets = mix.targets
+            summary['boards'] = {key: {
+                'fresh': fresh_stats[key], 'updates': mix.updates[key],
+                'replay_positions': window.positions, 'replay_games': len(window),
+                'validation_games': sum(g['contract'] == targets[key] for g in validation),
+                'baseline_validation': baseline_boards[key], 'validation': validation_boards[key],
+            } for key, window in windows.items()}
         if board == TORUS9_RULES:
             summary['rule_sampling'] = 'equal-rules-uniform-positions-v1'
             summary['rules'] = {key: {

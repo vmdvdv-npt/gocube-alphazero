@@ -122,6 +122,8 @@ def audit_registered_job(validated, *, runs_root, output, repo_root, commit, lau
     lineage = base / "active" / spec.workflow_id
     workflow = base / "orchestration" / "workflows" / spec.workflow_id
     config = EffectiveConfig.from_dict(spec.steps[0].config["effective_config"])
+    if "board_mix" in config.self_play:
+        raise ValueError("Single-board CUDA pause audit does not support board_mix")
     if config.execution["device"] != "cuda" or not config.self_play.get("tree_reuse"):
         raise ValueError("CUDA pause audit requires the registered CUDA tree-reuse configuration")
     with (plan / ".registration.lock").open("r") as lock:

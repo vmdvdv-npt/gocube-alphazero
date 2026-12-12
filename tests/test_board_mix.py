@@ -1,0 +1,209 @@
+"""One optimizer and native-sized batches across synthetic torus games."""
+from collections import Counter
+from dataclasses import asdict
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from gocube_golden.artifact_graph import CheckpointRef, EffectiveConfig
+from gocube_golden.artifact_resolver import ArtifactResolver
+from gocube_golden.board_spec import TORUS9
+from gocube_golden.orchestrator_v2 import operator_job
+from gocube_golden.orchestrator_v2.board_mix import BOARDS, BoardMix
+from gocube_golden.orchestrator_v2.execution_permit import _test_authority
+from gocube_golden.orchestrator_v2.generation_runner import GenerationRunner, OutputLineage, ResolvedGenerationInput
+from gocube_golden.orchestrator_v2.production_lineage import ProductionLineage
+from gocube_golden.orchestrator_v2.topology_binding import production_path_for
+from gocube_golden.provenance import file_sha256
+from gocube_golden.torus9_five_channel_training import SCHEMA, OrdinaryTrainer, load_replay
+from gocube_golden.torus9_m137_5ch import SCRATCH_ARCHITECTURE_ID
+from test_five_channel_boards import scratch_parent
+
+
+def example():
+    return json.loads((Path(__file__).parents[1] / "configs/operator/torus9-s118-board-mix-v1.json").read_text())
+
+
+def test_plan_roundtrip_and_shard_boundaries():
+    job = operator_job.parse_job(example())
+    assert operator_job.parse_job(job) == job
+    weights = job["self_play"]["board_mix"]
+    mix = BoardMix.parse(weights, 160, 160)
+    assert mix.games == mix.updates == {"19": 128, "13": 16, "9": 16}
+    assert Counter(mix.schedule()) == mix.updates
+    two = BoardMix.parse({"13": 1, "19": 3}, 201, 11)
+    assert two.games == {"13": 50, "19": 151}
+    assert list(two.shards()) == [(0, 50, BOARDS["13"], True), (50, 128, BOARDS["19"], True),
+                                  (178, 23, BOARDS["19"], False)]
+    assert Counter(two.schedule()) == {"13": 3, "19": 8}
+
+
+@pytest.mark.parametrize("weights", [None, {}, {"19": 1}, {"9": 1, "17": 1}, {"19": True, "13": 1},
+                                     {"19": 1, "13": 0}, {"19": 1, "13": .1}, {"19": 1000, "9": 1}])
+def test_invalid_weights(weights):
+    with pytest.raises(ValueError, match="board_mix"):
+        operator_job.parse_job({**example(), "self_play": {"board_mix": weights}})
+
+
+def test_disallow_ambiguous_modes():
+    job = example()
+    job["self_play"]["rules"] = "mixed"
+    with pytest.raises(ValueError, match="board_mix"):
+        operator_job.parse_job(job)
+    with pytest.raises(ValueError, match="one update"):
+        BoardMix.parse({"19": 2, "13": 1}, 12, 1)
+
+
+def test_shared_parameters_and_gradients(tmp_path):
+    path = tmp_path / "S1.pt"
+    scratch_parent(path)
+    learner = OrdinaryTrainer(path, seed=7, learning_rate=.0001, batch_size=2)
+    for board in BOARDS.values():
+        model = learner.board_model(board)
+        source = dict(learner.model.named_parameters())
+        assert all(p is source[k] for k, p in model.named_parameters())
+        assert model.blocks[0].message.neighbors[0, -1] == board.width - 1
+        learner.optimizer.zero_grad(set_to_none=True)
+        value = model.forward_auxiliary(torch.ones(2, *board.observation_shape))[1]
+        value[:, 0].sum().backward()
+        assert learner.model.input_projection.weight.grad.abs().sum() > 0
+
+
+def test_mixed_generation_and_reload(tmp_path):
+    torch.set_num_threads(1)
+    path = tmp_path / "S1.pt"
+    scratch_parent(path)
+    ref = CheckpointRef("torus9", "source", path.stem, 0, path.name, file_sha256(path))
+    parent = SimpleNamespace(ref=ref, path=path, generation=0)
+    weights = {"19": 2, "13": 1, "9": 1}
+    mix = BoardMix.parse(weights, 8, 4)
+    base = EffectiveConfig(
+        topology="torus9", compatibility={"input_channels": 5, "board_spec": asdict(TORUS9),
+            "architecture_id": SCRATCH_ARCHITECTURE_ID, "target_fingerprint": TORUS9.target_fingerprint()},
+        self_play={"komi": 1.5}, training={"optimizer": "Adam", "weight_decay": 0., "l2_sp": False},
+        replay={"cap": None}, execution={"training_master_seed": 7, "selfplay_master_seed": 99},
+        extensions={"training_driver": SCHEMA, "scratch_parent": ref.to_dict()}).to_dict()
+    job = example()
+    settings = dict(job["training"], games_per_iteration=8, updates_per_iteration=4,
+                    mcts_simulations=1, batch_size=2, replay_generations=2)
+    cfg = operator_job._effective(base, settings, job["arena"], {"board_mix": weights}, daoqi=True)
+    assert "referee" not in cfg["self_play"] and "referee" not in cfg["arena"]
+    cfg["execution"].update(device="cpu", workers=1)
+    root, resolved = ProductionLineage(tmp_path).prepare(
+        topology="torus9", lineage_id="online", parent=parent, effective_config=EffectiveConfig.from_dict(cfg),
+        experiment_id="test", arm_id="test")
+    output = OutputLineage("torus9", root.name, root)
+    for generation in (1, 2):
+        with _test_authority():
+            result = GenerationRunner(production_path_for("torus9")).run(
+                ResolvedGenerationInput(parent, generation, resolved, output))
+        parent = ArtifactResolver(tmp_path).checkpoint(result.checkpoint)
+        raw = torch.load(parent.path, weights_only=True)
+        assert raw["metadata"]["board_targets"] == mix.targets
+        assert raw["ordinary_update"] == generation * 4
+        assert all(s["step"] == 1 + generation * 4 for s in raw["optimizer_state_dict"]["state"].values())
+        assert len(raw["replay_buckets"]) == generation
+        assert raw["validation_buckets"][0]["generation"] == 1
+        train = load_replay(raw["replay_buckets"], split="train", mix=mix)
+        held = load_replay(raw["validation_buckets"], split="validation", mix=mix)
+        assert len(train) == generation * 8 - 3 and len(held) == 3
+        assert not {g["game_id"] for g in train} & {g["game_id"] for g in held}
+        assert {g["pi"].shape[1] for g in train} == {82, 170, 362}
+        summary = json.loads((root / f"iter-{generation:02d}-summary.json").read_text())
+        metrics = json.loads((root / "training" / f"iter-{generation:02d}.json").read_text())
+        assert [row["board_size"] for row in metrics["updates"]] == list(mix.schedule())
+        for key in weights:
+            stats = summary["boards"][key]
+            assert stats["fresh"]["games"] == mix.games[key] and stats["validation_games"] == 1
+            assert stats["updates"] == mix.updates[key]
+            assert {"wdl", "policy", "score_mae_points"} <= stats["validation"].keys()
+            if generation == 2:
+                assert stats["baseline_validation"] == previous[key]["validation"]
+        previous = summary["boards"]
+    with pytest.raises(ValueError, match="board_mix"):
+        load_replay(raw["replay_buckets"], split="train")
+    raw["replay_buckets"][0]["shards"][0]["board_size"] = "19"
+    with pytest.raises(ValueError, match="contract"):
+        load_replay(raw["replay_buckets"], split="train", mix=mix)
+    continued = operator_job.compile_job(
+        {**example(), "parent": "online/M2", "run_id": "continued"}, runs_root=tmp_path)
+    plan = continued["workflow"]["steps"][0]["config"]
+    assert plan["effective_config"]["replay"]["board_targets"] == mix.targets
+    assert "referee=" not in plan["arena_profile"] and plan["arena_profile"].startswith("torus9|")
+    base = operator_job._base_config(parent)
+    with pytest.raises(ValueError, match="explicit mix"):
+        operator_job._effective(base, settings, job["arena"], daoqi=True)
+    with pytest.raises(ValueError, match="fresh scratch"):
+        operator_job._effective(base, settings, job["arena"], {"board_mix": {"13": 1, "19": 1}}, daoqi=True)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_full_width_cuda_batches_share_adam(tmp_path):
+    """Exercise the S118 architecture with synthetic weights and native B64 batches."""
+    from gocube_golden.model_factory import model_metadata
+    from gocube_golden.orchestrator_v2.scratch_benchmark import synthetic_window
+    from gocube_golden.orchestrator_v2.scratch_training import ScratchTrainer
+    from gocube_golden.torus9_adaptation import save_torch
+
+    scratch = ScratchTrainer({
+        "batch_size": 2, "gradient_clip": 1., "initialization_seed": 4, "training_seed": 7,
+        "hidden": 128, "blocks": 16, "schedule": {"rates": [.001]},
+        "adam": {"beta1": .9, "beta2": .999, "eps": 1e-8, "weight_decay": 0.},
+    }, "cpu")
+    with _test_authority():
+        scratch.step(synthetic_window())
+    path = tmp_path / "S1.pt"
+    save_torch(path, {"metadata": {**model_metadata(scratch.model), "optimizer_step": 1},
+                      "sampler": [7, 2], "model_state_dict": scratch.model.state_dict(),
+                      "optimizer_state_dict": scratch.optimizer.state_dict()})
+    learner = OrdinaryTrainer(path, seed=7, learning_rate=.000025, batch_size=64, device="cuda")
+    with _test_authority():
+        for index, board in enumerate(BOARDS.values(), 2):
+            game = {"observation": torch.ones(1, *board.observation_shape),
+                    "pi": torch.full((1, board.action_count), 1 / board.action_count),
+                    "ownership": torch.zeros(1, board.point_count, dtype=torch.long),
+                    "score": torch.zeros(1), "z": torch.tensor([[1., 0., 0.]])}
+            original = learner.model.input_projection.weight.detach().clone()
+            learner.step([game], board=board)
+            assert not torch.equal(original, learner.model.input_projection.weight)
+            assert all(s["step"] == index for s in learner.optimizer.state.values())
+
+
+@pytest.mark.parametrize("size", ["13", "19"])
+def test_trace_reconstructs_last_point_and_pass(size):
+    from dataclasses import replace
+    from gocube_golden import torus9_monolith as core
+    from gocube_golden.state import PASS, initial_state
+    from gocube_golden.torus9_adaptation import game_targets, validate_game
+
+    board = BOARDS[size]
+    n = board.point_count
+    actions = (n - 1, PASS, PASS)
+    positions = []
+    for i, action in enumerate(actions):
+        index = n if action == PASS else action
+        visits = tuple(int(j == index) for j in range(n + 1))
+        positions.append(core.Torus9SelfPlayPosition(
+            i + 1, {"trace_prefix": i}, "WHITE" if i == 1 else "BLACK", visits,
+            tuple(map(float, visits)), action, i, "actor"))
+    game = core.Torus9SelfPlayGameRecord(
+        run_id="fixture", game_id="game", profile_id=core.profile_id_for(board),
+        profile_fingerprint=board.target_fingerprint(), selfplay_contract_id=core.search_id_for(board),
+        selfplay_contract_fingerprint="search", model_checkpoint_label="S1", model_hash="actor",
+        checkpoint_artifact_hash="fixture", git_commit="fixture", git_tree="fixture", git_worktree_clean=True,
+        master_seed=1, game_seed=2, start_state=core.torus9_state_identity(
+            initial_state(topology=board.graph, komi=board.komi), board=board),
+        positions=tuple(positions), final_action_trace=actions, formal_result="BLACK", technical_termination=None)
+    row = game_targets(game, board=board)
+    validate_game(row, board=board)
+    assert row["observation"][1, 1, -1] == 1
+    assert row["pi"].argmax(1).tolist() == [n - 1, n, n]
+    assert row["score"][0].item() == pytest.approx((n - 1.5) / (n + .5))
+    with pytest.raises(ValueError, match="trace"):
+        replace(game, final_action_trace=(0, PASS, PASS)).validate(board=board)
+    with pytest.raises(ValueError, match="trace"):
+        replace(game, positions=(replace(positions[0], state={"trace_prefix": 1}),
+                                 *positions[1:])).validate(board=board)
