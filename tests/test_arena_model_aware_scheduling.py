@@ -314,3 +314,43 @@ def test_arena_worker_interleaves_blocked_lanes_and_replenishes(monkeypatch):
     done = next(message for message in events if message.get("kind") == "done")
     assert done["used_lane_ids"] == [0, 1]
     assert done["lane_replenishments"] == 2
+
+
+def test_shared_arena_batch_preserves_worker_views_and_shuffled_rows():
+    import torch
+    from tools.arena_engine import _batch_slots, _scatter_heads
+
+    inputs = torch.arange(12.).reshape(3, 4, 1).share_memory_()
+    policy = torch.full((3, 4, 4), -1.).share_memory_()
+    wdl = torch.full((3, 4, 3), -1.).share_memory_()
+    workers = [(policy[i], wdl[i]) for i in range(3)]
+    segments = [
+        {"worker_id": 2, "lane_id": 1, "rows": 2},
+        {"worker_id": 0, "lane_id": 3, "rows": 1},
+        {"worker_id": 1, "lane_id": 0, "rows": 1},
+    ]
+    slots = _batch_slots(segments, 3, 4)
+    batch = inputs.flatten(0, 1).index_select(0, slots)
+    assert batch.flatten().tolist() == [9., 10., 3., 4.]
+    # The shared inference owner returns two strided views of one CPU batch.
+    outputs = batch + torch.arange(7.)
+    _scatter_heads(policy, wdl, slots, outputs[:, :4], outputs[:, 4:])
+    for index, (worker, lane) in enumerate(((2, 1), (2, 2), (0, 3), (1, 0))):
+        p, w = workers[worker]
+        assert torch.equal(p[lane], outputs[index, :4])
+        assert torch.equal(w[lane], outputs[index, 4:])
+    assert (policy == -1).sum() == 8 * 4
+    assert (wdl == -1).sum() == 8 * 3
+
+
+@pytest.mark.parametrize("worker,lane,rows", [
+    (-1, 0, 1), (2, 0, 1), (0, -1, 1), (0, 3, 2), (0, 2, 0), (1, 1, 2),
+])
+def test_arena_batch_rejects_invalid_or_overlapping_slots(worker, lane, rows):
+    from tools.arena_engine import _batch_slots
+
+    with pytest.raises(RuntimeError, match="worker slots"):
+        _batch_slots([
+            {"worker_id": 1, "lane_id": 2, "rows": 1},
+            {"worker_id": worker, "lane_id": lane, "rows": rows},
+        ], 2, 4)
