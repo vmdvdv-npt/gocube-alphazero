@@ -139,3 +139,39 @@ def test_pass_alive_does_not_auto_end_but_daoqi_scores_dead_stone_differently(or
     assert reference["formal_area"][point("A9")] == reference["formal_area"][white] == 1
     assert reference["final_score"] == -79.5
     assert score.margin_black == 76.5
+
+
+def test_golden2_against_native_daoqi_on_all_sizes():
+    """Golden-2 must agree even if a mismatch would preserve the final margin."""
+    from dataclasses import replace
+    from gocube_golden import golden2
+    from gocube_golden.golden2_verify import SIZES, build_reference, compare_reference, invasion, synthetic_trace
+    from test_golden2 import large_atari, play, seki
+
+    with build_reference() as binary:
+        for size in SIZES:
+            cases = [[PASS, PASS], invasion(size), invasion(size, capture=True),
+                     [PASS] + invasion(size)]
+            if size == 9:
+                cases += [large_atari(width=3) + [PASS, PASS], [PASS] + large_atari(width=3) + [PASS, PASS],
+                          seki(), large_atari() + [PASS, PASS], large_atari() + [30, PASS, PASS],
+                          [local_action(m) for m in SEAM_CAPTURE] + [PASS, PASS],
+                          [local_action(m) for m in triple_ko_history() + TRIPLE_KO_CAPTURES[:-1]] + [PASS, PASS]]
+            cases += [synthetic_trace(size, seed) for seed in range(12)]
+            for moves in cases:
+                state = play(moves, size)
+                score = golden2.score_terminal(state)
+                compare_reference(binary, state, moves, score)
+
+        moves = [0, 1, PASS, PASS]
+        state = play(moves)
+        score = golden2.score_terminal(state)
+        with pytest.raises(ValueError, match="ownership"):
+            compare_reference(binary, state, moves,
+                              replace(score, ownership=(2, 1, *score.ownership[2:])))
+        with pytest.raises(ValueError, match="board"):
+            compare_reference(binary, state, [2, 1, PASS, PASS], score)
+        with pytest.raises(ValueError, match="Score mismatch"):
+            compare_reference(binary, state, moves, replace(score, winner="BLACK"))
+        with pytest.raises(ValueError, match="illegal move"):
+            compare_reference(binary, state, [0, 0, PASS, PASS], score)
