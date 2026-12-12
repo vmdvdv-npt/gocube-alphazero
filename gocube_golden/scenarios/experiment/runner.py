@@ -23,7 +23,7 @@ import uuid
 from ...process_supervision import atomic_write_text
 from ...provenance import canonical_json
 from ...notifications import coerce_event_sink, operator_event
-from ...orchestrator_v2.arena_runner import ArenaRunRequest, ArenaRunResult, ArenaRunnerV2, torus9_startset_ref
+from ...orchestrator_v2.arena_runner import ArenaRunRequest, ArenaRunResult, ArenaRunnerV2
 from ...orchestrator_v2.artifact_resolver import ArtifactResolver, ResolvedCheckpointNode, ResolvedEffectiveConfig
 from ...orchestrator_v2.contracts import CheckpointRef, EvaluationIdentity, StartsetRef
 from ...orchestrator_v2.experiment_plan import (
@@ -729,7 +729,10 @@ class ExperimentRunnerV2:
         if startset is None:
             if self.config.topology != "torus9":
                 raise ValueError("arena_startset is required for non-torus9 experiments")
-            startset = torus9_startset_ref(master_seed=arena_master_seed, games=arena_config.games)
+            from ...orchestrator_v2.topology_binding import evaluation_topology, get_topology_binding
+            target = evaluation_topology(arena_profile, self.config.topology)
+            startset = get_topology_binding(target).arena_startset(
+                master_seed=arena_master_seed, games=arena_config.games)
         request = ArenaRunRequest(
             candidate=candidate,
             reference=reference,

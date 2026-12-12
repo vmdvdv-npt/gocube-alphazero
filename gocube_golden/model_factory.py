@@ -128,6 +128,18 @@ def transfer_model(source, board: BoardSpec):
     """Explicit size change. Copy all learned tensors and rebuild graph buffers."""
     if not source.architecture_config.get("training_ready"):
         raise ValueError("Board transfer requires a training-ready model")
+    return _copy_to_board(source, board)
+
+
+def inference_board_model(source, board: BoardSpec):
+    """Also allow the inference-only, folded M137 weights for Arena."""
+    if (not isinstance(source, (ScratchGraphNet, Torus9M137FiveChannelGraphNet))
+            or source.board != TORUS9 or board.input_channels != 5):
+        raise ValueError("Arena transfer requires a five-channel Torus9 network")
+    return _copy_to_board(source, board).eval().requires_grad_(False)
+
+
+def _copy_to_board(source, board):
     target = new_model(hidden=source.hidden, blocks=source.blocks_count, board=board)
     parameters = dict(source.named_parameters())
     if parameters.keys() != dict(target.named_parameters()).keys():

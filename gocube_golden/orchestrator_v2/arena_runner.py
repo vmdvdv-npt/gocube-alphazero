@@ -14,7 +14,7 @@ from ..notifications import EventType, OperatorEvent, coerce_event_sink
 from .version import require_v2_process
 from .supervisor import SupervisorPolicy
 from tools.arena_daoqi import DaoqiPlayer
-from tools.arena_profiles import get_profile
+from tools.arena_profiles import LARGE_TORI, get_profile
 
 ARENA_RESULT_PROVENANCE_SCHEMA = _core.ARENA_RESULT_PROVENANCE_SCHEMA
 ArenaRunRequest = _core.ArenaRunRequest
@@ -145,7 +145,7 @@ class ArenaRunner(_core.ArenaRunner):
         )
         event = OperatorEvent.create(
             EventType.ARENA_STARTED,
-            topology=request.candidate.topology,
+            topology=request.evaluation_topology,
             owner_type="evaluation",
             owner_id=evaluation_id,
             action_id=evaluation_id,
@@ -189,11 +189,12 @@ class ArenaRunner(_core.ArenaRunner):
         }
         candidate = request.candidate_label or request.candidate.checkpoint_id
         reference = request.reference_name
-        report_name = "summary.json" if isinstance(request.reference, DaoqiPlayer) else "result.json"
+        use_summary = isinstance(request.reference, DaoqiPlayer) or request.evaluation_topology in LARGE_TORI
+        report_name = "summary.json" if use_summary else "result.json"
         report = result.output_dir / report_name
         event = OperatorEvent.create(
             EventType.ARENA_COMPLETED,
-            topology=request.candidate.topology,
+            topology=request.evaluation_topology,
             owner_type="evaluation",
             owner_id=result.evaluation_id,
             action_id=result.evaluation_id,
@@ -259,7 +260,7 @@ class ArenaRunner(_core.ArenaRunner):
                 self.event_sink.publish(
                     OperatorEvent.create(
                         EventType.ARENA_FAILED,
-                        topology=request.candidate.topology,
+                        topology=request.evaluation_topology,
                         owner_type="evaluation",
                         owner_id=evaluation_id,
                         action_id=evaluation_id,

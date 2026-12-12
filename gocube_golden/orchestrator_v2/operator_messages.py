@@ -81,7 +81,8 @@ def format_training_started(*, topology: str, lineage_id: str, parent_label: str
         mix = BoardMix.parse(self_play["board_mix"], games, steps)
         sampling_text = ", ".join(f"{size}×{size} {mix.games[size]} games / {mix.updates[size]} updates"
                                   for size in mix.games)
-        sampling_text += " (uniform positions per size, Arena 9×9)"
+        size = arena.get("board_size", 9)
+        sampling_text += f" (uniform positions per size, Arena {size}×{size})"
     if self_play.get("rules") == "mixed":
         sampling_text = "50% chinese / 50% japanese, uniform positions within each profile"
     parent_sampling = _pick(parent_training, "sampling")
@@ -97,6 +98,9 @@ def format_training_started(*, topology: str, lineage_id: str, parent_label: str
             lines.append(f"Arena cadence=every {arena_cadence} generations")
         if arena_reference:
             lines.append(f"Arena reference={arena_reference}")
+        if "board_size" in arena:
+            size = arena["board_size"]
+            _line(lines, "Board", f"{size}×{size}")
         _line(lines, "Games", getattr(arena_config, "games", None))
         _line(lines, "MCTS", arena_sims, " sims")
     return "\n".join(lines).rstrip()

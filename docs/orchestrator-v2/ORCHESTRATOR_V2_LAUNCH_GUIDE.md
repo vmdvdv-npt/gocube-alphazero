@@ -102,17 +102,18 @@ Samples = batch_size × updates_per_iteration, с выборкой позици�
 отвергаются. Используются стандартные active games 4/worker и inference batch cap
 64 / wait 1 ms; публичных переключателей этих лимитов нет.
 
-`arena`: `every_iterations`=5, `games`=192, `mcts_simulations`=128,
-необязательные boolean `tree_reuse` и `compare_to_parent`. Games — чётное число ≥64; budgets положительные.
+В `arena` по умолчанию действуют `every_iterations`=5, `games`=192,
+`mcts_simulations`=128, [`board_size`](#arena-на-больших-досках)=9.
+Доступны необязательные boolean `tree_reuse` и `compare_to_parent`. Games — чётное число ≥64; budgets положительные.
 Arena использует paired starts/color swap, noise off, temperature 0,
-cpuct 1.25, FPU 0, watchdog 1000, komi 1.5; resignation/fast search отключены.
+cpuct 1.25, FPU 0, watchdog 1000 на 9×9, komi 1.5. Resignation и fast search отключены.
 `compare_to_parent: true` доступен для ordinary continuous training: каждая
 плановая арена сравнивает новое поколение с исходным parent job. Так можно
 сравнивать все поколения с фиксированным чемпионом. Арена остаётся диагностической:
 она не останавливает обучение и не выбирает нового parent. Без этого поля
 сохраняется сравнение с checkpoint на `every_iterations` поколений раньше.
 `tree_reuse` включайте явно и одинаково для сравниваемых сетей. Для A/B arena
-доступны games, mcts_simulations, tree_reuse и общий master_seed. Offline
+доступны games, mcts_simulations, board_size, tree_reuse и общий master_seed. Offline
 дополнительно принимает reference для сравнений всех финалов с одной
 зарегистрированной моделью. Публичного arm-specific arena seed нет.
 
@@ -288,8 +289,8 @@ Learning rate, batch и clipping задаёт новый job. Offline-распи
 нового self-play. Номер следующего M определяется поколением в графе плюс один.
 
 Для 13×13 и 19×19 доступен [контракт переноса и одиночной генерации](operator-job.md#перенос-на-другую-доску).
-Автоматическая Arena и судья Дао-ци остаются на Torus9. Для больших досок
-предстоит откалибровать коми и подготовить профили Arena со стартовыми позициями.
+Для сравнения двух сетей на 13×13, 16×16 или 19×19 укажите
+[размер доски Arena](#arena-на-больших-досках).
 
 ### Обучение S118000 на нескольких размерах тора
 
@@ -350,7 +351,8 @@ Learning rate, batch и clipping задаёт новый job. Offline-распи
 свежих обучающих партий каждого размера. Смотрите раздел `boards` в
 `iter-*-summary.json` для сравнения `baseline_validation` и `validation`
 каждого размера, числа партий, отсечек и позиций. Общие метрики взвешены
-по числу обновлений. Arena оценивает силу игры только на 9×9.
+по числу обновлений. По умолчанию Arena играет на 9×9. Размер оценки
+можно задать отдельно через `arena.board_size`.
 
 ## Offline A/B/C: готовый replay без единой self-play игры
 
@@ -650,7 +652,47 @@ production Arena; малая выборка даёт лишь ограничен
 winner_selection заменяет parent, запрещает A/B и требует iterations>0/null.
 Ничья или невалидная арена останавливают workflow без скрытого выбора.
 `arenas` принимает id, candidate, reference, games, mcts_simulations, master_seed,
-tree_reuse; winner_selection — те же поля без id. Default master_seed=2026092902.
+tree_reuse и board_size. Для winner_selection доступны те же поля без id. Default master_seed=2026092902.
+
+### Arena на больших досках
+
+[Пример S118000 против S114000](../../configs/operator/arena-torus-13-16-19-v1.json)
+задаёт три последовательных матча по 192 партии с 64 симуляциями на ход.
+Для проверки укажите каталог, в котором зарегистрированы обе модели.
+
+```bash
+.venv/bin/python -m gocube_golden.orchestrator_v2.production_entrypoint job configs/operator/arena-torus-13-16-19-v1.json --runs-root /absolute/path/runs --check
+```
+
+Проверьте в плане три разных `profile` с префиксами `torus13|`, `torus16|`
+и `torus19|`. После проверки та же команда без `--check` запускает задание.
+Для одного матча оставьте один элемент `arenas` и задайте новый `run_id`.
+
+* `board_size` принимает целое число 9, 13, 16 или 19. Без поля сохраняется
+  прежний режим 9×9. В `arena` значение задаёт размер периодических матчей
+  и общий размер по умолчанию. Его можно переопределить в `arenas[]`,
+  `final_arena`, `winner_selection` и `ab_tests[].arena`. Для последовательной
+  серии задайте `arena_series.board_size`, для offline scratch — `offline_scratch.arena.board_size`.
+* Оставьте `topology` равной `torus9` для задания с двумя зарегистрированными
+  моделями Torus9 5CH (scratch, включая board_mix, или производные M137).
+  Для каждой сети Arena проверяет исходный снимок, переносит параметры
+  в памяти и строит таблицу соседей выбранного тора. Размер оценки
+  не меняет self-play, replay, веса и Adam.
+* На больших досках используется судья Golden с коми 1,5. Коми для этих
+  размеров не калибровали. Поддерживается `tree_reuse`. Для каждой пары
+  генерируется уникальная стартовая позиция по `master_seed`, с 2, 4, …, 16
+  легальными ходами без паса по очереди. Обе партии восстанавливают полную
+  историю и меняют цвета игроков. Лимит ходов после старта равен
+  1000 × площадь / 81 с округлением вверх. При достижении лимита без
+  результата партия получает техническое завершение.
+* Отдельные матчи записываются в `runs/torus<N>/evaluations/<evaluation-id>/`.
+  В `summary.json` указаны `board_size`, `topology_fingerprint` и W/L/D.
+  Периодические матчи внутри одной линии сохраняют её каталог `arena/`.
+  Размер входит в идентификаторы профиля и стартовой выборки.
+* Эти матчи требуют двух моделей. Внешний соперник Daoqi на 16×16
+  по-прежнему использует отдельный протокол с `external_player.board_size`.
+  Не задавайте для него общий `board_size`. Режимы 12CH с признаками
+  правил доступны только на 9×9.
 
 ### Судья Дао-ци (Daoqi) в Torus9
 
@@ -1077,7 +1119,7 @@ Policy Surprise weight. This provenance does not change either sampler or Adam.
 маркера ломают contract test и блокируют новый запуск. Старые job продолжают
 исполняться на своём прежнем commit; новую инструкцию читайте вместе с этим pin.
 
-<!-- reviewed-interface-sha256: bd2b33f5b6b24540ab9e4be6dcd4db03b6c84f57e5549b76031ec4bd5a71abfe -->
+<!-- reviewed-interface-sha256: 6d9e6f33121249dc582f0c28473ece6ff16b283e87a832651704b6c599efb6d4 -->
 
 ## B64 bounded performance audit
 

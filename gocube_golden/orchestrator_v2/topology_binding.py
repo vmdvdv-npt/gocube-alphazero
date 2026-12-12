@@ -8,11 +8,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Mapping
 
+from tools.arena_profiles import LARGE_TORI, arena_move_limit
 from ..artifact_graph import EffectiveConfig
 from .contracts import ArtifactRef, StartsetRef
 
 TORUS_TRAINING = ("torus9", "torus13", "torus19")
-SUPPORTED_TOPOLOGIES = (*TORUS_TRAINING, "cube2", "cube3", "cube4", "cube5", "cube6", "cube7")
+TORUS_ARENA = ("torus9", *LARGE_TORI)
+SUPPORTED_TOPOLOGIES = (*TORUS_ARENA, "cube2", "cube3", "cube4", "cube5", "cube6", "cube7")
 
 
 def _required(mapping: Mapping[str, object], names: tuple[str, ...], label: str) -> object:
@@ -48,10 +50,13 @@ def _torus_profile_id(config: EffectiveConfig) -> str:
     simulations = int(arena.get("simulations", arena.get("mcts_simulations", 64)))
     if simulations <= 0:
         raise ValueError("Torus9 Arena simulations must be a positive integer")
-    komi = float(arena.get("komi", config.self_play.get("komi", 0.5)))
+    size = arena.get("board_size", LARGE_TORI.get(config.topology, 9))
+    if type(size) is not int or size not in (9, *LARGE_TORI.values()):
+        raise ValueError("Unsupported Arena board_size")
+    komi = float(arena.get("komi", config.self_play.get("komi", 0.5 if size == 9 else 1.5)))
     cpuct = float(arena.get("cpuct", 1.25))
     fpu = float(arena.get("fpu", 0.0))
-    watchdog = int(arena.get("watchdog", arena.get("technical_move_limit", 500)))
+    watchdog = int(arena.get("watchdog", arena.get("technical_move_limit", 500 if size == 9 else arena_move_limit(size))))
     compatibility = config.compatibility
     channels = compatibility.get("input_channels")
     if channels is None:
@@ -59,7 +64,7 @@ def _torus_profile_id(config: EffectiveConfig) -> str:
         if isinstance(shape, (list, tuple)) and shape:
             channels = shape[0]
     profile = (
-        f"torus9|komi={komi:g}|simulations={simulations}"
+        f"torus{size}|komi={komi:g}|simulations={simulations}"
         f"|cpuct={cpuct:g}|fpu={fpu:g}|watchdog={watchdog}"
     )
     if channels == 5:
@@ -83,29 +88,32 @@ class TopologyBinding:
         if self.topology in TORUS_TRAINING:
             from .torus9_production import Torus9ProductionGenerationPath
             return Torus9ProductionGenerationPath(topology=self.topology)
+        if self.topology in TORUS_ARENA:
+            raise ValueError(f"No training path for {self.topology}")
         from .cube_production_recovery import CubeProductionGenerationPath
         return CubeProductionGenerationPath(size=int(self.cube_size))
 
-    def _require_arena(self):
-        if self.topology in TORUS_TRAINING and self.topology != "torus9":
-            raise ValueError(f"No calibrated Arena profile or startset for {self.topology}")
-
     def default_arena_profile(self, config: EffectiveConfig) -> str:
-        self._require_arena()
         if config.topology != self.topology:
             raise ValueError("topology binding received an effective config for another topology")
-        if self.topology == "torus9":
-            return _torus_profile_id(config)
+        if self.topology in TORUS_ARENA:
+            return self.validate_arena_profile(_torus_profile_id(config), config)
         from tools.arena_profiles.cube_v2 import CubeV2ArenaProfile
         return CubeV2ArenaProfile(size=int(self.cube_size), search_config=_cube_arena_search(config)).profile_id
 
     def validate_arena_profile(self, profile: str, config: EffectiveConfig) -> str:
         from tools.arena_profiles import get_profile
 
-        self._require_arena()
         if not isinstance(profile, str) or not profile:
             raise ValueError("arena_profile must be a non-empty string")
         resolved = get_profile(profile)
+        if self.topology in TORUS_ARENA and hasattr(resolved, "board"):
+            if (self.topology not in ("torus9", resolved.board.name) or config.topology != self.topology
+                    or config.compatibility.get("input_channels") != 5):
+                raise ValueError("Arena requires matching native or Torus9 five-channel checkpoints")
+            return profile
+        if self.topology in LARGE_TORI:
+            raise ValueError(f"Arena profile is not compatible with topology={self.topology}")
         if self.topology == "torus9":
             if profile == "torus9" or profile.startswith("torus9|") or profile.startswith("torus9-komi-calibration|"):
                 # Search/rules values are owned by this evaluation run.  The
@@ -137,12 +145,11 @@ class TopologyBinding:
         return profile
 
     def arena_startset(self, *, master_seed: int, games: int) -> StartsetRef:
-        self._require_arena()
         if games <= 0 or games % 2:
             raise ValueError("Arena games must be a positive even number")
-        if self.topology == "torus9":
-            from .arena_runner import torus9_startset_ref
-            return torus9_startset_ref(master_seed=master_seed, games=games)
+        if self.topology in TORUS_ARENA:
+            from ._arena_runner_core import _paired_starts
+            return _paired_starts(self.topology, master_seed, games)
         from ..cube_arena_startset_v1 import build_cube_arena_startset
 
         startset = build_cube_arena_startset(
@@ -162,9 +169,15 @@ class TopologyBinding:
         )
 
 
+def evaluation_topology(profile: str, source: str) -> str:
+    """Torus9 checkpoints can play on a larger graph without changing ownership."""
+    name = profile.partition("|")[0]
+    return name if name in LARGE_TORI else source
+
+
 def get_topology_binding(topology: str) -> TopologyBinding:
     value = str(topology)
-    if value in TORUS_TRAINING:
+    if value in TORUS_ARENA:
         return TopologyBinding(value, None)
     if value in SUPPORTED_TOPOLOGIES:
         return TopologyBinding(value, _cube_size(value))

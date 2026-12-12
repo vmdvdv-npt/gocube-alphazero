@@ -40,6 +40,7 @@ from .immutable_runtime import (
     execution_commit_from_lineage,
 )
 from .version import require_v2_process
+from .topology_binding import evaluation_topology, get_topology_binding
 from .supervisor import SupervisorAction, SupervisorPolicy, SupervisorV2
 from ..process_supervision import atomic_write_json, process_group_exists
 
@@ -50,7 +51,7 @@ from tools.arena import (
 )
 from tools.arena_engine import ArenaExecutionConfig
 from tools.arena_daoqi import DaoqiPlayer
-from tools.arena_profiles import get_profile
+from tools.arena_profiles import LARGE_TORI, get_profile
 
 
 def torus9_startset_ref(*, master_seed: int, games: int) -> StartsetRef:
@@ -116,6 +117,16 @@ class ArenaRunRequest:
                 raise ValueError("Torus16 requires a Torus9 source and Daoqi16")
         elif self.candidate.topology != self.reference.topology:
             raise ValueError("Arena players must share topology")
+        if self.profile != "torus16" and self.evaluation_topology in LARGE_TORI:
+            if isinstance(self.reference, DaoqiPlayer):
+                raise ValueError("Large-board Golden Arena requires two checkpoints")
+            for player in (self.candidate, self.reference):
+                binding = get_topology_binding(player.topology)
+                binding.validate_arena_profile(self.profile, player.effective_config.config)
+            if self.startset != _paired_starts(self.evaluation_topology, self.master_seed, self.config.games):
+                raise ValueError("Large-board Arena startset mismatch")
+            if self.scientific_contract is not None and self.scientific_contract != get_profile(self.profile).scientific_contract(self.config):
+                raise ValueError("Large-board Arena scientific contract mismatch")
         if isinstance(self.reference, DaoqiPlayer):
             profile = get_profile(self.profile)
             if (self.output_dir is not None or profile.referee != "daoqi" or profile.komi != 1.5
@@ -144,6 +155,10 @@ class ArenaRunRequest:
                 raise ValueError(
                     "custom Arena output_dir must be inside the lineage arena directory"
                 ) from exc
+
+    @property
+    def evaluation_topology(self) -> str:
+        return evaluation_topology(self.profile, self.candidate.topology)
 
     @property
     def reference_name(self) -> str:
@@ -530,10 +545,10 @@ class ArenaRunner:
             )
         else:
             if self.runs_root is None:
-                output = evaluation_dir(request.reference.topology, run_id).resolve()
+                output = evaluation_dir(request.evaluation_topology, run_id).resolve()
             else:
                 output = run_storage.evaluation_dir(
-                    request.reference.topology, run_id, runs_root=self.runs_root,
+                    request.evaluation_topology, run_id, runs_root=self.runs_root,
                 ).resolve()
 
         reclaimed_output = False

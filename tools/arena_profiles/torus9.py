@@ -38,7 +38,7 @@ from gocube_golden.torus9 import (
     torus9_state_from_identity,
 )
 from gocube_golden.torus9_m137_5ch import (
-    M137_FIVE_CHANNEL_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_ID, ScratchGraphNet,
+    BOARD_ARCHITECTURE_ID, M137_FIVE_CHANNEL_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_ID, ScratchGraphNet,
     build_m137_five_channel_observation, build_five_channel_observation,
     RULES_ARCHITECTURE_ID, rule_search_logits,
 )
@@ -319,7 +319,7 @@ class Torus9ArenaProfile:
                 raise ValueError("Rule-conditioned Arena requires komi=1.5 and the rules observation")
             self.observation_shape = TORUS9_RULES.observation_shape
         else:
-            self.observation_shape = (5 if self._five_channel else 6, TORUS9_POINT_COUNT)
+            self.observation_shape = (5 if self._five_channel else 6, self.topology.point_count)
 
     def _configure_referee(self, referee: str) -> None:
         if referee not in ("golden", "daoqi", *rule_play.MODES):
@@ -391,11 +391,12 @@ class Torus9ArenaProfile:
         architecture = metadata.get("architecture_config")
         if not isinstance(architecture, Mapping):
             raise ValueError("Torus9 checkpoint architecture metadata is malformed")
-        is_five_channel = metadata.get("architecture_id") in (M137_FIVE_CHANNEL_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_ID)
+        native_board = metadata.get("architecture_id") == BOARD_ARCHITECTURE_ID
+        is_five_channel = native_board or metadata.get("architecture_id") in (M137_FIVE_CHANNEL_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_ID)
         if is_five_channel:
             if architecture.get("input_channels") != 5:
                 raise ValueError("Torus9 5CH checkpoint input_channels drift")
-            if metadata.get("observation_shape") != [5, TORUS9_POINT_COUNT]:
+            if metadata.get("observation_shape") != [5, self.topology.point_count if native_board else TORUS9_POINT_COUNT]:
                 raise ValueError("Torus9 5CH checkpoint observation shape drift")
         else:
             metadata_komi = float(metadata.get("komi", -1.0))
@@ -427,7 +428,7 @@ class Torus9ArenaProfile:
             if model_hash(model) != identity.model_hash:
                 raise RuntimeError("Experimental model identity changed")
             return model.to(device).eval()
-        if identity.metadata.get("architecture_id") in (M137_FIVE_CHANNEL_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_ID, RULES_ARCHITECTURE_ID):
+        if identity.metadata.get("architecture_id") in (M137_FIVE_CHANNEL_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_ID, BOARD_ARCHITECTURE_ID, RULES_ARCHITECTURE_ID):
             try:
                 payload = torch.load(identity.path, map_location=device, weights_only=False)
             except TypeError:
@@ -436,11 +437,13 @@ class Torus9ArenaProfile:
                 raise ValueError("Torus9 5CH checkpoint payload is malformed")
             from gocube_golden.board_spec import TORUS9
             from gocube_golden.model_factory import load_model
-            if (identity.metadata["architecture_id"] == SCRATCH_ARCHITECTURE_ID
+            if (identity.metadata["architecture_id"] in (SCRATCH_ARCHITECTURE_ID, BOARD_ARCHITECTURE_ID)
                     and not identity.metadata.get("diagnostic_only")
                     and payload.get("metadata") != {k: v for k, v in identity.metadata.items() if k != "artifact_sha256"}):
                 raise ValueError("scratch payload/metadata mismatch")
             board = TORUS9_RULES if identity.metadata["architecture_id"] == RULES_ARCHITECTURE_ID else TORUS9
+            if identity.metadata["architecture_id"] == BOARD_ARCHITECTURE_ID:
+                board = self.board
             model = load_model(payload, metadata=identity.metadata, expected_board=board, device=device)
             if model_hash(model) != identity.model_hash:
                 raise RuntimeError("Parent inference broker loaded the wrong Torus9 5CH checkpoint")
@@ -626,7 +629,7 @@ class Torus9ArenaProfile:
             if game.ply + start_plies >= self.watchdog:
                 game.technical = "TRUNCATED_MOVE_LIMIT"
                 game.error = (
-                    "Torus 9x9 Arena watchdog reached "
+                    f"{self.topology.topology_id} Arena watchdog reached "
                     f"{self.watchdog} actions"
                 )
                 return True

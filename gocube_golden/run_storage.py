@@ -348,8 +348,9 @@ def resolve_checkpoint(
 def topology_for_profile(profile_id: str) -> str:
     """Map the current profile identifiers to the storage topology name."""
     normalized = str(profile_id).lower()
-    if normalized == "torus16":
-        return "torus16"
+    name = normalized.partition("|")[0]
+    if name in ("torus13", "torus16", "torus19"):
+        return name
     if "torus9" in normalized:
         return "torus9"
     if "torus5" in normalized:

@@ -14,6 +14,7 @@ from pathlib import Path
 import re
 
 from tools.arena_daoqi import DaoqiOptions, DaoqiPlayer
+from tools.arena_profiles import LARGE_TORI, arena_move_limit
 from tools.arena_profiles.torus9 import _load_frozen_starts
 
 from ..artifact_graph import CheckpointNode, EffectiveConfig
@@ -101,9 +102,18 @@ def _training(value, *, defaults=TRAINING_DEFAULTS, allow_iterations=True):
     return result
 
 
+def _board_size(value):
+    if type(value) is not int or value not in (9, *LARGE_TORI.values()):
+        raise ValueError("Arena board_size must be 9, 13, 16 or 19")
+    return value
+
+
 def _arena(value, *, defaults=ARENA_DEFAULTS):
-    result = {**defaults, **_object(value, {*ARENA_DEFAULTS, "tree_reuse", "compare_to_parent"}, "arena")}
+    result = {**defaults, **_object(value, {*ARENA_DEFAULTS, "tree_reuse", "compare_to_parent", "board_size"}, "arena")}
     for key, number in result.items():
+        if key == "board_size":
+            _board_size(number)
+            continue
         if key == "tree_reuse":
             _tree_reuse(number, "arena.tree_reuse")
             continue
@@ -169,7 +179,7 @@ def _arena_runs(value, *, defaults, legacy_referee=False):
     normalized = []
     names = set()
     allowed = {"id", "candidate", "reference", "games", "mcts_simulations", "master_seed",
-               "tree_reuse", "referee", "utility", "external_player", "execution", "startset", "small_diagnostic"}
+               "tree_reuse", "referee", "utility", "external_player", "execution", "startset", "small_diagnostic", "board_size"}
     for index, raw_item in enumerate(value):
         item = _object(raw_item, allowed, f"arenas[{index}]")
         arena_id = _name(item.get("id"), f"arenas[{index}].id")
@@ -203,6 +213,11 @@ def _arena_runs(value, *, defaults, legacy_referee=False):
         )
         reuse = _tree_reuse(item.get("tree_reuse", defaults.get("tree_reuse", False)), f"arenas[{index}].tree_reuse")
         referee = item.get("referee", "daoqi" if external is not None else "golden")
+        size = _board_size(item.get("board_size", defaults.get("board_size", 9)))
+        if external is not None and ("board_size" in item or "board_size" in defaults):
+            raise ValueError("External Daoqi uses external_player settings, not Arena board_size")
+        if size != 9 and referee != "golden":
+            raise ValueError("Large-board Arena requires referee=golden")
         if external is not None and referee != "daoqi":
             raise ValueError("External Daoqi comparisons require referee=daoqi")
         if "utility" in item and (item["utility"] != "wdl" or referee not in MODES):
@@ -214,6 +229,7 @@ def _arena_runs(value, *, defaults, legacy_referee=False):
         normalized.append(
             {
                 "id": arena_id,
+                **({"board_size": size} if "board_size" in item or "board_size" in defaults else {}),
                 "candidate": candidate,
                 **({"reference": reference} if external is None else {
                     "external_player": player.to_dict(),
@@ -255,7 +271,7 @@ def parse_job(value, *, legacy_referee=False):
     if "arena_series" in raw:
         if set(raw) - {"schema", "run_id", "topology", "arena_series"}:
             raise ValueError("arena_series is an exclusive Arena-only job")
-        series = _object(raw["arena_series"], {"leader", "challengers", "games", "mcts_simulations", "master_seed", "tree_reuse", "execution"}, "arena_series")
+        series = _object(raw["arena_series"], {"leader", "challengers", "games", "mcts_simulations", "master_seed", "tree_reuse", "execution", "board_size"}, "arena_series")
         leader = _selector(series.get("leader"), "arena_series.leader")
         challengers = series.get("challengers")
         if not isinstance(challengers, list) or not challengers:
@@ -264,12 +280,13 @@ def parse_job(value, *, legacy_referee=False):
         if len(set([leader] + challengers)) != len(challengers) + 1:
             raise ValueError("arena_series checkpoints must be distinct")
         item = _arena_runs([{"id": "series", "candidate": challengers[0], "reference": leader,
-                             **{k: series[k] for k in ("games", "mcts_simulations", "master_seed", "tree_reuse") if k in series}}], defaults=_arena({}))[0]
+                             **{k: series[k] for k in ("games", "mcts_simulations", "master_seed", "tree_reuse", "board_size") if k in series}}], defaults=_arena({}))[0]
         execution = _external_execution({"workers": 16, **_object(series.get("execution", {}),
             {"workers", "games_per_worker", "inference_batch_rows", "inference_batch_wait_ms"}, "arena_series.execution")})
         if execution["workers"] != 16:
             raise ValueError("arena_series requires 16 workers")
         return {"schema": SCHEMA, "run_id": raw["run_id"], "topology": "torus9", "arena_series": {
+            **({"board_size": item["board_size"]} if "board_size" in item else {}),
             "leader": leader, "challengers": challengers, "games": item["games"],
             "mcts_simulations": item["mcts_simulations"], "master_seed": item["master_seed"],
             "tree_reuse": item.get("tree_reuse", False), "execution": execution}}
@@ -301,7 +318,7 @@ def parse_job(value, *, legacy_referee=False):
     winner_selection = None
     if raw.get("winner_selection") is not None:
         selection = _object(raw["winner_selection"],
-                            {"candidate", "reference", "games", "mcts_simulations", "master_seed", "tree_reuse"},
+                            {"candidate", "reference", "games", "mcts_simulations", "master_seed", "tree_reuse", "board_size"},
                             "winner_selection")
         winner_selection = _arena_runs(
             [{"id": "winner-selection", **selection}], defaults=arena)[0]
@@ -390,7 +407,7 @@ def parse_job(value, *, legacy_referee=False):
                 raise ValueError("replay_sampling is supported only for offline experiments")
         test_arena = _object(
             item.get("arena", {}),
-            {"games", "mcts_simulations", "tree_reuse", "master_seed", "reference"},
+            {"games", "mcts_simulations", "tree_reuse", "master_seed", "reference", "board_size"},
             "ab_test.arena",
         )
         arena_reference = test_arena.pop("reference", None)
@@ -463,8 +480,12 @@ def parse_job(value, *, legacy_referee=False):
     if 'final_arena' in raw:
         if not isinstance(training['iterations'], int) or training['iterations'] <= 0 or normalized_tests or winner_selection or raw.get('replay_budget'):
             raise ValueError('final_arena requires finite ordinary training without A/B, selection or replay_budget')
-        item = _object(raw['final_arena'], {'reference', 'games', 'mcts_simulations', 'master_seed', 'tree_reuse'}, 'final_arena')
+        item = _object(raw['final_arena'], {'reference', 'games', 'mcts_simulations', 'master_seed', 'tree_reuse', 'board_size'}, 'final_arena')
         final_arena = {k: v for k, v in _arena_runs([{'id': 'final', 'candidate': parent, **item}], defaults=arena)[0].items() if k not in ('id', 'candidate')}
+    if self_play and "rules" in self_play and any(
+        item.get("board_size", 9) != 9 for item in (arena, final_arena or {}, winner_selection or {})
+    ):
+        raise ValueError("Rule-conditioned Arena requires board_size=9")
     budget = None
     if 'replay_budget' in raw:
         from .replay_budget import parameters
@@ -519,10 +540,12 @@ def resolve_parent(selector, *, resolver):
     return resolve_checkpoint(selector, resolver=resolver)
 
 
-def _require_five_channel_checkpoint(node, label, *, rules=None):
+def _require_five_channel_checkpoint(node, label, *, rules=None, board_size=9):
     config = node.effective_config.config
     if config.topology != "torus9":
         raise ValueError(f"{label} must be a Torus9 checkpoint")
+    if board_size != 9 and "weightspace_source_state_sha256" in config.extensions:
+        raise ValueError(f"{label} uses a weightspace network restricted to Torus9")
     if rules in MODES and config.compatibility.get("architecture_id") == RULES_ARCHITECTURE_ID:
         return
     if config.compatibility.get("input_channels") != 5:
@@ -697,7 +720,8 @@ def _effective(base, training, arena, self_play=None, offline=None, *, daoqi):
         "reference_gap": arena["every_iterations"],
         "cpuct": 1.25,
         "fpu": 0.0,
-        "watchdog": 1000,
+        "watchdog": arena_move_limit(arena.get("board_size", 9)),
+        **({"board_size": arena["board_size"]} if "board_size" in arena else {}),
         "diagnostic_only": True,
         "gating": False,
         **({"tree_reuse": arena["tree_reuse"]} if "tree_reuse" in arena else {}),
@@ -735,7 +759,8 @@ def _effective(base, training, arena, self_play=None, offline=None, *, daoqi):
         from ..torus9_adaptation import target_fingerprint
         referee = referee_contract(1.5)
         cfg["self_play"]["referee"] = referee
-        cfg["arena"]["referee"] = referee
+        if arena.get("board_size", 9) == 9:
+            cfg["arena"]["referee"] = referee
         cfg["compatibility"]["target_fingerprint"] = target_fingerprint(referee)
         for field in ("initial_replay_buckets", "validation_buckets"):
             cfg["extensions"].pop(field, None)
@@ -777,9 +802,14 @@ def _arena_execution(arena):
 
 
 def _arena_profile(arena, *, daoqi=False, rules=None):
+    size = _board_size(arena.get("board_size", 9))
+    if size != 9:
+        if rules in MODES or rules == "daoqi":
+            raise ValueError("Large-board Arena requires Golden")
+        daoqi = False
     return (
-        f"torus9|komi=1.5|simulations={arena['mcts_simulations']}"
-        "|cpuct=1.25|fpu=0|watchdog=1000"
+        f"torus{size}|komi=1.5|simulations={arena['mcts_simulations']}"
+        f"|cpuct=1.25|fpu=0|watchdog={arena_move_limit(size)}"
         + ("" if rules in MODES else "|5ch")
         + ("|tree_reuse=true" if arena.get("tree_reuse", False) else "")
         + (f"|referee={rules}" if rules in MODES else "|referee=daoqi" if daoqi else "")
@@ -788,13 +818,14 @@ def _arena_profile(arena, *, daoqi=False, rules=None):
 
 def _arena_step(job, item, candidate, reference, previous, *, daoqi, execution_commit):
     arena = {
+        "board_size": item.get("board_size", 9),
         "games": item["games"],
         "mcts_simulations": item["mcts_simulations"],
         **({"small_diagnostic": True} if item.get("small_diagnostic") else {}),
         **({"tree_reuse": item["tree_reuse"]} if "tree_reuse" in item else {}),
     }
     step_id = "arena-" + item["id"]
-    use_daoqi = item.get("referee", "daoqi" if daoqi else "golden") == "daoqi"
+    use_daoqi = item.get("referee", "daoqi" if daoqi and arena["board_size"] == 9 else "golden") == "daoqi"
     profile = _arena_profile(arena, daoqi=use_daoqi, rules=item.get("referee"))
     if item.get("utility") == "wdl":
         profile += "|utility=wdl"
@@ -829,7 +860,7 @@ def _arena_step(job, item, candidate, reference, previous, *, daoqi, execution_c
         config.update(startset)
         config["workload"].update(workload)
         config["arena_config"].update(item["execution"], strict_production=False)
-    if use_daoqi or item.get("referee") in MODES:
+    if arena["board_size"] != 9 or use_daoqi or item.get("referee") in MODES:
         # The new Arena implementation can use older checkpoints without moving
         # either checkpoint owner's immutable execution pin.
         config["execution_code_commit"] = execution_commit or resolve_execution_commit(Path(__file__).resolve().parents[2], "HEAD")
@@ -849,11 +880,11 @@ def compile_job(value, *, runs_root=None, resolver=None, default_daoqi=True, exe
         series = job["arena_series"]
         nodes = [resolve_checkpoint(selector, resolver=resolver) for selector in [series["leader"], *series["challengers"]]]
         for node in nodes:
-            _require_five_channel_checkpoint(node, "Arena series checkpoint")
+            _require_five_channel_checkpoint(node, "Arena series checkpoint", board_size=series.get("board_size", 9))
         steps = []
         previous = None
         for index, candidate in enumerate(nodes[1:], start=1):
-            item = {"id": str(index), "games": series["games"], "mcts_simulations": series["mcts_simulations"],
+            item = {"id": str(index), "board_size": series.get("board_size", 9), "games": series["games"], "mcts_simulations": series["mcts_simulations"],
                     "master_seed": series["master_seed"], "tree_reuse": series["tree_reuse"], "referee": "golden"}
             step = _arena_step(job, item, candidate, nodes[0], previous, daoqi=False, execution_commit=execution_commit)
             step["config"]["arena_config"].update(series["execution"])
@@ -933,7 +964,7 @@ def compile_job(value, *, runs_root=None, resolver=None, default_daoqi=True, exe
         candidates = {}
         for role in ("candidate", "reference"):
             node = resolve_checkpoint(item[role], resolver=resolver)
-            _require_five_channel_checkpoint(node, "Winner selection " + role)
+            _require_five_channel_checkpoint(node, "Winner selection " + role, board_size=item.get("board_size", 9))
             candidates[role] = node
         step = _arena_step(job, item, candidates["candidate"], candidates["reference"], None,
                            daoqi=default_daoqi, execution_commit=execution_commit)
@@ -1056,7 +1087,7 @@ def compile_job(value, *, runs_root=None, resolver=None, default_daoqi=True, exe
             }
             if test_arena.get("reference") is not None:
                 reference = resolve_checkpoint(test_arena["reference"], resolver=resolver)
-                _require_five_channel_checkpoint(reference, "Offline Arena reference")
+                _require_five_channel_checkpoint(reference, "Offline Arena reference", board_size=test_arena.get("board_size", 9))
                 config["offline_reference"] = reference.ref.to_dict()
             if surprise_spec is not None:
                 for arm in config["arms"]:
@@ -1078,7 +1109,7 @@ def compile_job(value, *, runs_root=None, resolver=None, default_daoqi=True, exe
 
     if job.get('replay_budget'):
         for update in job['replay_budget']['snapshots']:
-            item = {'id': 'u'+str(update), 'games': job['arena']['games'],
+            item = {'id': 'u'+str(update), 'board_size': job['arena'].get('board_size', 9), 'games': job['arena']['games'],
                     'mcts_simulations': job['arena']['mcts_simulations'],
                     'tree_reuse': job['arena'].get('tree_reuse', False),
                     'master_seed': job['replay_budget']['arena_seed']}
@@ -1093,7 +1124,7 @@ def compile_job(value, *, runs_root=None, resolver=None, default_daoqi=True, exe
         reference = resolve_checkpoint(item['reference'], resolver=resolver)
         if 'rules' in job.get('self_play', {}):
             item['referee'] = job['self_play']['rules']
-        _require_five_channel_checkpoint(reference, 'Final Arena reference', rules=item.get('referee'))
+        _require_five_channel_checkpoint(reference, 'Final Arena reference', rules=item.get('referee'), board_size=item.get('board_size', 9))
         step = _arena_step(job, item, parent, reference, previous, daoqi=default_daoqi and not mixed_boards, execution_commit=execution_commit)
         step['config']['candidate_checkpoint'] = {'$ref': 'training.outputs.checkpoint'}
         step['config']['candidate_label'] = 'training-final'
@@ -1105,12 +1136,12 @@ def compile_job(value, *, runs_root=None, resolver=None, default_daoqi=True, exe
     # references with hashes; no checkpoint is copied into the evaluation.
     for item in job["arenas"]:
         candidate = resolve_checkpoint(item["candidate"], resolver=resolver)
-        _require_five_channel_checkpoint(candidate, "Arena candidate", rules=item.get("referee"))
+        _require_five_channel_checkpoint(candidate, "Arena candidate", rules=item.get("referee"), board_size=item.get("board_size", 9))
         if "external_player" in item:
             reference = DaoqiPlayer.resolve(DaoqiOptions.from_dict(item["external_player"]))
         else:
             reference = resolve_checkpoint(item["reference"], resolver=resolver)
-            _require_five_channel_checkpoint(reference, "Arena reference", rules=item.get("referee"))
+            _require_five_channel_checkpoint(reference, "Arena reference", rules=item.get("referee"), board_size=item.get("board_size", 9))
             if candidate.ref.topology != reference.ref.topology:
                 raise ValueError("Arena candidate/reference topologies differ")
         step = _arena_step(job, item, candidate, reference, previous,

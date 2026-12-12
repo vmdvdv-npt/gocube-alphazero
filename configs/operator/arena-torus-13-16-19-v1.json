@@ -1,0 +1,26 @@
+{
+  "schema": "gocube-operator-job-v1",
+  "run_id": "arena-s118000-vs-s114000-torus-13-16-19-v1",
+  "topology": "torus9",
+  "arena": {"games": 192, "mcts_simulations": 64},
+  "arenas": [
+    {
+      "id": "torus13",
+      "board_size": 13,
+      "candidate": "torus9-offline-scratch-16x128-m250-m313-v1/S118000",
+      "reference": "torus9-offline-scratch-16x128-m250-m313-v1/S114000"
+    },
+    {
+      "id": "torus16",
+      "board_size": 16,
+      "candidate": "torus9-offline-scratch-16x128-m250-m313-v1/S118000",
+      "reference": "torus9-offline-scratch-16x128-m250-m313-v1/S114000"
+    },
+    {
+      "id": "torus19",
+      "board_size": 19,
+      "candidate": "torus9-offline-scratch-16x128-m250-m313-v1/S118000",
+      "reference": "torus9-offline-scratch-16x128-m250-m313-v1/S114000"
+    }
+  ]
+}

@@ -18,7 +18,7 @@ from ..notifications import EventType, OperatorEvent, coerce_event_sink, operato
 from ..performance_tuning import SelectedProfile, execution_overrides_for, scientific_contract_fingerprint
 from .production_generation import ProductionTrainOne
 from .production_lineage import ProductionLineage
-from .topology_binding import get_topology_binding
+from .topology_binding import evaluation_topology, get_topology_binding
 from tools.arena_engine import ArenaExecutionConfig, DEFAULT_MASTER_SEED
 
 CONTINUOUS_TRAINING_SCHEMA = _core.CONTINUOUS_TRAINING_SCHEMA
@@ -108,7 +108,9 @@ class ContinuousTrainingConfig:
             raise ValueError("supervision must be an object")
         startset = self.arena_startset
         if startset is None:
-            startset = binding.arena_startset(master_seed=int(self.arena_master_seed), games=int(arena_config.games))
+            target = evaluation_topology(profile, config.topology)
+            startset = get_topology_binding(target).arena_startset(
+                master_seed=int(self.arena_master_seed), games=int(arena_config.games))
         elif isinstance(startset, Mapping):
             startset = StartsetRef.from_dict(startset)
         if not isinstance(startset, StartsetRef):

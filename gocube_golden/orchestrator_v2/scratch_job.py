@@ -116,7 +116,7 @@ def normalize(raw):
             raise ValueError("source outside requested range")
     if "arena" in cfg:
         item = _object(cfg["arena"], {"reference", "games", "mcts_simulations", "master_seed",
-                                      "referee", "tree_reuse", "every_steps"}, "arena")
+                                      "referee", "tree_reuse", "every_steps", "board_size"}, "arena")
         every = item.pop("every_steps", None)
         arena, = _arena_runs([dict(item, id="final", candidate="scratch/best")], defaults=ARENA_DEFAULTS)
         del arena["candidate"], arena["id"]
@@ -225,7 +225,7 @@ def compile_scratch(job, resolver):
         plan["initial"] = node.ref.to_dict()
     if "arena" in cfg:
         node = resolve_checkpoint(cfg["arena"]["reference"], resolver=resolver)
-        _require_five_channel_checkpoint(node, "Arena reference")
+        _require_five_channel_checkpoint(node, "Arena reference", board_size=cfg["arena"].get("board_size", 9))
         plan["reference"] = node.ref.to_dict()
     if "continue_sha256" in cfg:
         root = node.owner_root

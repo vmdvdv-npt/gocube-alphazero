@@ -131,7 +131,7 @@ def test_standalone_arena_uses_requested_runs_root(monkeypatch, tmp_path):
     from contextlib import nullcontext
     from types import SimpleNamespace
     seen = {}
-    request = SimpleNamespace(candidate=SimpleNamespace(topology="torus9"))
+    request = SimpleNamespace(candidate=SimpleNamespace(topology="torus9"), evaluation_topology="torus13")
     class Runner:
         def __init__(self, *, runs_root):
             seen["root"] = runs_root
@@ -143,9 +143,10 @@ def test_standalone_arena_uses_requested_runs_root(monkeypatch, tmp_path):
     monkeypatch.setattr(entrypoint, "_require_file_backed_entrypoint", lambda: None)
     monkeypatch.setattr(entrypoint, "_require_controller_owned_arena", lambda: None)
     monkeypatch.setattr(entrypoint, "_standalone_arena_request", lambda raw, resolver: request)
-    monkeypatch.setattr(entrypoint, "TelegramNotifier", lambda paths: object())
+    monkeypatch.setattr(entrypoint, "TelegramNotifier", lambda paths: seen.setdefault("notifications", paths.root))
     monkeypatch.setattr(entrypoint, "_authority", lambda **kwargs: nullcontext())
     monkeypatch.setattr(entrypoint, "flush_all", lambda: None)
     root = tmp_path / "runs"
     assert entrypoint.run_arena_from_config({"arena": {}}, runs_root=root) == "done"
     assert seen["root"] == root.resolve()
+    assert seen["notifications"] == root.resolve() / "torus13/evaluations/evaluation"

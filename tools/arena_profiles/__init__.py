@@ -12,6 +12,13 @@ from pathlib import Path
 from tools.arena_engine import ArenaExecutionConfig, ArenaProfile
 
 
+LARGE_TORI = {f"torus{size}": size for size in (13, 16, 19)}
+
+
+def arena_move_limit(size):
+    return (1000 * size * size + 80) // 81
+
+
 class _RunOwnedExecutionMixin:
     def validate_execution_config(self, config: ArenaExecutionConfig) -> None:
         config.validate_base()
@@ -105,11 +112,12 @@ def _profiles() -> dict[str, ArenaProfile]:
 
 def _parse_torus_fields(value: str) -> tuple[float, int, float, float, int, bool, bool, str]:
     fields = value.split("|")
-    komi = 0.5
+    size = LARGE_TORI.get(fields[0])
+    komi = 1.5 if size else 0.5
     simulations = 64
     cpuct = 1.25
     fpu = 0.0
-    watchdog = 500
+    watchdog = arena_move_limit(size) if size else 500
     five_channel = False
     tree_reuse = False
     referee = "golden"
@@ -161,6 +169,14 @@ def get_profile(profile_id: str) -> ArenaProfile:
     if value == "torus16":
         from .torus16 import Torus16ArenaProfile
         return Torus16ArenaProfile()
+    name, sep, _ = value.partition("|")
+    if sep and name in LARGE_TORI:
+        from .torus_board import TorusBoardArenaProfile
+        komi, simulations, cpuct, fpu, watchdog, five_channel, tree_reuse, referee = _parse_torus_fields(value)
+        return TorusBoardArenaProfile(
+            size=LARGE_TORI[name], profile_id=value, komi=komi, simulations=simulations, cpuct=cpuct,
+            fpu=fpu, watchdog=watchdog, five_channel=five_channel, tree_reuse=tree_reuse, referee=referee,
+        )
     if value.startswith("torus9-komi-calibration|") or value.startswith("torus9|"):
         komi, simulations, cpuct, fpu, watchdog, five_channel, tree_reuse, referee = _parse_torus_fields(value)
         return _torus_profile(
