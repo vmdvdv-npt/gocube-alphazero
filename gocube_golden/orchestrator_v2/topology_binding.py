@@ -74,9 +74,10 @@ def _torus_profile_id(config: EffectiveConfig) -> str:
         raise ValueError("arena.tree_reuse must be a boolean")
     if reuse:
         profile += "|tree_reuse=true"
+    referee = arena.get("referee")
     if channels == 12:
         profile += "|referee=" + config.self_play["rules"]
-    elif channels == 5 and (arena.get("referee") or {}).get("id") == "golden-2":
+    elif channels == 5 and isinstance(referee, Mapping) and referee.get("id") == "golden-2":
         profile += "|referee=golden-2"
     return profile
 

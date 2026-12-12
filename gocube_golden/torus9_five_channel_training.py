@@ -496,8 +496,9 @@ def validate_config(config):
             or config.replay.get('cap') is not None
             or tuple(config.compatibility.get('observation_shape', board.observation_shape)) != board.observation_shape):
         raise ValueError('Ordinary training requires a matching topology, komi, observation and uncapped replay')
-    if board not in (TORUS9, TORUS9_RULES) and (config.compatibility.get('target_fingerprint') != board.target_fingerprint(config.to_dict()['self_play'].get('referee'))
-                            or config.extensions.get('offline_ab_replay') or config.extensions.get('replay_budget')):
+    if board not in (TORUS9, TORUS9_RULES) and (
+            config.compatibility.get('target_fingerprint') != board.target_fingerprint(config.to_dict()['self_play'].get('referee'))
+            or config.extensions.get('offline_ab_replay') or config.extensions.get('replay_budget')):
         raise ValueError('Expected board-specific targets and fresh self-play')
     if board == TORUS9_RULES:
         from .torus9_rules import contract

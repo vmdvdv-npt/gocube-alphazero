@@ -818,7 +818,7 @@ def torus9_z_target(winner: str, side_to_move: str | Stone) -> tuple[float, floa
 def torus9_build_replay_samples(game: Torus9SelfPlayGameRecord) -> tuple[dict[str, object], ...]:
     game.validate()
     if game.referee is not None:
-        raise ValueError("Daoqi records require the five-channel referee-aware replay writer")
+        raise ValueError("Daoqi and Golden-2 records require the five-channel referee-aware replay writer")
     if game.technical_termination is not None or game.formal_result is None:
         raise ValueError("Technical Torus 9×9 self-play games are excluded from replay")
     state = torus9_state_from_identity(game.start_state)

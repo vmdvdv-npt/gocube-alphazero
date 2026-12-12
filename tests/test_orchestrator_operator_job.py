@@ -580,3 +580,26 @@ def test_replay_budget_and_ordinary_final_arena_profiles(parent, monkeypatch):
     assert "replay_budget" not in train["config"]["effective_config"]["extensions"]
     assert "referee=daoqi" in final["config"]["profile"]
     assert final["config"]["execution_code_commit"] == "a" * 40
+
+
+def test_golden2_propagates_to_periodic_and_final_arena(parent):
+    from gocube_golden import golden2
+    from gocube_golden.board_spec import TORUS9
+    from gocube_golden.orchestrator_v2.topology_binding import get_topology_binding
+
+    raw = parameters()
+    raw.pop("ab_tests")
+    raw["self_play"] = {"referee": "golden-2"}
+    raw["final_arena"] = {"reference": raw["parent"], "games": 192, "board_size": 16}
+    train, final = job.compile_job(raw, resolver=SimpleNamespace(), execution_commit="a" * 40)["workflow"]["steps"]
+    cfg = EffectiveConfig.from_dict(train["config"]["effective_config"])
+    referee = golden2.referee_contract(1.5)
+    assert cfg.self_play["referee"] == cfg.arena["referee"] == referee
+    assert cfg.compatibility["target_fingerprint"] == TORUS9.target_fingerprint(referee)
+    profile = train["config"]["arena_profile"]
+    assert profile == get_topology_binding("torus9").default_arena_profile(cfg)
+    assert profile.endswith("|referee=golden-2")
+    assert final["config"]["profile"].endswith("|referee=golden-2")
+    raw["self_play"]["rules"] = "mixed"
+    with pytest.raises(ValueError, match="self_play.referee"):
+        job.parse_job(raw)
