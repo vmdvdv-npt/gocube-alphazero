@@ -25,8 +25,9 @@ class BoardSpec:
     def __post_init__(self):
         if self.topology != "torus" or any(type(n) is not int or n < 3 for n in (self.width, self.height)):
             raise ValueError("Expected a four-neighbor torus with integer dimensions >= 3")
-        if type(self.input_channels) is not int or self.input_channels != 5:
-            raise ValueError("Only the five-channel observation without komi is supported")
+        conditioned = (self.input_channels == 12 and self.width == self.height == 9 and self.komi == 1.5)
+        if type(self.input_channels) is not int or (self.input_channels != 5 and not conditioned):
+            raise ValueError("Expected five channels or Torus9 rules channels without komi")
         if self.score_normalization != "points-plus-half-v1":
             raise ValueError("Unknown score normalization")
         object.__setattr__(self, "komi", validate_komi(self.komi))
@@ -72,15 +73,23 @@ class BoardSpec:
         if self != TORUS9:
             contract.update(schema="torus-5ch-targets-v2", board=asdict(self),
                             topology_fingerprint=self.graph.fingerprint, heads=self.heads)
+        if self == TORUS9_RULES:
+            contract.update(schema="torus9-rules-targets-v1", ownership="formal-area-side-to-move",
+                            score="formal-area-minus-white-bonus-and-komi-side-to-move")
         return contract
 
     def target_fingerprint(self, referee=None):
         targets = self.target_contract()
         if referee is not None:
-            if self != TORUS9:
+            if self == TORUS9_RULES:
+                from .torus9_rules import contract
+                if referee != contract(referee.get("mode")):
+                    raise ValueError("Rule-conditioned referee mismatch")
+            elif self != TORUS9:
                 raise ValueError("Daoqi is only available for the Torus9 training contract")
             targets = {"targets": targets, "referee": referee}
         return sha256_fingerprint(targets)
 
 
 TORUS9 = BoardSpec(width=9, height=9, komi=1.5)
+TORUS9_RULES = BoardSpec(width=9, height=9, komi=1.5, input_channels=12)

@@ -18,7 +18,7 @@ import torch
 from torch.nn import functional as F
 
 from . import torus9_monolith as core
-from .board_spec import BoardSpec, TORUS9
+from .board_spec import BoardSpec, TORUS9, TORUS9_RULES
 from .inference import BatchedPolicyWDLInferenceOwner
 from .neural import model_hash
 from .model_factory import model_metadata, restore_model
@@ -127,13 +127,20 @@ class AdaptationSelfPlayAdapter(Torus9SelfPlayAdapter):
             contract = (AdaptationSearchContract(**settings) if caps is None
                         else PCRSearchContract(**settings, pcr=caps))
         else:
-            if referee is not None:
+            if referee is not None and board != TORUS9_RULES:
                 raise ValueError('Daoqi requires Torus9')
             contract = BoardSearchContract(**settings, board=board, contract_id=core.search_id_for(board), pcr=caps)
         contract.validate()
         if (referee is None) != (daoqi_oracle is None):
             raise ValueError('Daoqi self-play requires both the pinned rules and a prepared oracle')
-        if referee is not None:
+        forward = model
+        if board == TORUS9_RULES:
+            from .torus9_m137_5ch import rule_search_logits
+            from .torus9_rules import contract as rules_contract
+            if referee != rules_contract((referee or {}).get("mode")):
+                raise ValueError("Rule-conditioned self-play referee mismatch")
+            forward = partial(rule_search_logits, model)
+        elif referee is not None:
             from tools.arena_profiles.daoqi_referee import referee_contract
             if referee != referee_contract(contract.komi):
                 raise ValueError("Incompatible Daoqi self-play referee contract")
@@ -143,7 +150,7 @@ class AdaptationSelfPlayAdapter(Torus9SelfPlayAdapter):
         model.to(device).eval()
         self.owner = BatchedPolicyWDLInferenceOwner(
             model, device=self.device, expected_observation_shape=board.observation_shape,
-            expected_policy_size=board.action_count, wdl_size=board.wdl_classes, forward_policy_wdl_logits=model)
+            expected_policy_size=board.action_count, wdl_size=board.wdl_classes, forward_policy_wdl_logits=forward)
         self.worker_context = Torus9SelfPlayWorkerContext(
             run_id=run_id, model_checkpoint_label=Path(checkpoint).stem,
             checkpoint_artifact_hash=file_sha256(checkpoint), master_seed=seed,
@@ -170,6 +177,8 @@ class _GameUnpickler(pickle.Unpickler):
         "gocube_golden.torus9_pcr": {"PlayoutCapRandomization"},
         "gocube_golden.search": {"SearchTree", "_Node", "_Edge", "Evaluation"},
         "gocube_golden.rules": {"LegalActionContext"},
+        "gocube_golden.torus9_rules": {"RuleState"},
+        "tools.arena_profiles.daoqi_referee": {"DaoqiScore"},
         "gocube_golden.state": {"GoldenState", "Stone"},
         "gocube_golden.topology": {"GoldenTopology"},
     }
@@ -248,12 +257,13 @@ def selfplay(model, *, checkpoint, run_id, ids, seed, device='cuda', workers=16,
 
 def game_targets(game, *, board=TORUS9) -> dict | None:
     """Reconstruct formal trajectory; never accept inherited replay targets."""
-    game.validate(board=board)
+    final = game.validate(board=board)
     if game.technical_termination or not game.formal_result:
         raise ValueError('Technical game cannot enter adaptation replay')
-    final = core.torus9_state_from_identity(game.start_state, expected_komi=board.komi, board=board)
-    for action in game.final_action_trace:
-        final = core.apply_action(final, action).after
+    if board != TORUS9_RULES:
+        final = core.torus9_state_from_identity(game.start_state, expected_komi=board.komi, board=board)
+        for action in game.final_action_trace:
+            final = core.apply_action(final, action).after
     if not final.is_terminal:
         raise ValueError('Terminal result/trace mismatch')
     if game.referee is None:
@@ -263,16 +273,25 @@ def game_targets(game, *, board=TORUS9) -> dict | None:
         score = {color: core.torus9_score_target(final, color) for color in (core.BLACK, core.WHITE)}
     else:
         from tools.arena_profiles.daoqi_referee import score_from_area
-        exact = score_from_area(final.komi, game.formal_area)
+        exact = final.score if board == TORUS9_RULES else score_from_area(final.komi, game.formal_area)
         ownership = {color: tuple(2 if owner == 0 else int(owner != color) for owner in exact.ownership)
                      for color in (core.BLACK, core.WHITE)}
         score = {core.BLACK: exact.margin_black, core.WHITE: -exact.margin_black}
     fields = {k: [] for k in ('observation', 'pi', 'z', 'ownership', 'score', 'legal', 'visits')}
+    if board == TORUS9_RULES:
+        from .torus9_rules import read_state
+        from tools.arena_profiles.daoqi_referee import installed_oracle
+        oracle = installed_oracle()
     for p in game.positions:
+        if board == TORUS9_RULES:
+            state = read_state(oracle, final.profile, p.state["trace"])
+            p.validate(expected_model_hash=game.model_hash, board=board, rule_state=state)
+            context = state.context()
+        elif p.training_eligible:
+            state = core.torus9_state_from_identity(p.state, expected_komi=board.komi, board=board)
+            context = core.prepare_legal_actions(state)
         if not p.training_eligible:
             continue
-        state = core.torus9_state_from_identity(p.state, expected_komi=board.komi, board=board)
-        context = core.prepare_legal_actions(state)
         fields['observation'].append(build_five_channel_observation(state, board, legal_context=context))
         fields['pi'].append(p.pi)
         fields['z'].append(core.torus9_z_target(game.formal_result, state.side_to_move))
@@ -285,6 +304,7 @@ def game_targets(game, *, board=TORUS9) -> dict | None:
     return {
         'game_id': game.game_id, 'actor_hash': game.model_hash,
         'actor_artifact': game.checkpoint_artifact_hash, 'contract': board.target_fingerprint(game.referee),
+        **({'profile': final.profile, 'white_bonus': final.white_bonus} if board == TORUS9_RULES else {}),
         'observation': torch.stack(fields['observation']),
         **{k: torch.tensor(v, dtype=(torch.long if k in ('ownership', 'visits') else
                                     torch.bool if k == 'legal' else torch.float32))
@@ -294,6 +314,9 @@ def game_targets(game, *, board=TORUS9) -> dict | None:
 
 @lru_cache(maxsize=32)
 def _replay_contracts(board):
+    if board == TORUS9_RULES:
+        from .torus9_rules import MODES, contract
+        return tuple(board.target_fingerprint(contract(mode)) for mode in MODES)
     golden = board.target_fingerprint()
     if board != TORUS9:
         return (golden,)
@@ -304,6 +327,8 @@ def _replay_contracts(board):
 def validate_game(g, *, contract=None, board=TORUS9):
     contracts = _replay_contracts(board)
     if contract is None:
+        if board == TORUS9_RULES:
+            raise ValueError("Rule-conditioned replay requires the selected referee contract")
         contract = contracts[0]
     if contract not in contracts:
         raise ValueError("Replay contract differs from the selected board")
@@ -339,20 +364,49 @@ def validate_game(g, *, contract=None, board=TORUS9):
     if ((g['ownership'] < 0) | (g['ownership'] >= board.ownership_classes)).any():
         raise ValueError('Ownership target invalid')
 
-    own, opponent, side, passed, playable = obs.unbind(1)
+    own, opponent, side, passed, playable = obs[:, :5].unbind(1)
+    bonus = 0
+    occupied_move = (own + opponent + playable > 1)
+    if board == TORUS9_RULES:
+        from .torus9_rules import MODES, PROFILES
+        mode, profile = MODES[contracts.index(contract)], g.get("profile")
+        bonus = g.get("white_bonus")
+        territory, first, second, offset, blocked, start_own, start_other = obs[:, 5:].unbind(1)
+        # Encore ko can be lifted by playing on the blocked enemy stone.
+        occupied_move = (own + opponent > 1) | (own + playable > 1) | (opponent + playable > 1 + blocked)
+        if (profile not in PROFILES or mode not in ("mixed", profile)
+                or type(bonus) is not int or abs(bonus) > 500
+                or not (territory == int(profile == "japanese")).all()
+                or (profile == "chinese" and (bonus or obs[:, 5:].any()))
+                or any(not ((plane == 0) | (plane == 1)).all()
+                       for plane in (first, second, blocked, start_own, start_other))
+                or any(not (plane == plane[:, :1]).all() for plane in (first, second, offset))
+                or (second > first).any() or (blocked > first).any() or (blocked > own + opponent).any()
+                or (start_own + start_other > second).any()
+                or (first[1:] < first[:-1]).any() or (second[1:] < second[:-1]).any()
+                or not torch.allclose(offset * board.width, (offset * board.width).round(), atol=1e-5)
+                or (offset.abs() > 500 / board.width).any()):
+            raise ValueError("Invalid rule-conditioned observation or score adjustment")
+        # Phase 2 freezes both the board snapshot and the move bonus, even
+        # when PCR omits some of the intermediate positions from replay.
+        encore = second[:, 0].bool()
+        if encore.any():
+            snapshots = ((start_own - start_other) * side)[encore]
+            bonuses = (-offset[:, 0] * board.width * side[:, 0]).round()[encore]
+            if not (snapshots == snapshots[0]).all() or not (bonuses == bonus).all():
+                raise ValueError("Inconsistent second encore snapshot or score adjustment")
     if (any(not ((plane == 0) | (plane == 1)).all() for plane in (own, opponent, passed, playable))
             or not (side.abs() == 1).all() or not (side == side[:, :1]).all()
-            or not (passed == passed[:, :1]).all() or (own + opponent + playable > 1).any()
+            or not (passed == passed[:, :1]).all() or occupied_move.any()
             or not torch.equal(playable.bool(), g['legal'][:, :-1]) or not g['legal'][:, -1].all()):
         raise ValueError('Invalid five-channel observation or legal mask')
 
-    # Both referees use area. Counting the owned points enforces the exact
-    # [-points, points] lattice before komi, including legitimate |score| > 1.
+    # Territory needs the explicit white bonus as well as the formal ownership map.
     # Encode own/opponent/neutral as +1/-1/0 so changing color preserves neutral points.
     ownership = (g['ownership'] == 0).float() - (g['ownership'] == 1).float()
     area = ownership.sum(1)
     color = side[:, 0].double()
-    margin = area.double() - color * board.komi
+    margin = area.double() - color * (board.komi + bonus)
     if not torch.equal(g['score'], (margin / board.score_scale).float()):
         raise ValueError('Score differs from terminal area and komi')
     if not torch.equal(g['z'][:, 0] - g['z'][:, 2], margin.sign()):

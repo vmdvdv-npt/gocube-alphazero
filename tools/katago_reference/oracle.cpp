@@ -31,10 +31,12 @@ struct OracleGame {
   BoardHistory history;
   Player nextPlayer = P_BLACK;
 
-  OracleGame(int x, int y, float komi)
+  OracleGame(int x, int y, float komi, bool japanese = false)
     : xSize(x), ySize(y), board(x, y),
 #ifdef DAOQI_TORUS_REFERENCE
-      history(board, P_BLACK, Rules(Rules::KO_POSITIONAL, Rules::SCORING_AREA, Rules::TAX_NONE,
+      history(board, P_BLACK, Rules(japanese ? Rules::KO_SIMPLE : Rules::KO_POSITIONAL,
+                                     japanese ? Rules::SCORING_TERRITORY : Rules::SCORING_AREA,
+                                     japanese ? Rules::TAX_SEKI : Rules::TAX_NONE,
                                      false, false, Rules::WHB_ZERO, false, komi), 0) {
     if(x != y || (x != 9 && x != 16))
       throw std::runtime_error("Daoqi rule oracle requires 9x9 or 16x16");
@@ -231,7 +233,7 @@ struct OracleGame {
             {"winner", history.winner == P_BLACK ? "black" : history.winner == P_WHITE ? "white" : "draw"}};
   }
 
-  json scoreTrace(const json& actions) {
+  void replay(const json& actions) {
     if(!actions.is_array())
       throw std::runtime_error("Trace must be an array of point indices or PASS");
     for(const auto& action : actions) {
@@ -251,6 +253,20 @@ struct OracleGame {
       history.makeBoardMoveAssumeLegal(board, loc, nextPlayer, nullptr);
       nextPlayer = getOpp(nextPlayer);
     }
+  }
+
+  // A board alone loses pass-for-ko, captures and encore history. Search
+  // and final verification both use strict BoardHistory legality from ply 1.
+  json ruleState(const json& actions) {
+    replay(actions);
+    json result = snapshot();
+    result["protocol"] = "daoqi-torus9-rule-state-v1";
+    result["rules"] = history.rules.toJson();
+    return result;
+  }
+
+  json scoreTrace(const json& actions) {
+    replay(actions);
     if(!history.isGameFinished || !history.isScored || history.isNoResult ||
        history.consecutiveEndingPasses != 2)
       throw std::runtime_error("Trace did not finish with two passes");
@@ -295,6 +311,12 @@ int main() {
           game = std::make_unique<OracleGame>(x, y, komi);
           std::cout << game->snapshot().dump() << std::endl;
 #ifdef DAOQI_TORUS_REFERENCE
+        } else if(op == "rule_state") {
+          const auto& profile = command.at("profile");
+          if(profile != "japanese" && profile != "chinese")
+            throw std::runtime_error("Unknown Torus9 rules profile");
+          OracleGame position(9, 9, 1.5f, profile == "japanese");
+          std::cout << position.ruleState(command.at("actions")).dump() << std::endl;
         } else if(op == "score_trace") {
           int size = command.value("size", 9);
           OracleGame scoringGame(size, size, command.at("komi").get<float>());

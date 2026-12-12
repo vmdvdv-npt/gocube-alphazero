@@ -245,13 +245,14 @@ def test_supervised_arena_cpu_uses_selected_referee(tmp_path, monkeypatch):
     startset = StartsetRef("b9", ArtifactRef("start.json", file_sha256(startset_path)), fingerprint)
     runner = ArenaRunner(runs_root=tmp_path / "runs")
     outcomes = []
+    profiles = [("5ch", 76.5, 2), ("5ch|referee=daoqi", 79.5, 2), ("referee=japanese", 2.5, 6)]
     with _test_authority(code_identity=commit):
-        for suffix, margin in (("", 76.5), ("|referee=daoqi", 79.5)):
+        for suffix, margin, passes in profiles:
             request = ArenaRunRequest(
                 candidate=resolved, reference=resolved, master_seed=13, startset=startset,
                 config=ArenaExecutionConfig(games=2, workers=1, games_per_worker=1, inference_batch_rows=1,
                                             device="cpu", strict_production=False, early_gate_enabled=False),
-                profile=f"torus9|5ch|komi=1.5|simulations=1{suffix}", execution_code_commit=commit,
+                profile=f"torus9|komi=1.5|simulations=1|{suffix}", execution_code_commit=commit,
                 workload={"startset_path": str(startset_path), "startset_fingerprint": fingerprint},
             )
             result = runner.run(request)
@@ -261,10 +262,12 @@ def test_supervised_arena_cpu_uses_selected_referee(tmp_path, monkeypatch):
             records = [json.loads(line) for line in (result.output_dir / "games.jsonl").read_text().splitlines()]
             assert len(records) == 2
             for row in records:
-                assert [step["action"] for step in row["action_trace"]] == [PASS, PASS]
+                assert [step["action"] for step in row["action_trace"]] == [PASS] * passes
                 assert row["margin_black"] == margin
-                assert ("referee" in row) == bool(suffix)
-    golden, daoqi = outcomes
+                assert ("referee" in row) == ("referee=" in suffix)
+    golden, daoqi, japanese = outcomes
+    assert japanese.summary["by_rules"]["japanese"]["W/L/D"] == [1, 1, 0]
+    assert japanese.evaluation_id != daoqi.evaluation_id
     assert golden.evaluation_id != daoqi.evaluation_id
     manifest = json.loads((daoqi.output_dir / "manifest.json").read_text())
     assert manifest["referee"] == daoqi.summary["referee"]

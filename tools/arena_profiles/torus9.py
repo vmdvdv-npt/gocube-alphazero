@@ -22,6 +22,8 @@ from gocube_golden.neural import model_hash
 from gocube_golden.provenance import derive_seed, file_sha256, sha256_fingerprint
 from gocube_golden.result import result_from_terminal
 from gocube_golden.rules import IllegalMoveError, apply_action
+from gocube_golden import torus9_rules as rule_play
+from gocube_golden.board_spec import TORUS9_RULES
 from gocube_golden.scoring import score_terminal
 from gocube_golden.search_adapter import GoldenSearchAdapter
 from gocube_golden.topology import TORUS_9X9
@@ -37,7 +39,8 @@ from gocube_golden.torus9 import (
 )
 from gocube_golden.torus9_m137_5ch import (
     M137_FIVE_CHANNEL_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_ID, ScratchGraphNet,
-    build_m137_five_channel_observation,
+    build_m137_five_channel_observation, build_five_channel_observation,
+    RULES_ARCHITECTURE_ID, rule_search_logits,
 )
 from gocube_golden.torus9_contract import (
     TORUS9_ACTION_COUNT,
@@ -102,7 +105,16 @@ def _finish_game(game: _WorkerGame, *, referee: str = "golden") -> dict[str, obj
     state = game.state
     formal = game.formal if referee == "golden" else None
     score = None
-    if referee == "daoqi" and game.technical is None:
+    if referee in rule_play.MODES and game.technical is None:
+        actions = [*task["trace"], *(step["action"] for step in game.trace)]
+        final = rule_play.read_state(task["daoqi_oracle"], task["rules_profile"], actions)
+        if state != final or not final.is_terminal:
+            raise daoqi_referee.DaoqiRefereeError("Arena terminal differs from complete rule history")
+        if state.no_result:
+            game.technical = "NO_RESULT"
+        else:
+            score, formal = final.score, final.score.winner
+    elif referee == "daoqi" and game.technical is None:
         actions = [*task["trace"], *(step["action"] for step in game.trace)]
         try:
             score = daoqi_referee.score_game(str(task["daoqi_oracle"]), state, actions)
@@ -140,7 +152,9 @@ def _finish_game(game: _WorkerGame, *, referee: str = "golden") -> dict[str, obj
         "mapped_result": None,
         "wall_time_sec": time.perf_counter() - game.started_at,
     }
-    if referee == "daoqi":
+    if referee in rule_play.MODES:
+        row.update(rules_profile=task["rules_profile"], white_bonus=state.white_bonus)
+    if referee == "daoqi" or referee in rule_play.MODES:
         row["referee"] = task["referee"]
         if score is not None:
             row["formal_area"] = list(score.ownership)
@@ -297,13 +311,23 @@ class Torus9ArenaProfile:
         self.watchdog = int(watchdog)
         self._configure_referee(referee)
         self._five_channel = bool(five_channel)
-        self.observation_shape = (5 if self._five_channel else 6, TORUS9_POINT_COUNT)
+        self._set_observation_shape()
+
+    def _set_observation_shape(self):
+        if self.referee in rule_play.MODES:
+            if self.komi != 1.5 or self._five_channel:
+                raise ValueError("Rule-conditioned Arena requires komi=1.5 and the rules observation")
+            self.observation_shape = TORUS9_RULES.observation_shape
+        else:
+            self.observation_shape = (5 if self._five_channel else 6, TORUS9_POINT_COUNT)
 
     def _configure_referee(self, referee: str) -> None:
-        if referee not in ("golden", "daoqi"):
+        if referee not in ("golden", "daoqi", *rule_play.MODES):
             raise ValueError(f"Unsupported Torus9 referee: {referee!r}")
         self.referee = referee
         self._daoqi_contract = daoqi_referee.referee_contract(self.komi) if referee == "daoqi" else None
+        if referee in rule_play.MODES:
+            self._daoqi_contract = rule_play.contract(referee)
 
     def matches_metadata(self, metadata: Mapping[str, object]) -> bool:
         architecture = metadata.get("architecture_config")
@@ -326,6 +350,10 @@ class Torus9ArenaProfile:
         experimental = (metadata.get("schema") == "weightspace-torus9-experiment-v1"
                         and metadata.get("architecture", {}).get("architecture_id")
                         == "experimental-torus9-graphnet8x120-direct-weights-v0")
+        if self.referee in rule_play.MODES:
+            return five_channel or (metadata.get("architecture_id") == RULES_ARCHITECTURE_ID
+                and topology_fingerprint == TORUS9_TOPOLOGY_FINGERPRINT
+                and metadata.get("observation_shape") == list(TORUS9_RULES.observation_shape))
         return legacy or five_channel or experimental
 
     def validate_execution_config(self, config: ArenaExecutionConfig) -> None:
@@ -373,10 +401,9 @@ class Torus9ArenaProfile:
             allowed_metadata_komi = {0.5} if self.profile_id == PROFILE_ID else {0.5, self.komi}
             if metadata_komi not in allowed_metadata_komi:
                 raise ValueError("Torus9 Arena checkpoint metadata komi is incompatible")
-        if self._five_channel != is_five_channel:
+        if self.referee not in rule_play.MODES and self._five_channel != is_five_channel:
             raise ValueError("Torus9 Arena profile/checkpoint channel contract mismatch")
-        self._five_channel = is_five_channel
-        self.observation_shape = (5 if is_five_channel else 6, TORUS9_POINT_COUNT)
+        self._set_observation_shape()
         identity_model_hash = metadata.get("model_hash", metadata.get("converted_model_hash"))
         if not isinstance(identity_model_hash, str) or not identity_model_hash:
             raise ValueError("Torus9 checkpoint metadata has no model hash")
@@ -399,7 +426,7 @@ class Torus9ArenaProfile:
             if model_hash(model) != identity.model_hash:
                 raise RuntimeError("Experimental model identity changed")
             return model.to(device).eval()
-        if identity.metadata.get("architecture_id") in (M137_FIVE_CHANNEL_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_ID):
+        if identity.metadata.get("architecture_id") in (M137_FIVE_CHANNEL_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_ID, RULES_ARCHITECTURE_ID):
             try:
                 payload = torch.load(identity.path, map_location=device, weights_only=False)
             except TypeError:
@@ -412,7 +439,8 @@ class Torus9ArenaProfile:
                     and not identity.metadata.get("diagnostic_only")
                     and payload.get("metadata") != {k: v for k, v in identity.metadata.items() if k != "artifact_sha256"}):
                 raise ValueError("scratch payload/metadata mismatch")
-            model = load_model(payload, metadata=identity.metadata, expected_board=TORUS9, device=device)
+            board = TORUS9_RULES if identity.metadata["architecture_id"] == RULES_ARCHITECTURE_ID else TORUS9
+            model = load_model(payload, metadata=identity.metadata, expected_board=board, device=device)
             if model_hash(model) != identity.model_hash:
                 raise RuntimeError("Parent inference broker loaded the wrong Torus9 5CH checkpoint")
             model.eval()
@@ -473,7 +501,9 @@ class Torus9ArenaProfile:
         else:
             selected = None
         referee_task: dict[str, object] = {}
-        if self.referee == "daoqi":
+        if self.referee in rule_play.MODES:
+            referee_task = {"daoqi_oracle": rule_play.prepare(self.referee), "referee": self._daoqi_contract}
+        elif self.referee == "daoqi":
             if self.topology == TORUS_9X9:
                 oracle, referee = daoqi_referee.prepare_oracle(self.komi)
             else:
@@ -482,7 +512,10 @@ class Torus9ArenaProfile:
                 )
             referee_task = {"daoqi_oracle": str(oracle), "referee": referee}
         tasks: list[dict[str, object]] = []
-        for row in starts:
+        for pair_index, row in enumerate(starts):
+            if self.referee in rule_play.MODES:
+                ordinal = pair_indices[pair_index] if pair_indices is not None else pair_index + offset_pairs
+                referee_task["rules_profile"] = rule_play.arena_profile(self.referee, int(ordinal))
             if referee_task and not isinstance(reference, DaoqiPlayer):
                 state = torus9_state_from_identity(row["state"], expected_komi=self.komi)
                 daoqi_referee.validate_start_history(state, row["trace"])
@@ -532,6 +565,9 @@ class Torus9ArenaProfile:
         search_adapter = (daoqi_referee.DaoqiSearchAdapter(daoqi_referee.installed_oracle())
                           if self.referee == "daoqi" else GoldenSearchAdapter())
 
+        if self.referee in rule_play.MODES:
+            search_adapter = rule_play.RuleSearchAdapter(daoqi_referee.installed_oracle())
+
         def apply_action_result(game: _WorkerGame, action: int | str, visits: int | None = None, simulations=None) -> bool:
             state = game.state
             player_is_candidate = _candidate_turn(game)
@@ -542,7 +578,10 @@ class Torus9ArenaProfile:
                 if simulations != self.simulations:
                     raise ValueError("Incomplete GoCube search budget")
             try:
-                next_state = apply_action(state, action).after
+                if self.referee in rule_play.MODES:
+                    next_state = search_adapter.apply_action(state, action)
+                else:
+                    next_state = apply_action(state, action).after
             except IllegalMoveError as exc:
                 game.technical = "ERROR_ILLEGAL_PLAYER_ACTION"
                 game.error = f"{type(exc).__name__}: {exc}"
@@ -594,6 +633,11 @@ class Torus9ArenaProfile:
 
         def make_game(task: Mapping[str, object]) -> _WorkerGame:
             game = _make_game(task) if self.restore_start is None else _make_game(task, self.restore_start)
+            if self.referee in rule_play.MODES:
+                state = rule_play.read_state(task["daoqi_oracle"], task["rules_profile"], task["trace"])
+                if state.stones != game.state.stones or state.side_to_move != game.state.side_to_move or state.is_terminal:
+                    raise ValueError("Rule-conditioned Arena start mismatch")
+                game.state = state
             if task.get("external_reference"):
                 try:
                     daoqi_referee.validate_start_history(game.state, task["trace"])
@@ -645,8 +689,8 @@ class Torus9ArenaProfile:
                 "candidate" if _candidate_turn(game) else "reference"
             ),
             build_observation=(
-                self._build_five_channel_observation
-                if self._five_channel
+                self._build_rule_observation if self.referee in rule_play.MODES else
+                self._build_five_channel_observation if self._five_channel
                 else self._build_six_channel_observation
             ),
             apply_search_result=apply_search_result,
@@ -654,7 +698,7 @@ class Torus9ArenaProfile:
             apply_external_action=apply_action_result,
             mark_search_error=mark_search_error,
             finish_record=(
-                partial(_finish_game, referee="daoqi") if self.referee == "daoqi" else _finish_game
+                partial(_finish_game, referee=self.referee) if self.referee != "golden" else _finish_game
             ),
         )
         # SequentialPUCTSession is owned by this common cooperative path.
@@ -673,6 +717,10 @@ class Torus9ArenaProfile:
             response_queues=response_queues,
             start_event=start_event,
         )
+
+    @staticmethod
+    def _build_rule_observation(state, legal_context):
+        return build_five_channel_observation(state, TORUS9_RULES, legal_context=legal_context)
 
     @staticmethod
     def _build_five_channel_observation(state: Any, legal_context: Any) -> torch.Tensor:
@@ -703,7 +751,7 @@ class Torus9ArenaProfile:
             policy_size=self.policy_size,
             wdl_size=self.wdl_size,
             forward_key=self.profile_id,
-            forward_policy_wdl_logits=self.forward_policy_wdl_logits,
+            forward_policy_wdl_logits=rule_search_logits if self.referee in rule_play.MODES else self.forward_policy_wdl_logits,
             cuda_graph_rows=64 if (
                 self._five_channel and type(model) is ScratchGraphNet
                 and model.architecture_id == SCRATCH_ARCHITECTURE_ID
@@ -727,7 +775,17 @@ class Torus9ArenaProfile:
             reference_label=reference_label,
             pairs=pairs,
         )
-        if self.referee == "daoqi":
+        if self.referee in rule_play.MODES:
+            if any(row["referee"] != self._daoqi_contract or row["rules_profile"] not in self._daoqi_contract["profiles"]
+                   for row in records):
+                raise ValueError("Arena rules contract mismatch")
+            summary.update(referee=self._daoqi_contract, historical_golden_elo=False, by_rules={})
+            for key in self._daoqi_contract["profiles"]:
+                subset = [row for row in records if row["rules_profile"] == key]
+                if subset:
+                    summary["by_rules"][key] = summarize_torus9_arena(
+                        subset, candidate_label=candidate_label, reference_label=reference_label, pairs=len(subset) // 2)
+        elif self.referee == "daoqi":
             referee = records[0]["referee"]
             if any(row.get("referee") != referee for row in records):
                 raise ValueError("Daoqi referee identity drift across Arena records")
@@ -754,8 +812,8 @@ class Torus9ArenaProfile:
             "deterministic_tie_break": True,
             "technical_fail_closed": True,
             **({"tree_reuse": True} if self.tree_reuse else {}),
-            "input_channels": 5 if self._five_channel else 6,
-            "komi_observation_channel": not self._five_channel,
+            "input_channels": self.observation_shape[0],
+            "komi_observation_channel": self.observation_shape[0] == 6,
             **({"referee": self._daoqi_contract,
                 "rules_fingerprint": self._daoqi_contract["rules_fingerprint"]} if self._daoqi_contract else {}),
         }

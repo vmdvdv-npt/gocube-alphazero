@@ -20,9 +20,9 @@ import time
 
 import torch
 from .ordinary_adam import OrdinaryAdam
-from .board_spec import BoardSpec, TORUS9
+from .board_spec import BoardSpec, TORUS9, TORUS9_RULES
 from .model_factory import load_model, model_metadata, transfer_model
-from .torus9_m137_5ch import ScratchGraphNet
+from .torus9_m137_5ch import ScratchGraphNet, RULES_ARCHITECTURE_ID
 
 from .training_profile import span, measured, sampled, transfer
 
@@ -55,7 +55,7 @@ class OrdinaryTrainer(AdaptationTrainer):
         self.model = load_model(raw, device=device)
         if not self.model.architecture_config.get('training_ready') or meta.get('evaluation_only') or meta.get('diagnostic_only'):
             raise ValueError('Parent checkpoint is not training ready')
-        if meta.get('referee') is not None:
+        if meta.get('referee') is not None and self.model.board != TORUS9_RULES:
             from tools.arena_profiles.daoqi_referee import referee_contract
             if meta['referee'] != referee_contract(TORUS9.komi):
                 raise ValueError('Ordinary 5CH referee mismatch')
@@ -117,6 +117,26 @@ class OrdinaryTrainer(AdaptationTrainer):
         if set(self.clock_origin) != set(names) or any(type(v) is not int or v < 0 for v in self.clock_origin.values()):
             raise ValueError('Invalid Adam clock origins')
         self.seed = int(seed)
+        self.validate_clocks()
+
+    def enable_rule_inputs(self):
+        """Widen a validated parent in memory, preserving Adam bias correction."""
+        from .model_factory import extend_rule_inputs
+        if self.model.board == TORUS9_RULES:
+            return
+        model = extend_rule_inputs(self.model)
+        state = self.optimizer.state_dict()
+        optimizer = OrdinaryAdam([{'params': [p], 'name': n} for n, p in model.named_parameters()])
+        if [g['name'] for g in state['param_groups']] != [g['name'] for g in optimizer.param_groups]:
+            raise ValueError("Parameter order changed during rule conditioning")
+        group = next(g for g in state['param_groups'] if g['name'] == 'input_projection.weight')
+        index = group['params'][0]
+        # Optimizer.state_dict() aliases nested dictionaries in the original.
+        moments = state['state'][index] = dict(state['state'][index])
+        for k in ('exp_avg', 'exp_avg_sq'):
+            moments[k] = torch.nn.functional.pad(moments[k], (0, TORUS9_RULES.input_channels - TORUS9.input_channels))
+        optimizer.load_state_dict(state)
+        self.model, self.optimizer = model, optimizer
         self.validate_clocks()
 
     def validate_clocks(self):
@@ -371,7 +391,7 @@ def validate_config(config):
     setting = sampling_setting(config.replay.get('sampling'))
     if setting['mode'] == 'policy_surprise' and not config.extensions.get('offline_ab_replay'):
         raise ValueError('policy_surprise requires an offline experiment')
-    if config.compatibility.get('input_channels') != 5:
+    if config.compatibility.get('input_channels') not in (5, TORUS9_RULES.input_channels):
         raise ValueError('Legacy 6-channel Torus9 training is retired; use a 5CH checkpoint')
     gradient_clip = config.training.get('gradient_clip', 1.0)
     if (type(gradient_clip) not in (float, int) or
@@ -385,14 +405,28 @@ def validate_config(config):
     if any(config.training.get(k) != v for k,v in expected.items()):
         raise ValueError('Unsupported ordinary training contract')
     board = BoardSpec(**config.compatibility['board_spec']) if 'board_spec' in config.compatibility else TORUS9
-    if (config.topology != board.name or config.self_play.get('komi') != board.komi
+    if (config.compatibility.get('input_channels') != board.input_channels
+            or config.topology != board.name or config.self_play.get('komi') != board.komi
             or config.replay.get('cap') is not None
             or tuple(config.compatibility.get('observation_shape', board.observation_shape)) != board.observation_shape):
         raise ValueError('Ordinary training requires a matching topology, komi, observation and uncapped replay')
-    if board != TORUS9 and (config.compatibility.get('target_fingerprint') != board.target_fingerprint()
+    if board not in (TORUS9, TORUS9_RULES) and (config.compatibility.get('target_fingerprint') != board.target_fingerprint()
                             or config.extensions.get('offline_ab_replay') or config.extensions.get('replay_budget')):
         raise ValueError('Expected board-specific targets and fresh self-play')
-    if 'referee' in config.self_play:
+    if board == TORUS9_RULES:
+        from .torus9_rules import contract
+        mode = config.self_play.get('rules')
+        referee = contract(mode)
+        if (config.compatibility.get('architecture_id') != RULES_ARCHITECTURE_ID
+                or config.to_dict()['self_play'].get('referee') != referee
+                or config.to_dict()['arena'].get('referee') != referee
+                or config.compatibility.get('target_fingerprint') != board.target_fingerprint(referee)
+                or config.extensions.get('offline_ab_replay') or config.extensions.get('replay_budget')
+                or config.self_play['games_per_iteration'] < (4 if mode == 'mixed' else 2)):
+            raise ValueError('Rule conditioning requires matching online self-play, targets and Arena')
+    elif 'rules' in config.self_play:
+        raise ValueError('Rule selection requires a rule-conditioned board')
+    elif 'referee' in config.self_play:
         from tools.arena_profiles.daoqi_referee import referee_contract
         referee = referee_contract(1.5)
         if (config.topology != 'torus9' or config.to_dict()['self_play']['referee'] != referee
@@ -453,6 +487,8 @@ def publish_selfplay_shard(path, result, model, cfg, caps, *, expected, generati
     games = []
     for i, record in enumerate(result.records):
         mark('target-build', offset+i,games_count)
+        if board == TORUS9_RULES and record.technical_termination == 'NO_RESULT':
+            continue
         if referee is not None and record.technical_termination == 'TRUNCATED_MOVE_LIMIT':
             continue
         game = game_targets(record, board=board)
@@ -464,8 +500,14 @@ def publish_selfplay_shard(path, result, model, cfg, caps, *, expected, generati
     if new_validation:
         if len(games) < 2:
             raise ValueError('First validation shard needs at least two games with learner targets')
-        for game in games[:max(1, min(8, len(games) // 8))]:
-            game['split'] = 'validation'
+        groups = [games]
+        if board == TORUS9_RULES:
+            groups = [[g for g in games if g['profile'] == key] for key in referee['profiles']]
+        for group in groups:
+            if len(group) < 2:
+                raise ValueError('Need train and validation games for each rules profile')
+            for game in group[:max(1, min(8 // len(groups), len(group) // 8))]:
+                game['split'] = 'validation'
     if len(result.records) != number:
         raise ValueError('Incomplete self-play batch')
     save_torch(path, {'contract': contract, 'actor_hash': model_hash(model),
@@ -510,7 +552,10 @@ def run_generation(resolved):
     referee = cfg.to_dict()['self_play'].get('referee') if 'referee' in cfg.self_play else None
     contract = board.target_fingerprint(referee)
     referee_options = {}
-    if referee is not None:
+    if board == TORUS9_RULES:
+        from .torus9_rules import prepare
+        referee_options = {'referee': referee, 'daoqi_oracle': prepare(referee['mode'])}
+    elif referee is not None:
         from tools.arena_profiles.daoqi_referee import prepare_oracle
         oracle, actual = prepare_oracle(cfg.self_play['komi'])
         if any(actual.get(key) != value for key, value in referee.items()):
@@ -537,6 +582,8 @@ def run_generation(resolved):
                                seed=seed, device=device, replay_sampling=cfg.replay.get("sampling"),
                                allow_seed_change=allow_seed_change)
     raw_parent = torch.load(parent.path, map_location='cpu', weights_only=True)
+    if board == TORUS9_RULES:
+        trainer.enable_rule_inputs()
     if trainer.model.board != board:
         raise ValueError('Generation requires a matching checkpoint board')
     parent_contract = raw_parent['metadata']['target_fingerprint']
@@ -548,7 +595,8 @@ def run_generation(resolved):
         buckets, validation_buckets = [], []
     elif referee is not None:
         compatible = parent_contract == contract and raw_parent['metadata'].get('referee') == referee
-        if not compatible and (parent.ref.lineage_id == root.name or parent_contract != FINGERPRINT):
+        if not compatible and (parent.ref.lineage_id == root.name
+                               or (board != TORUS9_RULES and parent_contract != FINGERPRINT)):
             raise ValueError('Incompatible Daoqi parent replay contract')
         buckets = raw_parent['replay_buckets'] if compatible else []
         validation_buckets = raw_parent['validation_buckets'] if compatible else []
@@ -793,6 +841,12 @@ def run_generation(resolved):
                    'replay_positions':sum(len(g['score']) for g in games),
                    'validation':result_validation,'checkpoint_reload_verified':True}
         summary.update(performance, offline_replay=offline is not None)
+        if board == TORUS9_RULES:
+            summary['rules'] = {key: {
+                'replay_games': sum(g['profile'] == key for g in games),
+                'replay_positions': sum(len(g['score']) for g in games if g['profile'] == key),
+                'validation_games': sum(g['profile'] == key for g in validation),
+            } for key in referee['profiles']}
         if caps and offline is None:
             counts = {key: sum(t[key] for t in shard_telemetry) for key in (
                 'pcr_full_positions', 'pcr_cheap_positions', 'training_positions', 'raw_positions')}

@@ -7,7 +7,12 @@ JSON и передаёт исполнение существующим continuou
 Отдельного оркестратора, ручного управления итерациями или отправки Telegram нет.
 Низкоуровневые команды сохранены для совместимости внутренних инструментов.
 
-Готовый файл: `configs/operator/torus9-five-iterations.json`.
+Базовый пример находится в `configs/operator/torus9-five-iterations.json`.
+
+Для ветви от S118 доступен [пример с двумя системами подсчёта](../../configs/operator/torus9-s118-mixed-rules-v1.json).
+Поле `self_play.rules` принимает `chinese`, `japanese` или `mixed`. Правила
+становятся частью входа модели, replay и протокола Arena.
+Перед сменой схемы прочитайте [условия перехода и проверки](../TORUS9_RULE_TRAINING.md).
 
 ```sh
 python -m gocube_golden.orchestrator_v2.production_entrypoint job job.json --check
