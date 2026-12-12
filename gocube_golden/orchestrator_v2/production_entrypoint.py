@@ -1303,7 +1303,10 @@ def launch_operator_job(payload: Mapping[str, object], *, runs_root: str | Path 
     if check_only:
         return {"state": "VALIDATED", "operator_guide": guide, "telegram_configured": configured,
                 "parameters": normalized, "resolved": resolved}
-    pause_paths = PausePaths(root / normalized["topology"] / ACTIVE / normalized["run_id"])
+    owner = normalized["run_id"]
+    if "continue_sha256" in normalized.get("offline_scratch", {}):
+        owner = resolved["workflow"]["steps"][0]["config"]["lineage_id"]
+    pause_paths = PausePaths(root / normalized["topology"] / ACTIVE / owner)
     recovering_training = ("arena_series" not in normalized and pin_path.is_file()
                            and (resume_only or pause_paths.request.is_file()))
     if not configured and not recovering_training:

@@ -26,6 +26,8 @@ from .scratch_metrics import HEADS, record_step, validation_row, write_curves
 
 
 def notify(sink, root, kind, key, **payload):
+    if (root / "runtime/original-state.json").exists():
+        key = "continue:" + key
     try:
         sink.publish(operator_event(kind, topology="torus9", owner_type="lineage",
                                     owner_id=root.name, action_id=f"{root.name}:{key}",
@@ -146,18 +148,32 @@ def artifact(root, path):
     return ArtifactRef(path.relative_to(root).as_posix(), file_sha256(path))
 
 
+def checkpoint_label(step, previous_step=0):
+    # The earlier branch may already own this optimizer step.
+    return f"S{step}-continue" if 0 < step <= previous_step else f"S{step}"
+
+
 class Checkpoints:
     """Publish verified immutable graph nodes before advancing the resume cursor."""
 
     def __init__(self, root, cfg, identity):
         self.root, self.cfg, self.identity = root, cfg, identity
+        self.previous_step = read_json(root / "manifest.json").get("continuation", {}).get("previous_step", 0)
         self.pending = root / "runtime/pending.json"
         self.staged = root / "runtime/checkpoint.tmp"
-        self.cursor = root / "runtime/current.json"
+        self.continuing = "continue_sha256" in cfg
+        self.cursor = root / ("runtime/continuation-current.json" if self.continuing else "runtime/current.json")
         self.last = read_json(self.cursor) if self.cursor.exists() else None
         if self.pending.exists():
             self.commit()
-        hashes = read_json(root / "manifest.json")["checkpoint_hashes"]
+        manifest = read_json(root / "manifest.json")
+        hashes = manifest["checkpoint_hashes"]
+        if self.continuing:
+            parent = manifest["continuation_parent"]
+            self.last = self.last or parent
+            if self.last != manifest.get("continuation_tip", parent) or hashes.get(self.last["path"]) != self.last["sha256"]:
+                raise ValueError("invalid continuation cursor")
+            return
         if hashes and (not self.last or hashes.get(self.last["path"]) != self.last["sha256"]
                        or self.last["lineage_id"] != root.name
                        or self.last["generation"] != len(hashes) - (0 if "initial_checkpoint" in cfg else 1)):
@@ -179,7 +195,7 @@ class Checkpoints:
             raise ValueError("scratch checkpoint SHA mismatch")
         raw = torch.load(path, map_location="cpu", weights_only=True)
         meta = raw["metadata"]
-        if meta["identity"] != self.identity or ref.checkpoint_id != f"S{meta['optimizer_step']}":
+        if meta["identity"] != self.identity or ref.checkpoint_id != checkpoint_label(meta["optimizer_step"], self.previous_step):
             raise ValueError("wrong scratch checkpoint owner")
         # Exercise the real resume path before exposing this node.
         checked = ScratchTrainer(self.cfg, "cpu")
@@ -188,7 +204,7 @@ class Checkpoints:
         config = EffectiveConfig(topology="torus9", compatibility=meta["architecture_config"],
                                  training=self.cfg, replay=self.identity,
                                  extensions={"training_driver": "offline_scratch"})
-        config_path = self.root / "metadata/scratch-config.json"
+        config_path = self.root / ("metadata/continuation-config.json" if self.continuing else "metadata/scratch-config.json")
         immutable_json(config_path, config.to_dict())
         prov = self.root / f"metadata/provenance-v2/{ref.checkpoint_id}.json"
         immutable_json(prov, {**pending, "metadata": meta, "split": artifact(self.root, self.root / "split.json").to_dict()})
@@ -200,6 +216,8 @@ class Checkpoints:
         manifest = read_json(self.root / "manifest.json")
         if manifest["checkpoint_hashes"].setdefault(ref.path, ref.sha256) != ref.sha256:
             raise ValueError("immutable scratch checkpoint conflict")
+        if self.continuing:
+            manifest["continuation_tip"] = ref.to_dict()
         atomic_write_json(self.root / "manifest.json", manifest, strict=True)
         immutable_json(self.root / f"metadata/checkpoints/{ref.checkpoint_id}.json", node.to_dict())
         self.last = ref.to_dict()
@@ -209,7 +227,7 @@ class Checkpoints:
 
     def save(self, trainer, progress):
         step = trainer.update
-        label = f"S{step}"
+        label = checkpoint_label(step, self.previous_step)
         model = trainer.model
         meta = {**model_metadata(model),
                 "initialization_seed": self.cfg["initialization_seed"], "identity": self.identity,
@@ -238,6 +256,10 @@ def train(plan, resolver, root, *, device, mark, control, sink, completed_arena=
     budget = min(limits.values())
     if not budget:
         raise ValueError("pass budget smaller than one batch")
+    continuation = plan.get("continuation")
+    offset = continuation["best"]["step"] if continuation else 0
+    budget += offset
+    output = root / "continuation" if continuation else root
     identity = {k: dataset[k] for k in ("dataset_fingerprint", "split_fingerprint")}
     identity["config_fingerprint"] = sha256_fingerprint(plan)
     manifest = read_json(root / "manifest.json")
@@ -253,8 +275,15 @@ def train(plan, resolver, root, *, device, mark, control, sink, completed_arena=
     trainer = ScratchTrainer(cfg, device, initial=initial)
     if store.last:
         raw = torch.load(resolver.checkpoint(store.last).path, map_location="cpu", weights_only=True)
-        progress = trainer.restore(raw, identity)
-        if store.last["checkpoint_id"] != f"S{trainer.update}":
+        if continuation and store.last == plan["reference"]:
+            original = trainer.restore(raw, continuation["identity"])
+            if original["best"] != continuation["best"] or trainer.update != offset:
+                raise ValueError("inconsistent continuation baseline")
+            progress = {"scheduler": dict(original["scheduler"], stage=0),
+                        "validation": [], "best": original["best"], "gpu_seconds": 0., "finished": None}
+        else:
+            progress = trainer.restore(raw, identity)
+        if store.last != plan.get("reference") and store.last["checkpoint_id"] != checkpoint_label(trainer.update, store.previous_step):
             raise ValueError("scratch cursor step mismatch")
         del raw
     else:
@@ -273,7 +302,7 @@ def train(plan, resolver, root, *, device, mark, control, sink, completed_arena=
         transitions = f"plateau, patience {schedule['patience']}"
     final = (f"{arena['reference']}, {arena['games']} games × {arena['mcts_simulations']} sims, "
              f"referee {arena['referee']}") if arena else "OFF"
-    notify(sink, root, "TRAINING_STARTED", "start", mode="Offline training from scratch",
+    notify(sink, root, "TRAINING_STARTED", "start", mode="Offline continuation" if continuation else "Offline training from scratch",
            architecture=f"{cfg['blocks']} × {cfg['hidden']} • Torus9 5CH",
            dataset=f"M{cfg['dataset']['first']}–M{cfg['dataset']['last']}",
            games=dataset["games"], positions=dataset["positions"], batch_size=cfg["batch_size"],
@@ -293,7 +322,7 @@ def train(plan, resolver, root, *, device, mark, control, sink, completed_arena=
     while not progress["finished"]:
         decision = control()
         if decision:
-            if not store.last or store.last["checkpoint_id"] != f"S{trainer.update}":
+            if not store.last or (trainer.update != offset and store.last["checkpoint_id"] != checkpoint_label(trainer.update, store.previous_step)):
                 store.save(trainer, progress)
             return {"state": decision, "step": trainer.update, "checkpoint": store.last}
         step = trainer.update + 1
@@ -318,15 +347,15 @@ def train(plan, resolver, root, *, device, mark, control, sink, completed_arena=
         mark("training", step, budget)
         loss = None
         improved = False
-        if step % cfg["validate_every"] == 0 or step == budget:
+        if (step - offset) % cfg["validate_every"] == 0 or step == budget:
             losses = trainer.score_split(windows["validation"], "validation", mark)
             loss = losses["total"]
             peak = torch.cuda.max_memory_allocated(device) if cuda else None
             progress["validation"].append(validation_row(progress, step, lr, before, losses, peak))
             if cuda:
                 torch.cuda.reset_peak_memory_stats(device)
-            atomic_write_json(root / "metrics/validation.json", progress["validation"], strict=True)
-            write_curves(root, progress["validation"])
+            atomic_write_json(output / "metrics/validation.json", progress["validation"], strict=True)
+            write_curves(output, progress["validation"])
             improved = progress["best"] is None or loss < progress["best"]["loss"]
             if improved:
                 progress["best"] = {"loss": loss, "step": step}
@@ -338,7 +367,7 @@ def train(plan, resolver, root, *, device, mark, control, sink, completed_arena=
         if intermediate:
             progress["arena_due"] = step
         changed = before != state["stage"]
-        if improved or changed or intermediate or progress["finished"] or step % cfg["save_every"] == 0:
+        if improved or changed or intermediate or progress["finished"] or (step - offset) % cfg["save_every"] == 0:
             store.save(trainer, progress)
         if loss is not None or changed:
             notify(sink, root, "EXPERIMENT_STAGE_DECIDED", f"progress:{step}",
@@ -348,9 +377,12 @@ def train(plan, resolver, root, *, device, mark, control, sink, completed_arena=
             return {"state": "ARENA", "checkpoint": store.last, "step": step}
     finished_step = trainer.update
     best = progress["best"]
-    node = read_json(root / f"metadata/checkpoints/S{best['step']}.json")["checkpoint"]
+    label = checkpoint_label(best["step"], store.previous_step)
+    node = (plan["reference"] if continuation and best["step"] == offset else
+            read_json(root / f"metadata/checkpoints/{label}.json")["checkpoint"])
     path = resolver.checkpoint(node).path
-    trainer.restore(torch.load(path, map_location="cpu", weights_only=True), identity)
+    winner_identity = continuation["identity"] if continuation and node == plan["reference"] else identity
+    trainer.restore(torch.load(path, map_location="cpu", weights_only=True), winner_identity)
     if trainer.update != best["step"]:
         raise ValueError("validation winner step mismatch")
     test = trainer.score_split(windows["test"], "test", mark)

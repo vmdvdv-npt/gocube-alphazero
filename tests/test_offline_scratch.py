@@ -453,3 +453,37 @@ def test_interval_telemetry():
     assert row["gpu_memory_peak_bytes"] == 1024
     assert row["training"]["total"] == 40. and row["total"] == 2.
     assert "interval" not in progress
+
+
+def test_completed_scratch_continuation(fixture):
+    raw, resolver, _ = fixture
+    cfg = raw["offline_scratch"]
+    cfg.update(blocks=1, hidden=12, schedule={"rates": [.001]})
+    sink = RecordingEventSink()
+
+    def worker(plan, root, index, adapter, commit):
+        return train(plan, resolver, root, device="cpu", mark=lambda *x: None,
+                     control=lambda: None, sink=sink)
+
+    def execute():
+        with _test_authority():
+            return scratch_run.run(compiled(raw, resolver), resolver, sink_factory=lambda root: sink,
+                                   worker=worker, arena_action=lambda config: {})
+
+    root = Path(execute()["lineage_root"])
+    report = read_json(root / "report.json")
+    parent = report["best_checkpoint"]
+    raw["run_id"] += "-continue"
+    cfg["arena"]["reference"] = "scratch/" + parent["checkpoint_id"]
+    cfg["continue_sha256"] = "bad"
+    with pytest.raises(ValueError, match="pinned"):
+        compiled(raw, resolver)
+    cfg["continue_sha256"] = parent["sha256"]
+    assert execute()["state"] == "COMPLETED"
+    assert read_json(root / "report.json") == report
+    result = read_json(root / "continuation/report.json")
+    assert result["step"] == report["best"]["step"] + 4
+    assert result["best"]["loss"] <= report["best"]["loss"]
+    assert result["optimizer_steps"] == 4
+    assert result["continuation_parent"] == parent
+    assert execute()["state"] == "COMPLETED"
