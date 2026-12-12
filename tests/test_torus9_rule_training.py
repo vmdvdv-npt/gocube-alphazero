@@ -164,6 +164,14 @@ def test_mixed_generation_from_scratch_and_replay(tmp_path, oracle):
                 ResolvedGenerationInput(source, generation, resolved, output))
         source = ArtifactResolver(tmp_path).checkpoint(result.checkpoint)
         raw = torch.load(source.path, weights_only=True)
+        summary = json.loads((root / f"iter-{generation:02d}-summary.json").read_text())
+        for key, stats in summary["rules"].items():
+            assert stats["fresh"]["games"] == 2
+            assert stats["fresh"]["first_encore_moves"] == (4 if key == "japanese" else 0)
+            assert stats["fresh"]["second_encore_moves"] == (4 if key == "japanese" else 0)
+            assert stats["fresh"]["moves_after_first_double_pass"] == (8 if key == "japanese" else 0)
+            assert {"wdl", "policy", "score_mae_points"} <= stats["validation"].keys()
+            assert stats["baseline_validation"].keys() == stats["validation"].keys()
         assert raw["ordinary_update"] == generation
         assert set(raw["clock_origin"].values()) == {1}
         assert raw["metadata"]["referee"] == referee
@@ -215,6 +223,11 @@ def test_cross_architecture_arena_pairing_and_search_values(tmp_path, oracle):
     summary = profile.summarize(records, candidate_label="M1", reference_label="S1", pairs=2)
     assert set(summary["by_rules"]) == {"japanese", "chinese"}
     assert not summary["historical_golden_elo"]
+    from gocube_golden.provenance import sha256_fingerprint
+    from tools.arena_engine import ArenaExecutionConfig
+    assert summary["arena_contract_fingerprint"] == sha256_fingerprint(
+        profile.scientific_contract(ArenaExecutionConfig(games=4)))
+    assert len({v["arena_contract_fingerprint"] for v in summary["by_rules"].values()}) == 2
     x = torch.stack([build_five_channel_observation(read_state(oracle, r), BOARD) for r in ("chinese", "japanese")])
     for identity in (candidate, reference):
         model = profile.load_parent_model(identity, torch.device("cpu"))
@@ -281,6 +294,7 @@ def test_japanese_against_separate_graph_v3_implementation(oracle, seed):
     reference = v3.initial_v3_state(topology)
     current = read_state(oracle, "japanese")
     for ply in range(200):
+        assert current == read_state(oracle, "japanese", current.trace)
         assert current.stones == tuple(reference.board)
         assert current.white_bonus == reference.white_bonus_score
         assert current.is_terminal == bool(reference.terminal_kind)
@@ -299,3 +313,86 @@ def test_japanese_against_separate_graph_v3_implementation(oracle, seed):
         reference = v3.apply_v3_action(reference, 81 if passing else action, topology)
         current = RuleSearchAdapter(oracle).apply_action(current, action)
     pytest.fail("Forced passes did not resolve the Japanese game")
+
+
+@pytest.mark.katago_reference
+def test_rule_serving_catalog_moves_games_and_replay(tmp_path, oracle):
+    from alphazero.envs.gocube.integration.service import GoCubeAlphaZeroService
+    from alphazero.envs.gocube.integration.errors import CheckpointIncompatible, TerminalPosition
+    from alphazero.envs.gocube.integration.golden_generation import replay_protocol_game
+
+    path = tmp_path / "S1.pt"
+    scratch_parent(path)
+    learner = OrdinaryTrainer(path, learning_rate=.0001, seed=7)
+    learner.enable_rule_inputs()
+    root = tmp_path / "online"
+    for i, mode in enumerate(("mixed", "japanese", "chinese"), 1):
+        learner.save(root / f"checkpoints/M{i}.pt", config_hash="fixture",
+                     parent={}, replay_buckets=[], referee=contract(mode))
+    (root / "manifest.json").write_text(json.dumps({"lineage_id": "online", "status": "ACTIVE"}))
+    manifest = tmp_path / "publication.json"
+    manifest.write_text(json.dumps({"schema": "gocube-production-checkpoint-publication-v1",
+        "entries": [{"topology": "torus9", "lineage_id": "online", "checkpoint_ranges": [[1, 3]]}]}))
+    service = GoCubeAlphaZeroService(str(root), device="cpu", publication_manifest=str(manifest))
+    assert service.catalog.get("online@1").to_api()["supportedRuleSets"] == ["chinese", "japanese"]
+    settings = dict(topology="torus", size=9, komi=1.5, mcts_sims=2)
+    for mode, count in (("chinese", 2), ("japanese", 6)):
+        request = dict(protocolVersion=1, blackCheckpointId="online@1",
+                       whiteCheckpointId="online@1", ruleSet=mode, mctsSims=2)
+        game = service.generate_game(request)["game"]
+        assert game["ruleSet"] == mode and len(game["moves"]) == count
+        assert replay_protocol_game(game).score.margin_black == -1.5
+        move = service.select_move(checkpoint_id="online@1", rule_set=mode,
+                                   history=game["moves"][:-1], **settings)
+        assert move["action"] == game["moves"][-1]["action"]
+        with pytest.raises(TerminalPosition):
+            service.select_move(checkpoint_id="online@1", rule_set=mode, history=game["moves"], **settings)
+        with pytest.raises(CheckpointIncompatible):
+            service.select_move(checkpoint_id="online@2" if mode == "chinese" else "online@3",
+                                rule_set=mode, history=[], **settings)
+
+
+def test_balanced_positions_odd_batch_and_resume(tmp_path):
+    from gocube_golden.torus9_five_channel_training import OrdinaryReplayWindow
+    path = tmp_path / "S1.pt"
+    scratch_parent(path)
+    learner = OrdinaryTrainer(path, learning_rate=.0001, seed=7, batch_size=9)
+    learner.enable_rule_inputs()
+    def samples(key, length, value):
+        return {"profile": key, **{field: torch.full((length,), value)
+                for field in ("score", "pi", "z", "observation", "ownership")}}
+    replay = OrdinaryReplayWindow.from_games([samples("chinese", 2, 0.), samples("japanese", 120, 1.)])
+    first = learner.batch(replay, 1)["score"]
+    second = learner.batch(replay, 2)["score"]
+    assert first.sum() == 5 and second.sum() == 4
+    assert torch.equal(first, learner.batch(replay, 1)["score"])
+
+
+@pytest.mark.katago_reference
+def test_cached_search_branching_and_control(oracle):
+    from gocube_golden.orchestrator_v2.production_entrypoint import _torus_profile_with_search
+    from tools.arena_engine import ArenaExecutionConfig
+    from gocube_golden.provenance import sha256_fingerprint
+    prefix = list(range(8))
+    for mode in ("chinese", "japanese", "chinese"):
+        for suffix in ([22], [26], [PASS, PASS]):
+            trace = prefix + suffix
+            assert read_state(oracle, mode, trace, search=True) == read_state(oracle, mode, trace)
+        with pytest.raises(DaoqiRefereeError):
+            read_state(oracle, mode, prefix + [0], search=True)
+        with pytest.raises(DaoqiRefereeError):
+            read_state(oracle, mode, [0.] + prefix[1:], search=True)
+    terminal = read_state(oracle, "japanese", [PASS] * 6)
+    assert RuleSearchAdapter(oracle, wdl_only=True).terminal_utility(terminal) == -1.
+    assert -1 < RuleSearchAdapter(oracle).terminal_utility(terminal) < 0
+    profile = "torus9|komi=1.5|referee=mixed"
+    control = get_profile(_torus_profile_with_search(profile + "|utility=wdl", {"simulations": 2}))
+    assert control.wdl_only
+    assert control.scientific_contract(ArenaExecutionConfig(games=64))["referee"]["utility"]["static_atan_weight"] == 0
+    config = ArenaExecutionConfig(games=64)
+    assert sha256_fingerprint(control.scientific_contract(config)) != sha256_fingerprint(
+        get_profile(control.profile_id.removesuffix("|utility=wdl")).scientific_contract(config))
+    model = extend_rule_inputs(new_model(hidden=8, blocks=1)).eval()
+    x = build_five_channel_observation(read_state(oracle, "chinese"), BOARD).unsqueeze(0)
+    _, wdl = control.infer_batch(model, x, torch.device("cpu"))
+    torch.testing.assert_close(wdl, model.forward_auxiliary(x)[1].softmax(1))

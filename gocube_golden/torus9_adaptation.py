@@ -282,9 +282,11 @@ def game_targets(game, *, board=TORUS9) -> dict | None:
         from .torus9_rules import read_state
         from tools.arena_profiles.daoqi_referee import installed_oracle
         oracle = installed_oracle()
+        phase_moves = [0, 0, 0]
     for p in game.positions:
         if board == TORUS9_RULES:
             state = read_state(oracle, final.profile, p.state["trace"])
+            phase_moves[state.phase] += 1
             p.validate(expected_model_hash=game.model_hash, board=board, rule_state=state)
             context = state.context()
         elif p.training_eligible:
@@ -304,7 +306,8 @@ def game_targets(game, *, board=TORUS9) -> dict | None:
     return {
         'game_id': game.game_id, 'actor_hash': game.model_hash,
         'actor_artifact': game.checkpoint_artifact_hash, 'contract': board.target_fingerprint(game.referee),
-        **({'profile': final.profile, 'white_bonus': final.white_bonus} if board == TORUS9_RULES else {}),
+        **({'profile': final.profile, 'white_bonus': final.white_bonus,
+            'phase_moves': phase_moves} if board == TORUS9_RULES else {}),
         'observation': torch.stack(fields['observation']),
         **{k: torch.tensor(v, dtype=(torch.long if k in ('ownership', 'visits') else
                                     torch.bool if k == 'legal' else torch.float32))

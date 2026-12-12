@@ -370,6 +370,8 @@ def _torus_profile_with_search(profile: str, search: Mapping[str, object]) -> st
         raise ValueError("Arena search.tree_reuse must be a boolean")
     reuse_suffix = "|tree_reuse=true" if reuse else ""
     referee_suffix = f"|referee={parsed.referee}" if parsed.referee != "golden" else ""
+    if getattr(parsed, "wdl_only", False):
+        referee_suffix += "|utility=wdl"
     return (
         f"torus9|komi={komi:g}|simulations={simulations}"
         f"|cpuct={cpuct:g}|fpu={fpu:g}|watchdog={watchdog}{channel_suffix}{reuse_suffix}{referee_suffix}"

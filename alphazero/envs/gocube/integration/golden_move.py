@@ -8,6 +8,8 @@ from typing import Callable, Mapping, Sequence
 
 from gocube_golden.arena_contract import SEARCH_IMPLEMENTATION_ID, SearchSettings
 from gocube_golden.rules import apply_action
+from gocube_golden.torus9_rules import PROFILES, RuleSearchAdapter, RuleState, read_state
+from tools.arena_profiles.daoqi_referee import DaoqiRefereeError, installed_oracle
 from gocube_golden.search import SearchResult, SequentialPUCT
 from gocube_golden.search_adapter import GoldenSearchAdapter
 from gocube_golden.state import BLACK, PASS, GoldenState, initial_state
@@ -44,8 +46,8 @@ class GoldenPositionContract:
         if not math.isfinite(komi):
             raise InvalidRequest("komi must be a finite number")
         object.__setattr__(self, "komi", komi)
-        if self.rule_set != GOLDEN_PROTOCOL_RULESET:
-            raise InvalidRequest(f"Unsupported ruleSet {self.rule_set!r}; expected {GOLDEN_PROTOCOL_RULESET!r}")
+        if self.rule_set not in PROFILES:
+            raise InvalidRequest(f"Unsupported ruleSet {self.rule_set!r}; expected one of {PROFILES!r}")
 
 @dataclass(frozen=True)
 class GoldenInteractiveSearchContract:
@@ -75,7 +77,16 @@ class MoveSelection:
     search_profile_id: str
 
 
-def initial_state_for_position(position: GoldenPositionContract) -> GoldenState:
+def initial_state_for_position(position: GoldenPositionContract, *, daoqi=False) -> GoldenState | RuleState:
+    if daoqi:
+        if (position.topology, position.size, position.komi) != ("torus", 9, 1.5):
+            raise CheckpointIncompatible("Daoqi requires Torus9 with komi 1.5")
+        try:
+            return read_state(installed_oracle(), position.rule_set)
+        except DaoqiRefereeError as exc:
+            raise GenerationFailed(str(exc)) from exc
+    if position.rule_set != GOLDEN_PROTOCOL_RULESET:
+        raise InvalidRequest("Japanese play requires a rule-conditioned checkpoint")
     if position.topology == "torus" and position.size == 9:
         return initial_state(topology=TORUS_9X9, komi=position.komi)
     raise InvalidRequest(f"No Golden initial state is registered for {position.topology} size {position.size}")
@@ -88,11 +99,23 @@ def mapping_for_position(position: GoldenPositionContract) -> GoldenProtocolMapp
         raise InvalidRequest(f"Action mapping failure: {exc}") from exc
 
 
-def _replay_actions(*, position: GoldenPositionContract, moves: Sequence[Mapping[str, object]]) -> tuple[GoldenState, tuple[int, int], tuple[tuple[str, ...], ...]]:
+def play_move(state, action):
+    if isinstance(state, RuleState):
+        try:
+            after = RuleSearchAdapter(installed_oracle()).apply_action(state, action)
+        except DaoqiRefereeError as exc:
+            raise GenerationFailed(str(exc)) from exc
+        captured = tuple(i for i, stone in enumerate(state.stones) if stone and not after.stones[i])
+        return after, captured
+    transition = apply_action(state, action)
+    return transition.after, transition.captured
+
+
+def _replay_actions(*, daoqi=False, position: GoldenPositionContract, moves: Sequence[Mapping[str, object]]) -> tuple[GoldenState | RuleState, tuple[int, int], tuple[tuple[str, ...], ...]]:
     if isinstance(moves, (str, bytes, bytearray)) or not isinstance(moves, Sequence):
         raise InvalidMoveHistory("Action history must be an ordered sequence")
     mapping = mapping_for_position(position)
-    state = initial_state_for_position(position)
+    state = initial_state_for_position(position, daoqi=daoqi)
     captures = [0, 0]
     captured_by_move: list[tuple[str, ...]] = []
     for expected_number, move in enumerate(moves, start=1):
@@ -111,26 +134,26 @@ def _replay_actions(*, position: GoldenPositionContract, moves: Sequence[Mapping
         try:
             action = mapping.protocol_action_to_golden(move["action"])
             current_color = state.side_to_move
-            transition = apply_action(state, action)
-            captured_ids = tuple(mapping.captured_point_ids(transition.captured))
+            after, captured = play_move(state, action)
+            captured_ids = tuple(mapping.captured_point_ids(captured))
         except (GoldenActionMappingError, KeyError, TypeError, ValueError) as exc:
             raise InvalidMoveHistory(f"History move {expected_number} is illegal or unmappable: {exc}") from exc
         if action != PASS:
-            captures[0 if current_color == BLACK else 1] += len(transition.captured)
+            captures[0 if current_color == BLACK else 1] += len(captured)
         captured_by_move.append(captured_ids)
-        state = transition.after
+        state = after
     return state, (captures[0], captures[1]), tuple(captured_by_move)
 
 
-def replay_action_history(*, topology: str, size: int, rule_set: str, komi: float, moves: Sequence[Mapping[str, object]]) -> GoldenState:
+def replay_action_history(*, daoqi=False, topology: str, size: int, rule_set: str, komi: float, moves: Sequence[Mapping[str, object]]) -> GoldenState | RuleState:
     position = GoldenPositionContract(topology=topology, size=size, rule_set=rule_set, komi=komi)
-    state, _captures, _captured_by_move = _replay_actions(position=position, moves=moves)
+    state, _captures, _captured_by_move = _replay_actions(position=position, moves=moves, daoqi=daoqi)
     return state
 
 
-def replay_protocol_moves_strict(*, topology: str, size: int, rule_set: str, komi: float, moves: Sequence[Mapping[str, object]]) -> tuple[GoldenState, tuple[int, int]]:
+def replay_protocol_moves_strict(*, daoqi=False, topology: str, size: int, rule_set: str, komi: float, moves: Sequence[Mapping[str, object]]) -> tuple[GoldenState | RuleState, tuple[int, int]]:
     position = GoldenPositionContract(topology=topology, size=size, rule_set=rule_set, komi=komi)
-    state, captures, captured_by_move = _replay_actions(position=position, moves=moves)
+    state, captures, captured_by_move = _replay_actions(position=position, moves=moves, daoqi=daoqi)
     for expected_number, (move, expected_captured) in enumerate(zip(moves, captured_by_move), start=1):
         captured = move.get("captured")
         if not isinstance(captured, list) or tuple(captured) != expected_captured:
@@ -138,24 +161,29 @@ def replay_protocol_moves_strict(*, topology: str, size: int, rule_set: str, kom
     return state, captures
 
 
-def validate_checkpoint_position_compatibility(*, position: GoldenPositionContract, state: GoldenState, descriptor: CheckpointDescriptor, mapping: GoldenProtocolMapping | None = None) -> GoldenProtocolMapping:
-    checks = {"topology": (descriptor.topology, position.topology), "size": (descriptor.size, position.size), "ruleSet": (descriptor.rule_set, position.rule_set), "komi": (descriptor.komi, position.komi)}
+def validate_checkpoint_position_compatibility(*, position: GoldenPositionContract, state: GoldenState | RuleState, descriptor: CheckpointDescriptor, mapping: GoldenProtocolMapping | None = None) -> GoldenProtocolMapping:
+    checks = {"topology": (descriptor.topology, position.topology), "size": (descriptor.size, position.size), "komi": (descriptor.komi, position.komi)}
     for field, (actual, requested) in checks.items():
         if actual != requested:
             raise CheckpointIncompatible(f"Golden checkpoint {descriptor.checkpoint_id} is incompatible for {field}: checkpoint={actual!r}, requested={requested!r}")
+    if position.rule_set not in descriptor.rule_sets:
+        raise CheckpointIncompatible("Unsupported checkpoint ruleSet")
     resolved_mapping = mapping or mapping_for_position(position)
     for field in ("architecture_id", "rules_fingerprint", "observation_fingerprint", "target_fingerprint"):
         value = getattr(descriptor, field)
         if not isinstance(value, str) or not value:
             raise CheckpointIncompatible(f"Golden checkpoint {descriptor.checkpoint_id} is missing {field}")
     contract = serving_contract(descriptor)
-    expected_contract = {"topology": position.topology, "size": position.size, "rule_set": position.rule_set, "komi": position.komi, "architecture_id": descriptor.architecture_id, "rules_fingerprint": descriptor.rules_fingerprint, "observation_fingerprint": descriptor.observation_fingerprint, "target_fingerprint": descriptor.target_fingerprint}
+    expected_contract = {"topology": position.topology, "size": position.size, "rule_set": descriptor.rule_set, "komi": position.komi, "architecture_id": descriptor.architecture_id, "rules_fingerprint": descriptor.rules_fingerprint, "observation_fingerprint": descriptor.observation_fingerprint, "target_fingerprint": descriptor.target_fingerprint}
     for key, expected in expected_contract.items():
         if contract.get(key) != expected:
             raise CheckpointIncompatible(f"Golden checkpoint {descriptor.checkpoint_id} serving contract mismatch for {key}")
     if contract.get("topology_fingerprint") != resolved_mapping.golden_topology_fingerprint:
         raise CheckpointIncompatible(f"Golden checkpoint {descriptor.checkpoint_id} topology fingerprint does not match the Golden mapping")
-    if descriptor.rules_fingerprint != state.rules_fingerprint:
+    if descriptor.uses_daoqi:
+        if not isinstance(state, RuleState) or state.profile != position.rule_set:
+            raise CheckpointIncompatible("Daoqi position profile mismatch")
+    elif isinstance(state, RuleState) or descriptor.rules_fingerprint != state.rules_fingerprint:
         raise CheckpointIncompatible(f"Golden checkpoint {descriptor.checkpoint_id} rules fingerprint does not match the replayed Golden state")
     if state.topology.fingerprint != resolved_mapping.golden_topology_fingerprint:
         raise CheckpointIncompatible("Replayed Golden state does not match requested topology mapping")
@@ -195,19 +223,20 @@ class GoldenMoveSelector:
         self.adapter_factory = adapter_factory
         self.search_contract = search_contract
 
-    def select_move(self, *, state: GoldenState, descriptor: CheckpointDescriptor, model: GoldenPlayableModel, mcts_sims: int) -> MoveSelection:
+    def select_move(self, *, state: GoldenState | RuleState, descriptor: CheckpointDescriptor, model: GoldenPlayableModel, mcts_sims: int) -> MoveSelection:
         if state.is_terminal:
             raise TerminalPosition("Cannot select a move from a terminal Golden position")
         try:
             mapping = self.mapping_resolver(descriptor.topology, descriptor.size)
         except (GoldenActionMappingError, ValueError) as exc:
             raise CheckpointIncompatible(f"Action mapping failure: {exc}") from exc
-        position = GoldenPositionContract(topology=descriptor.topology, size=descriptor.size, rule_set=descriptor.rule_set, komi=descriptor.komi)
+        position = GoldenPositionContract(topology=descriptor.topology, size=descriptor.size, rule_set=state.profile if isinstance(state, RuleState) else descriptor.rule_set, komi=descriptor.komi)
         validate_checkpoint_position_compatibility(position=position, state=state, descriptor=descriptor, mapping=mapping)
         playable = validate_loaded_model(model, descriptor, mapping)
         settings = self.search_contract.settings(mcts_sims)
         try:
-            result: SearchResult = self.search_factory(settings, adapter=self.adapter_factory()).search(state, playable.evaluator, seed=0)
+            adapter = RuleSearchAdapter(installed_oracle()) if descriptor.uses_daoqi else self.adapter_factory()
+            result: SearchResult = self.search_factory(settings, adapter=adapter).search(state, playable.evaluator, seed=0)
         except (CheckpointIncompatible, GenerationFailed, TerminalPosition):
             raise
         except Exception as exc:
@@ -218,7 +247,7 @@ class GoldenMoveSelector:
             raise GenerationFailed("Golden search implementation provenance drifted")
         if result.action not in result.legal_actions:
             raise GenerationFailed("Golden search selected an illegal action")
-        return MoveSelection(action=result.action, legal_actions=tuple(result.legal_actions), simulations=result.simulations, implementation_id=result.implementation_id, search_profile_id=self.search_contract.profile_id)
+        return MoveSelection(action=result.action, legal_actions=tuple(result.legal_actions), simulations=result.simulations, implementation_id=result.implementation_id, search_profile_id="torus9-daoqi-wdl-score-v1" if descriptor.uses_daoqi else self.search_contract.profile_id)
 
 
 __all__ = ["GOLDEN_INTERACTIVE_SEARCH_PROFILE_ID", "GOLDEN_PROTOCOL_RULESET", "GoldenInteractiveSearchContract", "GoldenMoveSelector", "GoldenPositionContract", "INTERACTIVE_SEARCH_CONTRACT", "MoveSelection", "initial_state_for_position", "mapping_for_position", "replay_action_history", "replay_protocol_moves_strict", "validate_checkpoint_position_compatibility", "validate_loaded_model"]

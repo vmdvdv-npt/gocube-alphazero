@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from functools import cached_property
 import gzip
 import hashlib
 import json
@@ -189,8 +190,9 @@ class OrdinaryTrainer(AdaptationTrainer):
                 raise ValueError('Negative Adam variance')
 
     def batch(self, games, update):
-        # Ordinary replay sampling is uniform over positions, without the
-        # adaptation-only game/phase stratification.
+        # Rule-conditioned windows alternate profiles, then sample uniformly
+        # over positions within the selected profile. Absolute update numbers
+        # keep odd-sized batches balanced across pause and resume.
         with span('batch.sampling'):
             import bisect
             if isinstance(games, OrdinaryReplayWindow):
@@ -203,7 +205,14 @@ class OrdinaryTrainer(AdaptationTrainer):
                     cumulative.append(count)
             rng = random.Random(self.seed + update)
             indices = []
-            for _ in range(self.batch_size):
+            strata = games.strata if isinstance(games, OrdinaryReplayWindow) else ()
+            for row in range(self.batch_size):
+                if strata:
+                    window = strata[(row + update) % len(strata)]
+                    index = rng.randrange(window.positions)
+                    game = bisect.bisect_right(window.cumulative, index)
+                    indices.append((window[game], index - (window.cumulative[game - 1] if game else 0)))
+                    continue
                 if (getattr(self, "replay_sampling", {}).get("mode") == "policy_surprise"
                         and self.replay_sampling["weight"] != 0):
                     if self.sampling_telemetry is None:
@@ -349,6 +358,14 @@ class OrdinaryReplayWindow(Sequence):
     def __getitem__(self, index):
         return self.games[index]
 
+    @cached_property
+    def strata(self):
+        if not self.games or "profile" not in self.games[0]:
+            return ()
+        from .torus9_rules import PROFILES
+        groups = [self.from_games(g for g in self if g["profile"] == key) for key in PROFILES]
+        return tuple(groups) if all(groups) else ()
+
     def __deepcopy__(self, memo):
         # Immutable window, shared target references; never duplicate replay data.
         return self
@@ -465,6 +482,40 @@ def validate_config(config):
     return board
 
 
+def rule_game_counts(records, games, profiles):
+    from .state import PASS
+    counts = {}
+    for key in profiles:
+        rows = [r for r in records if r.start_state["profile"] == key]
+        traces = [r.final_action_trace for r in rows]
+        after = [next((len(t) - i - 1 for i in range(1, len(t))
+                       if t[i - 1] == t[i] == PASS), 0) for t in traces]
+        counts[key] = {
+            "games": len(rows),
+            "moves": sum(map(len, traces)),
+            "passes": sum(t.count(PASS) for t in traces),
+            "moves_after_first_double_pass": sum(after),
+            "first_encore_moves": sum(g["phase_moves"][1] for g in games if g["profile"] == key),
+            "second_encore_moves": sum(g["phase_moves"][2] for g in games if g["profile"] == key),
+            "no_result": sum(r.technical_termination == "NO_RESULT" for r in rows),
+            "move_limit": sum(r.technical_termination == "TRUNCATED_MOVE_LIMIT" for r in rows),
+            "train_games": sum(g["profile"] == key and g["split"] == "train" for g in games),
+        }
+    return counts
+
+
+def evaluate_rules(trainer, validation, profiles):
+    results = {}
+    for key in profiles:
+        group = [g for g in validation if g["profile"] == key]
+        if not group:
+            raise ValueError(f"No validation games for {key}")
+        results[key] = trainer.evaluate(group)
+        if not all(math.isfinite(v) for v in results[key].values()):
+            raise FloatingPointError(f"Nonfinite validation for {key}")
+    return results
+
+
 def publish_selfplay_shard(path, result, model, cfg, caps, *, expected, generation,
                            offset, number, games_count, mark, heldout_ids=(), new_validation=False):
     """Publish one production shard, including its raw games and durable identity."""
@@ -506,7 +557,8 @@ def publish_selfplay_shard(path, result, model, cfg, caps, *, expected, generati
         for group in groups:
             if len(group) < 2:
                 raise ValueError('Need train and validation games for each rules profile')
-            for game in group[:max(1, min(8 // len(groups), len(group) // 8))]:
+            cap, divisor = (16, 4) if board == TORUS9_RULES else (8, 8)
+            for game in group[:max(1, min(cap, len(group) // divisor))]:
                 game['split'] = 'validation'
     if len(result.records) != number:
         raise ValueError('Incomplete self-play batch')
@@ -516,6 +568,9 @@ def publish_selfplay_shard(path, result, model, cfg, caps, *, expected, generati
         **({'search_mode': 'pcr', 'pcr': dict(cfg.self_play['pcr'])} if caps else {})})
     shard = {'path': str(path), 'sha': file_sha256(path), 'games': number}
     telemetry = dict(result.telemetry)
+    if board == TORUS9_RULES:
+        shard["rules"] = rule_game_counts(result.records, games, referee["profiles"])
+        telemetry["rules"] = shard["rules"]
     pcr_telemetry = position_telemetry(result.records, caps) if caps else {}
     if caps:
         excluded = sum(p.training_eligible for record in result.records
@@ -699,6 +754,17 @@ def run_generation(resolved):
         games = load_replay(buckets, split='train', contract=contract, board=board)
         if {g['game_id'] for g in games} & {g['game_id'] for g in validation}:
             raise ValueError('Validation leaked into training')
+        if board == TORUS9_RULES:
+            profiles = referee["profiles"]
+            fresh_stats = {}
+            for key in profiles:
+                rows = [s["rules"][key] for s in fresh_shards]
+                totals = {name: sum(row[name] for row in rows) for name in rows[0]}
+                if not totals["train_games"]:
+                    raise ValueError(f"No usable fresh training games for {key}")
+                totals["mean_moves"] = totals["moves"] / totals["games"]
+                fresh_stats[key] = totals
+            baseline_rules = evaluate_rules(trainer, validation, profiles)
         rolling_path = root / 'replay' / f'rolling-after-{generation:02d}.jsonl'
         atomic_write_text(rolling_path, ''.join(json.dumps(b,sort_keys=True)+'\n' for b in buckets))
         if cfg.extensions.get('policy_surprise_spec') is not None:
@@ -807,6 +873,8 @@ def run_generation(resolved):
         result_validation = trainer.evaluate(validation)
         if not all(math.isfinite(v) for v in result_validation.values()):
             raise FloatingPointError('Nonfinite validation')
+        if board == TORUS9_RULES:
+            validation_rules = evaluate_rules(trainer, validation, profiles)
         checkpoint_path = root / 'checkpoints' / f'M{generation}.pt'
         trainer.save(checkpoint_path, config_hash=cfg.fingerprint, parent=parent.ref.to_dict(),
                      replay_buckets=buckets, referee=referee, validation_buckets=validation_buckets)
@@ -842,7 +910,11 @@ def run_generation(resolved):
                    'validation':result_validation,'checkpoint_reload_verified':True}
         summary.update(performance, offline_replay=offline is not None)
         if board == TORUS9_RULES:
+            summary['rule_sampling'] = 'equal-rules-uniform-positions-v1'
             summary['rules'] = {key: {
+                'fresh': fresh_stats[key],
+                'baseline_validation': baseline_rules[key],
+                'validation': validation_rules[key],
                 'replay_games': sum(g['profile'] == key for g in games),
                 'replay_positions': sum(len(g['score']) for g in games if g['profile'] == key),
                 'validation_games': sum(g['profile'] == key for g in validation),

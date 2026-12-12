@@ -18,6 +18,8 @@ from .state import BLACK, PASS, WHITE, Stone
 PROFILES = ("chinese", "japanese")
 MODES = (*PROFILES, "mixed")
 PROTOCOL = "daoqi-torus9-rule-state-v1"
+_DIGITS = bytes.maketrans(b"012", bytes(range(3)))
+_STONES = (Stone.EMPTY, BLACK, WHITE)
 SCORE_WEIGHT = 0.1
 SCORE_RADIUS = 2 * TORUS9.width
 
@@ -32,7 +34,7 @@ def _profile_rules(profile):
     raise ValueError("Unknown Torus9 game rules")
 
 
-def contract(mode):
+def contract(mode, *, wdl_only=False):
     if mode not in MODES:
         raise ValueError("Unknown Torus9 rule selection")
     data = {
@@ -41,7 +43,7 @@ def contract(mode):
         "profiles": {p: dict(_profile_rules(p)) for p in (PROFILES if mode == "mixed" else (mode,))},
         "selection": "alternate-games-balance-eight-start-lengths-v1", "benson_auto_ending": False,
         "score": "formal-area-minus-white-bonus-and-komi-v1",
-        "utility": {"static_atan_weight": SCORE_WEIGHT, "radius": SCORE_RADIUS},
+        "utility": {"static_atan_weight": 0.0 if wdl_only else SCORE_WEIGHT, "radius": SCORE_RADIUS},
         "no_result": "exclude",
     }
     return dict(data, rules_fingerprint=sha256_fingerprint(data))
@@ -104,11 +106,11 @@ class RuleState:
         return LegalActionContext(self.state_key, actions, self.legal)
 
 
-def read_state(oracle, profile, actions=()):
+def read_state(oracle, profile, actions=(), *, search=False):
     trace = tuple(actions)
     expected_rules = _profile_rules(profile)
     reply = daoqi._connection(os.getpid(), str(oracle)).request(
-        {"op": "rule_state", "profile": profile, "actions": trace})
+        {"op": "rule_step" if search else "rule_state", "profile": profile, "actions": trace})
     if not isinstance(reply, dict) or reply.get("ok") is not True:
         raise daoqi.DaoqiRefereeError(f"Rejected {profile} history: {reply}")
     expected = {"katago_commit": daoqi.SOURCE_COMMIT, "protocol": PROTOCOL, "rules": expected_rules,
@@ -116,6 +118,12 @@ def read_state(oracle, profile, actions=()):
     if any(reply.get(k) != v for k, v in expected.items()):
         raise daoqi.DaoqiRefereeError("Daoqi rules or history identity mismatch")
     try:
+        if search and not reply["is_game_finished"]:
+            for key in ("board", "legal_mask", "second_cleanup_start_colors"):
+                value = reply[key]
+                if not isinstance(value, str) or not value.isascii() or not value.isdecimal():
+                    raise ValueError("Invalid compact rule plane")
+                reply[key] = value.encode("ascii").translate(_DIGITS)
         return _decode(profile, trace, reply)
     except (ValueError, TypeError, KeyError, IndexError, OverflowError) as exc:
         raise daoqi.DaoqiRefereeError("Malformed Daoqi rules response") from exc
@@ -152,7 +160,7 @@ def _decode(profile, trace, r):
             raise ValueError("Terminal ownership, bonus, score and WDL disagree")
     elif r["final_score"] is not None:
         raise ValueError("Unscored game has a score")
-    return RuleState(profile, trace, tuple(map(Stone, board)), tuple(map(bool, legal)), phase,
+    return RuleState(profile, trace, tuple(_STONES[i] for i in board), tuple(map(bool, legal)), phase,
                      passes, bonus, blocked, tuple(start), score, no_result)
 
 
@@ -160,6 +168,8 @@ def prepare(mode):
     oracle, _ = daoqi.prepare_oracle(TORUS9.komi)
     for profile in contract(mode)["profiles"]:
         state = read_state(oracle, profile, [PASS] * (6 if profile == "japanese" else 2))
+        if read_state(oracle, profile, search=True) != read_state(oracle, profile):
+            raise daoqi.DaoqiRefereeError("Daoqi search and full replay disagree")
         if state.score != daoqi.score_from_area(TORUS9.komi, [0] * 81):
             raise daoqi.DaoqiRefereeError("Daoqi failed rule-state startup check")
     return str(oracle)
@@ -168,6 +178,7 @@ def prepare(mode):
 @dataclass(frozen=True)
 class RuleSearchAdapter(GoldenSearchAdapter):
     oracle: str
+    wdl_only: bool = False
 
     def prepare_legal_actions(self, state):
         return state.context()
@@ -178,19 +189,21 @@ class RuleSearchAdapter(GoldenSearchAdapter):
     def apply_action(self, state, action):
         if state.is_terminal or not state.legal[self.action_index(state, action)]:
             raise ValueError("Illegal rule-state action")
-        return read_state(self.oracle, state.profile, (*state.trace, action))
+        return read_state(self.oracle, state.profile, (*state.trace, action), search=True)
 
     def terminal_result(self, state):
         s = state.score
         if s is None:
             raise ValueError("Expected a scored game")
         return GoldenResult(Winner(s.winner), s.black_area, s.white_area, state.komi, s.margin_black,
-                            "SCORED", contract(state.profile)["rules_fingerprint"], state.topology.fingerprint)
+                            "SCORED", contract(state.profile, wdl_only=self.wdl_only)["rules_fingerprint"], state.topology.fingerprint)
 
     def terminal_utility(self, state):
         if state.no_result:
             return 0.0
         margin = self.terminal_result(state).margin_black * (1 if state.side_to_move == BLACK else -1)
+        if self.wdl_only:
+            return float((margin > 0) - (margin < 0))
         static = (2 / math.pi) * math.atan(margin / SCORE_RADIUS)
         return (((margin > 0) - (margin < 0)) + SCORE_WEIGHT * static) / (1 + SCORE_WEIGHT)
 

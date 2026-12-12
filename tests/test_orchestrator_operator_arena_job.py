@@ -253,3 +253,18 @@ def test_small_arena_is_explicit_and_cannot_train(monkeypatch):
     del raw['training'], raw['parent'], raw['arenas'][0]['small_diagnostic']
     with pytest.raises(ValueError, match='minimum'):
         job.parse_job(raw)
+
+
+def test_rule_utility_control_is_explicit_and_round_trips():
+    raw = _ladder()
+    item = raw["arenas"][0]
+    item["utility"] = "wdl"
+    with pytest.raises(ValueError, match="utility"):
+        job.parse_job(raw)
+    item["referee"] = "mixed"
+    normalized = job.parse_job(raw)
+    assert job.parse_job(normalized) == normalized
+    step = job._arena_step(normalized, normalized["arenas"][0],
+                           _node("one", "M1", 1, "a"), _node("two", "M2", 2, "b"),
+                           None, daoqi=True, execution_commit="c" * 40)
+    assert step["config"]["profile"].endswith("|referee=mixed|utility=wdl")

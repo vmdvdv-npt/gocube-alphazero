@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import threading
 import subprocess
 
 from gocube_golden.provenance import file_sha256, sha256_fingerprint
@@ -120,11 +121,17 @@ class _Oracle:
         except BaseException:
             connection.close()
             raise
+        self.lock = threading.Lock()
         self.connection = connection
         connection.settimeout(REQUEST_TIMEOUT_SECONDS)
         self.reader = connection.makefile("rb")
 
     def request(self, data):
+        # Serving can multiplex several searches on one process-local socket.
+        with self.lock:
+            return self._exchange(data)
+
+    def _exchange(self, data):
         try:
             self.connection.sendall(json.dumps(data, separators=(",", ":")).encode() + b"\n")
             return json.loads(self.reader.readline(65536))

@@ -44,6 +44,14 @@ class CheckpointDescriptor:
     published: bool = False
     publication_reason: str | None = None
 
+    @property
+    def uses_daoqi(self):
+        return (self.serving_contract_data or {}).get("checkpoint_format") == "golden_torus9_rules_pt"
+
+    @property
+    def rule_sets(self):
+        return tuple((self.serving_contract_data or {}).get("rule_sets", (self.rule_set,)))
+
     def to_api(self) -> dict[str, object]:
         return {
             "id": self.checkpoint_id,
@@ -52,6 +60,7 @@ class CheckpointDescriptor:
             "topology": self.topology,
             "size": self.size,
             "ruleSet": self.rule_set,
+            **({"supportedRuleSets": list(self.rule_sets)} if self.uses_daoqi else {}),
             "komi": self.komi,
             "terminalAdjudicator": self.terminal_adjudicator,
             "lineageStatus": self.lineage_status,
@@ -154,13 +163,13 @@ class CheckpointCatalog:
             return None
 
     @classmethod
-    def _validate_m137_five_channel_metadata(
+    def _validate_online_metadata(
         cls,
         metadata: object,
         *,
         fallback_iteration: int | None,
     ) -> dict[str, object] | None:
-        """Return the serving identity for a training-ready 5CH Torus9 model."""
+        """Return the serving identity for a training-ready online Torus9 model."""
 
         if not isinstance(metadata, dict):
             return None
@@ -168,21 +177,44 @@ class CheckpointCatalog:
         if not isinstance(architecture, dict):
             return None
         try:
-            from gocube_golden.board_spec import TORUS9
+            from gocube_golden.board_spec import TORUS9, TORUS9_RULES
             from gocube_golden.state import rules_fingerprint_for
             from gocube_golden.topology import TORUS_9X9
             from gocube_golden.torus9 import TORUS9_TOPOLOGY_FINGERPRINT, TORUS9_TOPOLOGY_ID
             from gocube_golden.torus9_m137_5ch import (
                 M137_FIVE_CHANNEL_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_ID,
-                M137_FIVE_CHANNEL_CHANNELS,
+                M137_FIVE_CHANNEL_CHANNELS, RULES_ARCHITECTURE_ID, RULE_CHANNELS,
             )
         except (ImportError, KeyError, TypeError, ValueError):
             return None
 
+        conditioned = metadata.get("architecture_id") == RULES_ARCHITECTURE_ID
+        board = TORUS9_RULES if conditioned else TORUS9
+        channels = RULE_CHANNELS if conditioned else M137_FIVE_CHANNEL_CHANNELS
+        schema = "torus9-rules-observation-v1" if conditioned else "gocube-torus9-m137-5ch-observation-v1"
+        if conditioned:
+            from gocube_golden.model_factory import board_from_metadata
+            from gocube_golden.torus9_rules import contract, PROTOCOL
+            referee = metadata.get("referee")
+            if not isinstance(referee, dict):
+                return None
+            try:
+                expected = contract(referee.get("mode"))
+                if (referee != expected
+                        or board_from_metadata(metadata) != board
+                        or metadata.get("target_fingerprint") != board.target_fingerprint(referee)
+                        or metadata.get("observation_channels") != list(channels)
+                        or architecture.get("observation_channels") != list(channels)
+                        or metadata.get("diagnostic_only") or metadata.get("evaluation_only")):
+                    return None
+            except ValueError:
+                return None
+            referee = expected  # Canonical profile order, independent of JSON key order.
         if (
-            metadata.get("architecture_id") not in (M137_FIVE_CHANNEL_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_ID)
+            metadata.get("architecture_id") not in (
+                M137_FIVE_CHANNEL_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_ID, RULES_ARCHITECTURE_ID)
             or architecture.get("architecture_id") != metadata.get("architecture_id")
-            or architecture.get("input_channels") != 5
+            or architecture.get("input_channels") != board.input_channels
             or any(type(architecture.get(k)) is not int or architecture[k] <= 0 for k in ("hidden", "blocks"))
             or (metadata["architecture_id"] == M137_FIVE_CHANNEL_ARCHITECTURE_ID
                 and (architecture["hidden"], architecture["blocks"]) != (80, 8))
@@ -190,10 +222,9 @@ class CheckpointCatalog:
             or architecture.get("topology_id") != TORUS9_TOPOLOGY_ID
             or architecture.get("topology_fingerprint") != TORUS9_TOPOLOGY_FINGERPRINT
             or architecture.get("heads") != TORUS9.heads
-            or metadata.get("observation_shape") != list(TORUS9.observation_shape)
+            or metadata.get("observation_shape") != list(board.observation_shape)
             or metadata.get("training_ready") is not True
-            or tuple(architecture.get("channels", M137_FIVE_CHANNEL_CHANNELS))
-            != tuple(M137_FIVE_CHANNEL_CHANNELS)
+            or architecture.get("channels", list(channels)) != list(channels)
         ):
             return None
 
@@ -212,16 +243,17 @@ class CheckpointCatalog:
         if fallback_iteration is None or fallback_iteration < 0:
             return None
 
-        rules_fingerprint = rules_fingerprint_for(TORUS_9X9, float(komi))
+        rules_fingerprint = (referee["rules_fingerprint"] if conditioned
+                             else rules_fingerprint_for(TORUS_9X9, float(komi)))
         # The five-channel lineage predates the current six-channel Golden
         # profile. Keep its identity explicit in the serving contract instead
         # of pretending it is a current-profile checkpoint.
         observation_fingerprint = "sha256:" + hashlib.sha256(
             json.dumps(
                 {
-                    "schema": "gocube-torus9-m137-5ch-observation-v1",
-                    "channels": list(M137_FIVE_CHANNEL_CHANNELS),
-                    "shape": list(TORUS9.observation_shape),
+                    "schema": schema,
+                    "channels": list(channels),
+                    "shape": list(board.observation_shape),
                     "action_count": TORUS9.action_count,
                     "pass_index": TORUS9.point_count,
                 },
@@ -242,12 +274,13 @@ class CheckpointCatalog:
             "target_fingerprint": target_fingerprint,
             "komi": float(komi),
             "serving_contract": {
-                "checkpoint_format": "golden_torus9_5ch_pt",
+                "checkpoint_format": "golden_torus9_rules_pt" if conditioned else "golden_torus9_5ch_pt",
                 "checkpoint_schema_version": 1,
                 "topology": "torus",
                 "size": 9,
-                "rule_set": "chinese",
-                "terminal_adjudicator": GOLDEN_TERMINAL_ADJUDICATOR,
+                "rule_set": next(iter(referee["profiles"])) if conditioned else "chinese",
+                **({"rule_sets": list(referee["profiles"])} if conditioned else {}),
+                "terminal_adjudicator": PROTOCOL if conditioned else GOLDEN_TERMINAL_ADJUDICATOR,
                 "architecture_id": str(metadata["architecture_id"]),
                 "architecture_config": architecture,
                 "topology_id": TORUS9_TOPOLOGY_ID,
@@ -255,12 +288,12 @@ class CheckpointCatalog:
                 "board_size": [9, 9],
                 "point_id_order_identity": "row-major-yx:point_id=y*width+x",
                 "komi": float(komi),
-                "observation_schema_id": "gocube-torus9-m137-5ch-observation-v1",
+                "observation_schema_id": schema,
                 "observation_schema_version": 1,
                 "observation_fingerprint": observation_fingerprint,
-                "observation_shape": list(TORUS9.observation_shape),
+                "observation_shape": list(board.observation_shape),
                 "target_fingerprint": target_fingerprint,
-                "rules_profile_id": "graph-area-v1",
+                "rules_profile_id": referee["mode"] if conditioned else "graph-area-v1",
                 "rules_fingerprint": rules_fingerprint,
                 "network_heads_and_shapes": architecture["heads"],
                 "auxiliary_heads": True,
@@ -284,7 +317,7 @@ class CheckpointCatalog:
         )
         model_hash = metadata.get("model_hash")
         if profile_id != "gocube-torus9-golden-v3":
-            return cls._validate_m137_five_channel_metadata(
+            return cls._validate_online_metadata(
                 metadata,
                 fallback_iteration=fallback_iteration,
             )
@@ -474,9 +507,9 @@ class CheckpointCatalog:
                     # Protocol V1 has no graph-area tag. This is only the narrow
                     # area/komi/double-pass UI projection; Golden fingerprints
                     # remain authoritative in the internal descriptor.
-                    rule_set="chinese",
+                    rule_set=identity["serving_contract"]["rule_set"],
                     komi=float(identity["komi"]),
-                    terminal_adjudicator=GOLDEN_TERMINAL_ADJUDICATOR,
+                    terminal_adjudicator=identity["serving_contract"]["terminal_adjudicator"],
                     path=os.path.abspath(path),
                     lineage_status=lineage_status,
                     profile_id=(

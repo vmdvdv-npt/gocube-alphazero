@@ -324,10 +324,11 @@ class Torus9ArenaProfile:
     def _configure_referee(self, referee: str) -> None:
         if referee not in ("golden", "daoqi", *rule_play.MODES):
             raise ValueError(f"Unsupported Torus9 referee: {referee!r}")
+        self.wdl_only = "utility=wdl" in self.profile_id.split("|")
         self.referee = referee
         self._daoqi_contract = daoqi_referee.referee_contract(self.komi) if referee == "daoqi" else None
         if referee in rule_play.MODES:
-            self._daoqi_contract = rule_play.contract(referee)
+            self._daoqi_contract = rule_play.contract(referee, wdl_only=self.wdl_only)
 
     def matches_metadata(self, metadata: Mapping[str, object]) -> bool:
         architecture = metadata.get("architecture_config")
@@ -566,7 +567,7 @@ class Torus9ArenaProfile:
                           if self.referee == "daoqi" else GoldenSearchAdapter())
 
         if self.referee in rule_play.MODES:
-            search_adapter = rule_play.RuleSearchAdapter(daoqi_referee.installed_oracle())
+            search_adapter = rule_play.RuleSearchAdapter(daoqi_referee.installed_oracle(), wdl_only=self.wdl_only)
 
         def apply_action_result(game: _WorkerGame, action: int | str, visits: int | None = None, simulations=None) -> bool:
             state = game.state
@@ -751,7 +752,10 @@ class Torus9ArenaProfile:
             policy_size=self.policy_size,
             wdl_size=self.wdl_size,
             forward_key=self.profile_id,
-            forward_policy_wdl_logits=rule_search_logits if self.referee in rule_play.MODES else self.forward_policy_wdl_logits,
+            forward_policy_wdl_logits=(
+                partial(rule_search_logits, wdl_only=self.wdl_only)
+                if self.referee in rule_play.MODES else self.forward_policy_wdl_logits
+            ),
             cuda_graph_rows=64 if (
                 self._five_channel and type(model) is ScratchGraphNet
                 and model.architecture_id == SCRATCH_ARCHITECTURE_ID
@@ -790,6 +794,11 @@ class Torus9ArenaProfile:
             if any(row.get("referee") != referee for row in records):
                 raise ValueError("Daoqi referee identity drift across Arena records")
             summary.update(referee=referee, historical_golden_elo=False)
+        scientific = self.scientific_contract(ArenaExecutionConfig(games=2 * pairs))
+        summary["arena_contract_fingerprint"] = sha256_fingerprint(scientific)
+        for key, part in summary.get("by_rules", {}).items():
+            part["arena_contract_fingerprint"] = sha256_fingerprint({
+                "arena": scientific, "rules_profile": key, "games": part["games"]})
         return summary
 
     def scientific_contract(
@@ -812,6 +821,8 @@ class Torus9ArenaProfile:
             "deterministic_tie_break": True,
             "technical_fail_closed": True,
             **({"tree_reuse": True} if self.tree_reuse else {}),
+            **({"search_utility": "wdl" if self.wdl_only else "wdl_score"}
+               if self.referee in rule_play.MODES else {}),
             "input_channels": self.observation_shape[0],
             "komi_observation_channel": self.observation_shape[0] == 6,
             **({"referee": self._daoqi_contract,

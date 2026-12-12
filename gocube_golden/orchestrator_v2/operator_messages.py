@@ -76,6 +76,8 @@ def format_training_started(*, topology: str, lineage_id: str, parent_label: str
         lines.append(f"replay={replay_generations} generations / {cap_text}")
     sampling = dict(replay.get("sampling") or {"mode": "uniform"})
     sampling_text = str(sampling["mode"]) + (" (offline)" if offline else " (online)")
+    if self_play.get("rules") == "mixed":
+        sampling_text = "50% chinese / 50% japanese, uniform positions within each profile"
     parent_sampling = _pick(parent_training, "sampling")
     if not offline and parent_sampling and parent_sampling.get("mode") == "policy_surprise":
         label = _pick(parent_training, "arm") or parent_label
