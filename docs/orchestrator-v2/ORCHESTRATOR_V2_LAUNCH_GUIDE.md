@@ -947,7 +947,7 @@ Policy Surprise weight. This provenance does not change either sampler or Adam.
 маркера ломают contract test и блокируют новый запуск. Старые job продолжают
 исполняться на своём прежнем commit; новую инструкцию читайте вместе с этим pin.
 
-<!-- reviewed-interface-sha256: 188c0d0f8e0329c1b2006db9e740790b6b9472dc013be880209a908cab6af02a -->
+<!-- reviewed-interface-sha256: 7e31cd6c4c8bdf9c8a644358663fa52aa1891bd6c8e5addcfbdf60d81b4e031c -->
 
 ## B64 bounded performance audit
 
@@ -1287,3 +1287,29 @@ The exclusive `arena_series` operator section runs registered checkpoints in ord
 ```
 
 All selectors are resolved and SHA-verified before launch. Each challenger is the candidate against the current leader as reference; candidate replaces the leader only with more than half the points. A tie retains the reference. A complete VALID Arena with zero technical games and matching checkpoint identities is required before selection and the next Arena. The final `winner-N` workflow output contains the winner and the metrics of the final comparison. Each Arena uses the same seed and number of pairs, so it receives the same generated starting positions and color swaps. Each uses Golden, CUDA central inference, standard notifications, path resolver, and strict production checks. `execution` accepts workers (must be 16), games_per_worker, inference_batch_rows and inference_batch_wait_ms. Defaults are 8 contexts, cap 64 and wait 4 ms. Run the normal `job --check` and `job` commands; no other sections can accompany `arena_series`.
+
+### Остановка между сравнениями arena_series
+
+Для серии, запущенной с поддержкой этой команды, укажите исходные параметры и тот же каталог запусков.
+
+```bash
+V2=gocube_golden.orchestrator_v2.production_entrypoint
+.venv/bin/python -m "$V2" stop-after-arena "$PARAMETERS" --runs-root "$RUNS_ROOT"
+.venv/bin/python -m "$V2" status "$PARAMETERS" --runs-root "$RUNS_ROOT"
+```
+
+Команда возвращает ответ сразу. При `stop_requested: true` контроллер доиграет
+`last_started`, проверит результат, сохранит `winner-N` и освободит блокировку.
+Повторный запрос безопасен. Если следующая арена уже начала выполняться, запрос
+относится к ней. При `last_arena: true` серия завершается обычным `COMPLETED`.
+Ошибки проверки результата сохраняют обычное поведение. Старые версии протокола
+эту команду не поддерживают.
+
+Дождитесь `state: SOFT_STOPPED` и `controller_active: false`. Для продолжения
+с первого незавершённого сравнения на той же ревизии выполните проверку и
+возобновление. Повторный запуск через `job` также продолжает такую серию.
+
+```bash
+.venv/bin/python -m "$V2" job "$PARAMETERS" --runs-root "$RUNS_ROOT" --check
+.venv/bin/python -m "$V2" resume "$PARAMETERS" --runs-root "$RUNS_ROOT"
+```

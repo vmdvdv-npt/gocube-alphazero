@@ -458,6 +458,24 @@ def _path_value(value: object, path: str) -> object:
     return current
 
 
+@contextmanager
+def arena_boundary_lock(root: Path):
+    """Serialize stop requests with admission of the next arena only."""
+    with (root / "runtime" / "arena-boundary.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def pending_arena_stop(root: Path, state: Mapping[str, object]):
+    try:
+        request = json.loads((root / "runtime" / "stop-after-arena.json").read_text())
+    except FileNotFoundError:
+        return None
+    if request["spec_fingerprint"] != state["spec_fingerprint"]:
+        raise WorkflowError("Arena stop request belongs to a different workflow")
+    return None if request == state.get("consumed_arena_stop") else request
+
+
 class WorkflowRunner:
     """Execute a persisted workflow using injected existing-action handlers."""
 
@@ -726,6 +744,9 @@ class WorkflowRunner:
             if state.get("state") == "FAILED":
                 raise WorkflowError(str(state.get("failure", "workflow is durably failed")))
             state["state"] = "RUNNING"
+            series = any(step.config.get("rule") == "arena-series-winner" for step in self.spec.steps)
+            if series:
+                state["arena_stop_protocol"] = 1
 
             while True:
                 steps_state = state["steps"]
@@ -760,27 +781,38 @@ class WorkflowRunner:
                         raise WorkflowError(
                             f"workflow step {step.step_id} config must resolve to an object"
                         )
-                    record["status"] = "RUNNING"
-                    record["attempts"] = int(record.get("attempts", 0)) + 1
-                    record["resolved_config"] = _jsonable(resolved_config)
-                    started_at = _now()
-                    record["started_at"] = started_at
-                    timestamps = record.setdefault("timestamps", {})
-                    if isinstance(timestamps, dict):
-                        timestamps["started_at"] = started_at
-                    events = state.setdefault("events", [])
-                    if isinstance(events, list):
-                        events.append(
-                            {
-                                "at": started_at,
-                                "step_id": step.step_id,
-                                "action": step.action,
-                                "attempt": record["attempts"],
-                                "status": "RUNNING",
-                                "config": _jsonable(resolved_config),
-                            }
-                        )
-                    self._persist(state)
+                    admission = series and step.action == "arena"
+                    with arena_boundary_lock(self.root) if admission else nullcontext():
+                        if admission:
+                            request = pending_arena_stop(self.root, state)
+                            if request and request["before"] == step.step_id:
+                                if steps_state[request["winner"]]["status"] != "COMPLETED":
+                                    raise WorkflowError("Arena stop requires a committed winner")
+                                state["state"] = "SOFT_STOPPED"
+                                state["consumed_arena_stop"] = request
+                                self._persist(state, strict=True)
+                                return state
+                        record["status"] = "RUNNING"
+                        record["attempts"] = int(record.get("attempts", 0)) + 1
+                        record["resolved_config"] = _jsonable(resolved_config)
+                        started_at = _now()
+                        record["started_at"] = started_at
+                        timestamps = record.setdefault("timestamps", {})
+                        if isinstance(timestamps, dict):
+                            timestamps["started_at"] = started_at
+                        events = state.setdefault("events", [])
+                        if isinstance(events, list):
+                            events.append(
+                                {
+                                    "at": started_at,
+                                    "step_id": step.step_id,
+                                    "action": step.action,
+                                    "attempt": record["attempts"],
+                                    "status": "RUNNING",
+                                    "config": _jsonable(resolved_config),
+                                }
+                            )
+                        self._persist(state)
                     try:
                         if step.action == "select":
                             result = self._select(resolved_config, outputs)
