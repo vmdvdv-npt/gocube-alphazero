@@ -26,17 +26,30 @@ class SessionTests(unittest.TestCase):
 
     def test_atomic_budget_and_failed_round_consumed(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(s,'sources',return_value={}):
-            path=Path(tmp)/'session';self.make_session(path)
+            path=Path(tmp)/'session';self.make_session(path,budget=3)
+            # Reserve the failing round before racing the remaining two slots.
+            # Thread submission order does not determine lock acquisition order.
+            with self.assertRaisesRegex(RuntimeError,'fixture failure'):
+                with s.reserve(path,'diagnostic',{'test':'failure'}):
+                    raise RuntimeError('fixture failure')
+            error=json.loads((path/'rounds/001/error.json').read_text())
+            self.assertTrue(error['round_consumed'])
+            self.assertEqual(error['error'],'fixture failure')
+
             def attempt(i):
                 try:
                     with s.reserve(path,'diagnostic',{'test':i}):
-                        if i==0:raise RuntimeError('fixture failure')
+                        pass
                     return True
-                except (ValueError,RuntimeError):return False
+                except ValueError as exc:
+                    if str(exc) != 'Budget exhausted':
+                        raise
+                    return False
             with ThreadPoolExecutor(max_workers=8) as pool:
-                list(pool.map(attempt,range(8)))
-            self.assertEqual(len(list((path/'rounds').iterdir())),2)
-            self.assertTrue((path/'rounds/001/error.json').exists())
+                accepted=list(pool.map(attempt,range(8)))
+            self.assertEqual(sum(accepted),2)
+            self.assertEqual(sorted(p.name for p in (path/'rounds').iterdir()),
+                             ['001','002','003'])
 
     def test_freeze_closes_development(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(s,'sources',return_value={}):
