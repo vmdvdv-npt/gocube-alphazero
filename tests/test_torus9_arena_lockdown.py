@@ -32,7 +32,18 @@ def test_profile_uses_canonical_sequential_puct_and_central_model_owner():
     profile = get_profile("torus9")
     profile_source = inspect.getsource(profile.worker_main)
     engine_source = inspect.getsource(arena_engine.run_arena)
-    assert "SequentialPUCT" in profile_source
+    from gocube_golden.gns import NativeSession
+    from gocube_golden.search import SequentialPUCTSession
+    from tools.arena_worker import session_type
+
+    for role in ("candidate", "reference"):
+        assert session_type(profile.search_backends, role) is SequentialPUCTSession
+    for role, opponent in (("candidate", "reference"), ("reference", "candidate")):
+        pair = {role: "daoqi-native-v1", opponent: "golden-python"}
+        selected = get_profile(f"torus9|5ch|backends={pair['candidate']},{pair['reference']}")
+        assert session_type(selected.search_backends, role) is NativeSession
+        assert session_type(selected.search_backends, opponent) is SequentialPUCTSession
+    assert "run_cooperative_arena_worker" in profile_source
     assert "Torus9BatchedPUCT" not in profile_source
     assert "torus9_load_checkpoint" not in profile_source
     assert "profile.load_parent_model" in engine_source

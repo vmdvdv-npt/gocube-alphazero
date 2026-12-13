@@ -12,6 +12,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 # Changes to these launch/mode interfaces require reviewing the guide and
 # updating its contract marker. This is checked by CI and before job launch.
 INTERFACE_PATHS = (
+    "tools/arena_worker.py",
     "native/gns/CMakeLists.txt",
     "native/gns/search.cpp",
     "gocube_golden/gns.py",

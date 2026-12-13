@@ -50,6 +50,14 @@ class CooperativeArenaCallbacks:
     apply_external_action: Callable[[Any, int | str, int], bool] | None = None
 
 
+def session_type(backends: Mapping[str, str] | None, role: str):
+    if backends is None or backends[role] == gns.PYTHON:
+        return SequentialPUCTSession
+    if backends[role] == gns.BACKEND:
+        return gns.NativeSession
+    raise ValueError(f"Unsupported Arena search backend for {role}")
+
+
 @dataclass
 class _LaneRuntime:
     game: Any
@@ -525,9 +533,10 @@ def run_cooperative_arena_worker(
                     if callbacks.search_backends:
                         runtime.move_start = time.perf_counter()
                         runtime.wait_seconds = 0.
-                    native = (callbacks.search_backends or {}).get(role) == gns.BACKEND
-                    tree = runtime.search_tree(role, native) if callbacks.search_settings.tree_reuse else None
-                    session = gns.NativeSession if native else SequentialPUCTSession
+                    session = session_type(callbacks.search_backends, role)
+                    tree = None
+                    if callbacks.search_settings.tree_reuse:
+                        tree = runtime.search_tree(role, session is gns.NativeSession)
                     runtime.session = session(
                         callbacks.search_state(runtime.game),
                         callbacks.search_settings,
