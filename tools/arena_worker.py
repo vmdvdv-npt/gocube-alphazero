@@ -19,6 +19,8 @@ from typing import Any, Callable, Mapping
 
 import torch
 
+from gocube_golden import gns
+
 from gocube_golden.search import (
     Evaluation,
     SearchEvaluationRequest,
@@ -43,6 +45,7 @@ class CooperativeArenaCallbacks:
     apply_search_result: Callable[[Any, SearchResult], bool]
     mark_search_error: Callable[[Any, Exception], None]
     finish_record: Callable[[Any], Mapping[str, object]]
+    search_backends: Mapping[str, str] | None = None
     external_history: Callable[[Any], list[int | str] | None] | None = None
     apply_external_action: Callable[[Any, int | str, int], bool] | None = None
 
@@ -50,17 +53,20 @@ class CooperativeArenaCallbacks:
 @dataclass
 class _LaneRuntime:
     game: Any
-    session: SequentialPUCTSession | None = None
+    session: SequentialPUCTSession | gns.NativeSession | None = None
     pending_evaluator: "_RemoteEvaluator | None" = None
     generation: int = 0
+    move_start: float = 0.
+    wait_start: float = 0.
+    wait_seconds: float = 0.
     external_pending: dict[str, object] | None = None
-    trees: dict[str, SearchTree] = field(default_factory=dict)
+    trees: dict[str, SearchTree | gns.NativeTree] = field(default_factory=dict)
 
-    def search_tree(self, role: str) -> SearchTree:
+    def search_tree(self, role: str, native: bool = False) -> SearchTree | gns.NativeTree:
         if role not in {"candidate", "reference"}:
             raise RuntimeError(f"Arena scientific adapter returned invalid role {role!r}")
         if role not in self.trees:
-            self.trees[role] = SearchTree(True)
+            self.trees[role] = gns.NativeTree(True) if native else SearchTree(True)
         return self.trees[role]
 
     def advance_trees(self, action: int | str, state: Any) -> None:
@@ -446,11 +452,17 @@ def run_cooperative_arena_worker(
                     generation=runtime.generation,
                     game_id=callbacks.game_id(runtime.game),
                 )
+                if callbacks.search_backends:
+                    runtime.wait_start = time.perf_counter()
                 runtime.pending_evaluator = evaluator
                 return False
             if not isinstance(step, SearchResult):
                 raise RuntimeError("Cooperative Arena search returned malformed result")
 
+            if callbacks.search_backends:
+                elapsed = time.perf_counter() - runtime.move_start
+                runtime.game.search_timing = dict(move_seconds=elapsed, inference_wait_seconds=runtime.wait_seconds,
+                                                  search_seconds=elapsed - runtime.wait_seconds)
             finished = bool(callbacks.apply_search_result(runtime.game, step))
             return complete_move(lane_id, step.action, finished)
 
@@ -509,11 +521,14 @@ def run_cooperative_arena_worker(
                         }
                         request_queue.put({**runtime.external_pending, "history": history})
                         return True
-                    tree = None
-                    if callbacks.search_settings.tree_reuse:
-                        role = callbacks.model_role(runtime.game)
-                        tree = runtime.search_tree(role)
-                    runtime.session = SequentialPUCTSession(
+                    role = callbacks.model_role(runtime.game)
+                    if callbacks.search_backends:
+                        runtime.move_start = time.perf_counter()
+                        runtime.wait_seconds = 0.
+                    native = (callbacks.search_backends or {}).get(role) == gns.BACKEND
+                    tree = runtime.search_tree(role, native) if callbacks.search_settings.tree_reuse else None
+                    session = gns.NativeSession if native else SequentialPUCTSession
+                    runtime.session = session(
                         callbacks.search_state(runtime.game),
                         callbacks.search_settings,
                         adapter=callbacks.search_adapter,
@@ -564,6 +579,8 @@ def run_cooperative_arena_worker(
                             raise RuntimeError(
                                 "Arena lane lost its suspended search session"
                             )
+                        if callbacks.search_backends:
+                            runtime.wait_seconds += time.perf_counter() - runtime.wait_start
                         step = runtime.session.resume(evaluation)
                         process_step(lane_id, step)
                     except Exception as exc:

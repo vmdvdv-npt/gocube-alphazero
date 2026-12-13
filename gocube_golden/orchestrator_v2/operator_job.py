@@ -191,7 +191,7 @@ def _arena_runs(value, *, defaults, legacy_referee=False):
     normalized = []
     names = set()
     allowed = {"id", "candidate", "reference", "games", "mcts_simulations", "master_seed",
-               "tree_reuse", "referee", "komi", "utility", "external_player", "execution", "startset", "small_diagnostic", "board_size"}
+               "tree_reuse", "referee", "komi", "utility", "search_backends", "frozen_startset", "external_player", "execution", "startset", "small_diagnostic", "board_size"}
     for index, raw_item in enumerate(value):
         item = _object(raw_item, allowed, f"arenas[{index}]")
         arena_id = _name(item.get("id"), f"arenas[{index}].id")
@@ -200,12 +200,25 @@ def _arena_runs(value, *, defaults, legacy_referee=False):
         names.add(arena_id)
         candidate = _selector(item.get("candidate"), f"arenas[{index}].candidate")
         external = item.get("external_player")
+        backends = item.get("search_backends")
+        if "search_backends" in item:
+            from .. import gns
+            backends = _object(backends, {"candidate", "reference"}, "search_backends")
+            if (len(backends) != 2 or any(v not in (gns.BACKEND, gns.PYTHON) for v in backends.values())
+                    or external is not None or item.get("referee") not in ("golden", "golden-2") or legacy_referee):
+                raise ValueError("search_backends requires candidate and reference with explicit Golden referee")
+        if "frozen_startset" in item:
+            frozen = _object(item["frozen_startset"], {"pairs", "fingerprint"}, "frozen_startset")
+            if (not backends or item.get("board_size", 9) != 9
+                    or not re.fullmatch("sha256:[0-9a-f]{64}", str(frozen.get("fingerprint")))):
+                raise ValueError("frozen_startset requires Torus9 backend comparison and fingerprint")
+            _integer(frozen.get("pairs"), "frozen_startset.pairs")
         if external is not None:
             if "reference" in item or not isinstance(external, Mapping):
                 raise ValueError("external_player requires an object and replaces reference")
             player = DaoqiOptions.from_dict(external)
         else:
-            if "execution" in item or "startset" in item:
+            if ("execution" in item and not backends) or "startset" in item:
                 raise ValueError("standalone Arena execution and startset overrides require external_player")
             reference = _selector(item.get("reference"), f"arenas[{index}].reference")
         games = _integer(item.get("games", defaults["games"]), f"arenas[{index}].games")
@@ -244,6 +257,9 @@ def _arena_runs(value, *, defaults, legacy_referee=False):
                 **({"komi": _golden2_komi(item["komi"], referee)} if "komi" in item else {}),
                 **({"board_size": size} if "board_size" in item or "board_size" in defaults else {}),
                 "candidate": candidate,
+                **({"frozen_startset": frozen} if "frozen_startset" in item else {}),
+                **({"search_backends": backends, "execution": _external_execution(item.get("execution", {}))}
+                   if backends else {}),
                 **({"reference": reference} if external is None else {
                     "external_player": player.to_dict(),
                     "execution": _external_execution(item.get("execution", {})),
@@ -318,7 +334,12 @@ def parse_job(value, *, legacy_referee=False):
 
     self_play = None
     if 'self_play' in raw:
-        self_play = _object(raw['self_play'], {'search_mode', 'pcr', 'master_seed', 'tree_reuse', 'rules', 'board_mix', 'referee', 'komi'}, 'self_play')
+        self_play = _object(raw['self_play'], {'search_mode', 'pcr', 'master_seed', 'tree_reuse', 'search_backend', 'rules', 'board_mix', 'referee', 'komi'}, 'self_play')
+        if 'search_backend' in self_play:
+            from .. import gns
+            if (self_play['search_backend'] not in (gns.PYTHON, gns.BACKEND)
+                    or self_play.get('referee') != golden2.ID):
+                raise ValueError('Explicit self_play.search_backend requires golden-2')
         if 'komi' in self_play:
             self_play['komi'] = _golden2_komi(self_play['komi'], self_play.get('referee'))
         if 'rules' in self_play and (legacy_referee or self_play['rules'] not in MODES):
@@ -728,6 +749,7 @@ def _effective(base, training, arena, self_play=None, offline=None, *, daoqi):
     cfg['self_play'].pop('search_mode', None)
     # Reuse always requires explicit opt-in for the new job.
     cfg['self_play'].pop('tree_reuse', None)
+    cfg['self_play'].pop('search_backend', None)
     if self_play is not None:
         settings = copy.deepcopy(self_play)
         if 'master_seed' in settings:
@@ -897,6 +919,8 @@ def _arena_step(job, item, candidate, reference, previous, *, daoqi, execution_c
     step_id = "arena-" + item["id"]
     use_daoqi = item.get("referee", "daoqi" if daoqi and arena["board_size"] == 9 else "golden") == "daoqi"
     profile = _arena_profile(arena, daoqi=use_daoqi, rules=item.get("referee"))
+    if "search_backends" in item:
+        profile += "|backends=" + ",".join(item["search_backends"][k] for k in ("candidate", "reference"))
     if item.get("utility") == "wdl":
         profile += "|utility=wdl"
     if isinstance(reference, DaoqiPlayer) and reference.topology == "torus16":
@@ -930,7 +954,18 @@ def _arena_step(job, item, candidate, reference, previous, *, daoqi, execution_c
         config.update(startset)
         config["workload"].update(workload)
         config["arena_config"].update(item["execution"], strict_production=False)
-    if arena["board_size"] != 9 or use_daoqi or item.get("referee") in (*MODES, "golden-2"):
+    if "search_backends" in item:
+        config["arena_config"].update(item["execution"])
+        config["workload"]["search_backends"] = item["search_backends"]
+        for role in ("candidate", "reference"):
+            config[role + "_label"] += "-" + item["search_backends"][role]
+        if "frozen_startset" in item:
+            from tools.arena_profiles.torus9 import frozen_prefix
+            if arena["board_size"] != 9:
+                raise ValueError("Frozen backend comparison requires Torus9")
+            frozen_prefix(item["frozen_startset"], item["master_seed"], item["games"] // 2, arena["komi"])
+            config["workload"]["frozen_startset"] = item["frozen_startset"]
+    if "search_backends" in item or arena["board_size"] != 9 or use_daoqi or item.get("referee") in (*MODES, "golden-2"):
         # The new Arena implementation can use older checkpoints without moving
         # either checkpoint owner's immutable execution pin.
         config["execution_code_commit"] = execution_commit or resolve_execution_commit(Path(__file__).resolve().parents[2], "HEAD")
@@ -945,6 +980,11 @@ def _arena_step(job, item, candidate, reference, previous, *, daoqi, execution_c
 def compile_job(value, *, runs_root=None, resolver=None, default_daoqi=True, execution_commit=None):
     """Read/verify input identities and return a deterministic standard workflow."""
     job = parse_job(value, legacy_referee=not default_daoqi)
+    from .. import gns
+    if ((job.get("self_play") or {}).get("search_backend") == gns.BACKEND
+            or any(gns.BACKEND in item.get("search_backends", {}).values() for item in job.get("arenas", []))):
+        from ..gns_build import load
+        load()
     resolver = resolver or ArtifactResolver(runs_root)
     if "arena_series" in job:
         series = job["arena_series"]

@@ -1302,7 +1302,7 @@ Policy Surprise weight. This provenance does not change either sampler or Adam.
 маркера ломают contract test и блокируют новый запуск. Старые job продолжают
 исполняться на своём прежнем commit; новую инструкцию читайте вместе с этим pin.
 
-<!-- reviewed-interface-sha256: 47436173ed0d63e976eb9032f05123e2ccae125e3c8f5d1b4807d1a47e5d6590 -->
+<!-- reviewed-interface-sha256: 60ee3142932b70556d15ab1941d8e13cb90833b8b57c3863d033849c5a5ba8c3 -->
 
 ## B64 bounded performance audit
 
@@ -1694,3 +1694,26 @@ V2=gocube_golden.orchestrator_v2.production_entrypoint
 .venv/bin/python -m "$V2" job "$PARAMETERS" --runs-root "$RUNS_ROOT" --check
 .venv/bin/python -m "$V2" resume "$PARAMETERS" --runs-root "$RUNS_ROOT"
 ```
+
+## GoCube Native Search v1
+
+Сначала соберите [ядро GNS](../gns-v1.md) из исполняемой ревизии через
+`tools/daoqi/install.sh --source-only` и `python -m gocube_golden.gns_build`.
+В `arenas[]` для двух 5CH checkpoint задайте явный `referee` (golden или golden-2)
+и объект `search_backends` с обоими ключами `candidate` и `reference`.
+Каждый принимает `golden-python` или `daoqi-native-v1`. Разрешён один checkpoint
+с обеих сторон. Поле `execution` задаёт workers, games_per_worker,
+inference_batch_rows и inference_batch_wait_ms. Для Torus9 можно закрепить пул
+`frozen_startset` через pairs и fingerprint всего упорядоченного списка стартов.
+Короткая арена использует начало проверенного пула. Значения cpuct и fpu профиля
+относятся к Python. Параметры GNS фиксированы в версии алгоритма.
+
+В online 5CH с `self_play.referee=golden-2` можно указать
+`self_play.search_backend=daoqi-native-v1`. Без явного выбора действует
+`golden-python`. Смена backend требует отдельного решения оператора.
+
+Для серии S114000 проверьте `configs/operator/gns-v1-s114000.json` через
+`production_entrypoint job FILE --runs-root ROOT --check`, сверьте SHA обоих
+участников и параметры, затем запустите ту же команду без `--check` на свободной
+GPU. После серии отдельно проверьте и запустите `configs/operator/gns-v1-timing.json`.
+Сохраняются штатные уведомления и отдельные evaluation ID.

@@ -136,6 +136,12 @@ def _parse_torus_fields(value: str) -> tuple[float, int, float, float, int, bool
                     f in ("referee=chinese", "referee=japanese", "referee=mixed") for f in fields
                 ):
                     raise ValueError("WDL control requires a rule-conditioned profile")
+            elif field.startswith("backends="):
+                from gocube_golden import gns
+                pair = field.split("=", 1)[1].split(",")
+                if (len(pair) != 2 or set(pair) - {gns.PYTHON, gns.BACKEND}
+                        or sum(x.startswith("backends=") for x in fields) != 1):
+                    raise ValueError("Invalid search backends")
             elif field == "5ch":
                 five_channel = True
             elif field.startswith("komi="):
@@ -161,6 +167,8 @@ def _parse_torus_fields(value: str) -> tuple[float, int, float, float, int, bool
                 raise ValueError(f"unknown Torus9 profile field {field!r}")
     except ValueError as exc:
         raise ValueError(f"Malformed Torus9 profile {value!r}") from exc
+    if "|backends=" in value and (not five_channel or referee not in ("golden", "golden-2")):
+        raise ValueError("Backend selection requires a Golden 5CH Arena")
     return komi, simulations, cpuct, fpu, watchdog, five_channel, tree_reuse, referee
 
 

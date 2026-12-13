@@ -30,6 +30,7 @@ from .selfplay_engine import (BatchSuspended, CooperativeSelfPlayResult, SharedM
 from .torus9_m137_5ch import MultiValueGraphNet, Torus9M137FiveChannelGraphNet, build_five_channel_observation
 from .torus9_new_komi_guard import assert_new_komi_training_model
 from .torus9_pcr import PlayoutCapRandomization, resolve_search_mode
+from . import gns
 from .search import search_implementation_fingerprint, search_semantics
 from .torus9_run_owned import RunOwnedTorus9SelfPlaySearchContract
 from .torus9_selfplay import (Torus9SelfPlayAdapter, Torus9SelfPlayWorkerContext,
@@ -126,7 +127,9 @@ def write_observation(payload, destination, *, board=TORUS9):
 
 class AdaptationSelfPlayAdapter(Torus9SelfPlayAdapter):
     def __init__(self, model, *, run_id, checkpoint, seed, device, simulations=200, search_mode='fixed', pcr=None, tree_reuse=False,
-                 referee=None, daoqi_oracle=None):
+                 referee=None, daoqi_oracle=None, search_backend=gns.PYTHON):
+        if search_backend not in (gns.PYTHON, gns.BACKEND) or (search_backend == gns.BACKEND and daoqi_oracle):
+            raise ValueError("Invalid self-play search backend or referee")
         caps = resolve_search_mode({'search_mode': search_mode, 'pcr': pcr})
         board = model.board
         local = referee == golden2.referee_contract(board.komi)
@@ -164,7 +167,7 @@ class AdaptationSelfPlayAdapter(Torus9SelfPlayAdapter):
             run_id=run_id, model_checkpoint_label=Path(checkpoint).stem,
             checkpoint_artifact_hash=file_sha256(checkpoint), master_seed=seed,
             board=board, profile_fingerprint=board.target_fingerprint(referee if local else None), code_identity=capture_code_identity(),
-            contract=contract,
+            contract=contract, search_backend=search_backend,
             profile_id=core.profile_id_for(board), expected_model_hash=model_hash(model),
             referee=referee, daoqi_oracle=daoqi_oracle)
         self.shared_memory = SharedMemorySpec(
@@ -178,6 +181,8 @@ class _GameUnpickler(pickle.Unpickler):
 
     types = {
         "random": {"Random"},
+        "gocube_golden.gns": {"NativeTree"},
+        "gocube_golden._gns": {"Tree"},
         "gocube_golden.provenance": {"CodeIdentity"},
         "gocube_golden.torus9_selfplay": {"Torus9SelfPlayWorkerContext", "_Torus9CooperativeGame"},
         "gocube_golden.torus9_monolith": {"Torus9SelfPlayGameRecord", "Torus9SelfPlayPosition"},
@@ -195,6 +200,9 @@ class _GameUnpickler(pickle.Unpickler):
     def find_class(self, module, name):
         if name not in self.types.get(module, ()):
             raise pickle.UnpicklingError(f"unexpected paused game type {module}.{name}")
+        if module == "gocube_golden._gns":
+            from .gns_build import load
+            return load().Tree
         return super().find_class(module, name)
 
     @classmethod
@@ -205,7 +213,7 @@ class _GameUnpickler(pickle.Unpickler):
 def selfplay(model, *, checkpoint, run_id, ids, seed, device='cuda', workers=16,
              simulations=200, progress=None, search_mode='fixed', pcr=None, tree_reuse=False,
              pause_signal=None, snapshot_factory=None, recovering=False, offset=0,
-             referee=None, daoqi_oracle=None, board_model=None):
+             referee=None, daoqi_oracle=None, board_model=None, search_backend=gns.PYTHON):
     from gocube_golden.orchestrator_v2.execution_permit import require_engine_execution
     require_engine_execution('gocube_golden/torus9_adaptation.py:selfplay', action='selfplay',
                              topology=getattr(model, 'board', TORUS9).name)
@@ -222,7 +230,7 @@ def selfplay(model, *, checkpoint, run_id, ids, seed, device='cuda', workers=16,
     adapter = AdaptationSelfPlayAdapter(model, run_id=run_id, checkpoint=checkpoint,
                                         seed=seed, device=device, simulations=simulations,
                                         search_mode=search_mode, pcr=pcr, tree_reuse=tree_reuse,
-                                        referee=referee, daoqi_oracle=daoqi_oracle)
+                                        referee=referee, daoqi_oracle=daoqi_oracle, search_backend=search_backend)
     from .orchestrator_v2.pause import GenerationPaused
     completed, suspended = {}, {}
     options = {}
@@ -271,6 +279,10 @@ def selfplay(model, *, checkpoint, run_id, ids, seed, device='cuda', workers=16,
         search_semantics=search_semantics(tree_reuse),
         search_implementation_fingerprint=search_implementation_fingerprint(tree_reuse),
     )
+    if search_backend == gns.BACKEND:
+        semantics = gns.semantics(tree_reuse)
+        result.telemetry.update(search_semantics=semantics,
+                                search_implementation_fingerprint=sha256_fingerprint(semantics))
     return result
 
 

@@ -6,6 +6,8 @@ inference mechanics are shared with every Arena topology.
 
 from __future__ import annotations
 
+from gocube_golden import gns
+
 from dataclasses import dataclass
 from functools import partial
 import json
@@ -91,6 +93,7 @@ class _WorkerGame:
     error: str | None = None
     golden_result: str | None = None
     golden_margin_black: float | None = None
+    search_timing: dict[str, float] | None = None
 
 
 def _make_game(task: Mapping[str, object], restore=None) -> _WorkerGame:
@@ -195,6 +198,16 @@ def _finish_game(game: _WorkerGame, *, referee: str = "golden") -> dict[str, obj
         else:
             row["mapped_result"] = "B_WIN"
     return row
+
+
+def frozen_prefix(descriptor, seed, pairs, komi):
+    """Check the whole ordered pool, including unused starts of a shorter match."""
+    if descriptor["pairs"] < pairs:
+        raise ValueError("Not enough frozen pairs")
+    pool = _select_starts(seed, descriptor["pairs"], komi=komi)
+    if sha256_fingerprint(pool) != descriptor["fingerprint"]:
+        raise ValueError("Frozen Arena startset mismatch")
+    return pool[:pairs]
 
 
 def _select_starts(
@@ -509,7 +522,11 @@ class Torus9ArenaProfile:
         startset_path = workload.get("startset_path")
         pair_indices = workload.get("pair_indices")
         selected_game_ids = workload.get("game_ids")
-        if startset_path is not None:
+        if "frozen_startset" in workload:
+            if startset_path is not None or offset_pairs or pair_indices is not None:
+                raise ValueError("Conflicting frozen Arena startset selectors")
+            starts = frozen_prefix(workload["frozen_startset"], master_seed, pairs, self.komi)
+        elif startset_path is not None:
             starts = _load_frozen_starts(
                 Path(str(startset_path)),
                 master_seed=master_seed,
@@ -704,7 +721,14 @@ class Torus9ArenaProfile:
         def apply_search_result(game, result):
             # Fresh trees give one root edge visit per completed simulation.
             completed = sum(result.root_visits) if self.profile_id == "torus16" else None
-            return apply_action_result(game, result.action, simulations=completed)
+            done = apply_action_result(game, result.action, simulations=completed)
+            if self.search_backends:
+                move = game.trace[-1]
+                move.update(game.search_timing)
+                move.update(backend=self.search_backends[move["player"]], simulations=result.simulations,
+                            nn_evaluations=result.evaluator_calls,
+                            reused_visits=sum(result.root_visits) - result.simulations)
+            return done
 
         callbacks = CooperativeArenaCallbacks(
             search_settings=SearchSettings(
@@ -715,6 +739,7 @@ class Torus9ArenaProfile:
                 tree_reuse=self.tree_reuse,
             ),
             search_adapter=search_adapter,
+            search_backends=self.search_backends,
             make_game=make_game,
             game_id=lambda game: str(game.task["game_id"]),
             search_state=lambda game: game.state,
@@ -739,7 +764,7 @@ class Torus9ArenaProfile:
                 partial(_finish_game, referee=self.referee) if self.referee != "golden" else _finish_game
             ),
         )
-        # SequentialPUCTSession is owned by this common cooperative path.
+        # Both search backends use this cooperative scheduler.
         run_cooperative_arena_worker(
             callbacks=callbacks,
             worker_id=worker_id,
@@ -819,6 +844,8 @@ class Torus9ArenaProfile:
             reference_label=reference_label,
             pairs=pairs,
         )
+        if self.search_backends:
+            summary.update(gns.comparison_stats(records, self.search_backends, summary))
         if self.referee in rule_play.MODES:
             if any(row["referee"] != self._daoqi_contract or row["rules_profile"] not in self._daoqi_contract["profiles"]
                    for row in records):
@@ -847,6 +874,13 @@ class Torus9ArenaProfile:
                 "arena": scientific, "rules_profile": key, "games": part["games"]})
         return summary
 
+    @property
+    def search_backends(self):
+        for field in self.profile_id.split("|"):
+            if field.startswith("backends="):
+                return dict(zip(("candidate", "reference"), field[9:].split(",")))
+        return None
+
     def scientific_contract(
         self,
         config: ArenaExecutionConfig,
@@ -864,6 +898,8 @@ class Torus9ArenaProfile:
             "resign": False,
             "watchdog": self.watchdog,
             "paired_starts_color_swap": True,
+            **({"search_backends": self.search_backends, "gns": gns.semantics(self.tree_reuse)}
+               if self.search_backends else {}),
             "deterministic_tie_break": True,
             "technical_fail_closed": True,
             **({"tree_reuse": True} if self.tree_reuse else {}),

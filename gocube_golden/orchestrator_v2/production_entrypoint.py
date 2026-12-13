@@ -372,6 +372,8 @@ def _torus_profile_with_search(profile: str, search: Mapping[str, object]) -> st
     referee_suffix = f"|referee={parsed.referee}" if parsed.referee != "golden" else ""
     if getattr(parsed, "wdl_only", False):
         referee_suffix += "|utility=wdl"
+    if getattr(parsed, "search_backends", None):
+        referee_suffix += "|backends=" + ",".join(parsed.search_backends.values())
     name = parsed.board.name if hasattr(parsed, "board") else "torus9"
     return (
         f"{name}|komi={komi:g}|simulations={simulations}"
@@ -1270,7 +1272,7 @@ def _require_committed_job_code() -> None:
     from .operator_guide import GUIDE_PATH
 
     dirty = subprocess.run(
-        ["git", "status", "--porcelain", "--untracked-files=all", "--", "gocube_golden", "tools", "selfplay_engine.py", GUIDE_PATH],
+        ["git", "status", "--porcelain", "--untracked-files=all", "--", "gocube_golden", "native/gns", "tools", "selfplay_engine.py", GUIDE_PATH],
         cwd=_repo_root(), check=True, capture_output=True, text=True,
     ).stdout.strip()
     if dirty:
