@@ -109,7 +109,9 @@ class Torus9M137FiveChannelGraphNet(Torus9CurrentGraphNet):
 SCRATCH_ARCHITECTURE_ID = "GoldenGraphNetV2-Torus9-5CH"
 BOARD_ARCHITECTURE_ID = "GoldenGraphNetV2-Torus-5CH"
 SIZE_ARCHITECTURE_ID = "GoldenGraphNetV3-Torus-5CH"
-SCRATCH_ARCHITECTURE_IDS = (SCRATCH_ARCHITECTURE_ID, SIZE_ARCHITECTURE_ID)
+KOMI_ARCHITECTURE_ID = "GoldenGraphNetV4-Torus-5CH"
+SIZE_ARCHITECTURE_IDS = (SIZE_ARCHITECTURE_ID, KOMI_ARCHITECTURE_ID)
+SCRATCH_ARCHITECTURE_IDS = (SCRATCH_ARCHITECTURE_ID, *SIZE_ARCHITECTURE_IDS)
 
 
 class ScratchGraphNet(Torus9OwnershipScoreGraphNet):
@@ -182,6 +184,31 @@ class SizeConditionedGraphNet(ScratchGraphNet):
 
     def score_from_nodes(self, nodes):
         return super().score_from_nodes(nodes) + self.size_score(self.size_features)
+
+
+class KomiConditionedGraphNet(SizeConditionedGraphNet):
+    """V3 geometry plus a global white bonus signed for the player to move."""
+
+    def __init__(self, *, hidden: int, blocks: int, board: BoardSpec = TORUS9):
+        super().__init__(hidden=hidden, blocks=blocks, board=board)
+        self.architecture_id = KOMI_ARCHITECTURE_ID
+        self.komi_input = torch.nn.Linear(1, hidden, bias=False)
+        torch.nn.init.normal_(self.komi_input.weight, std=0.01)
+
+    @property
+    def architecture_config(self):
+        return {**super().architecture_config, "komi_conditioning": {
+            "source": "board_spec.komi", "feature": "-side_to_move_color*komi/sqrt(points)",
+            "projection": "input",
+        }}
+
+    def project_input(self, observation):
+        nodes = super().project_input(observation)
+        # Plane 2 is constant across points (+1 black, -1 white). One
+        # projection per position, broadcast to every point before the trunk.
+        color = observation[..., 2, :1].reshape(-1, 1)
+        bonus = color * (-self.board.komi / math.sqrt(self.board.point_count))
+        return nodes + self.komi_input(bonus).unsqueeze(1)
 
 
 def build_m137_five_channel_observation(
@@ -370,6 +397,8 @@ class Torus9M137FiveChannelEvaluator:
         *,
         legal_context: LegalActionContext | None = None,
     ) -> Evaluation:
+        if self.model.architecture_id == KOMI_ARCHITECTURE_ID and state.komi != self.model.board.komi:
+            raise ValueError("V4 evaluator requires a board view matching the game komi")
         observation = build_five_channel_observation(state, self.model.board, legal_context=legal_context).to(self.device)
         with torch.inference_mode():
             if self.model.board == TORUS9_RULES:
@@ -393,6 +422,9 @@ __all__ = [
     "SCRATCH_ARCHITECTURE_ID",
     "SCRATCH_ARCHITECTURE_IDS",
     "SIZE_ARCHITECTURE_ID",
+    "SIZE_ARCHITECTURE_IDS",
+    "KOMI_ARCHITECTURE_ID",
+    "KomiConditionedGraphNet",
     "ScratchGraphNet",
     "SizeConditionedGraphNet",
     "build_five_channel_observation",

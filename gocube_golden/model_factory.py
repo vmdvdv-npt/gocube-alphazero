@@ -11,11 +11,13 @@ from .neural import model_hash
 from .torus9_m137_5ch import (
     RULES_ARCHITECTURE_ID, RULE_CHANNELS, BOARD_ARCHITECTURE_ID, M137_FIVE_CHANNEL_ARCHITECTURE_ID, M137_FIVE_CHANNEL_CHANNELS,
     SCRATCH_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_IDS, SIZE_ARCHITECTURE_ID,
-    ScratchGraphNet, SizeConditionedGraphNet, Torus9M137FiveChannelGraphNet,
+    KOMI_ARCHITECTURE_ID, KomiConditionedGraphNet, ScratchGraphNet, SizeConditionedGraphNet, Torus9M137FiveChannelGraphNet,
 )
 
 
 def new_model(*, hidden: int, blocks: int, board: BoardSpec = TORUS9, architecture_id: str | None = None):
+    if architecture_id == KOMI_ARCHITECTURE_ID:
+        return KomiConditionedGraphNet(hidden=hidden, blocks=blocks, board=board)
     if architecture_id == SIZE_ARCHITECTURE_ID:
         return SizeConditionedGraphNet(hidden=hidden, blocks=blocks, board=board)
     model = ScratchGraphNet(hidden=hidden, blocks=blocks, board=board)
@@ -141,13 +143,13 @@ def transfer_model(source, board: BoardSpec):
 def inference_board_model(source, board: BoardSpec):
     """Also allow the inference-only, folded M137 weights for Arena."""
     if (not isinstance(source, (ScratchGraphNet, Torus9M137FiveChannelGraphNet))
-            or source.board != TORUS9 or board.input_channels != 5):
+            or not source.board.is_torus9_5ch or board.input_channels != 5):
         raise ValueError("Arena transfer requires a five-channel Torus9 network")
     return _copy_to_board(source, board).eval().requires_grad_(False)
 
 
 def _copy_to_board(source, board):
-    architecture = SIZE_ARCHITECTURE_ID if isinstance(source, SizeConditionedGraphNet) else None
+    architecture = source.architecture_id if isinstance(source, SizeConditionedGraphNet) else None
     target = new_model(hidden=source.hidden, blocks=source.blocks_count, board=board,
                        architecture_id=architecture)
     parameters = dict(source.named_parameters())
@@ -160,9 +162,9 @@ def _copy_to_board(source, board):
 
 def shared_board_model(source, board: BoardSpec):
     """Keep canonical graph buffers per size and one set of live Adam parameters."""
-    if not isinstance(source, ScratchGraphNet) or source.board != TORUS9 or board.input_channels != 5:
+    if not isinstance(source, ScratchGraphNet) or not source.board.is_torus9_5ch or board.input_channels != 5:
         raise ValueError("Expected a five-channel Torus9 scratch model")
-    if board == TORUS9:
+    if board == source.board:
         return source
     target = transfer_model(source, board)
     parameters = dict(source.named_parameters())

@@ -19,7 +19,7 @@ from gocube_golden.orchestrator_v2.production_lineage import ProductionLineage
 from gocube_golden.orchestrator_v2.topology_binding import production_path_for
 from gocube_golden.provenance import file_sha256
 from gocube_golden.torus9_five_channel_training import SCHEMA, OrdinaryTrainer, load_replay
-from gocube_golden.torus9_m137_5ch import SCRATCH_ARCHITECTURE_ID, SIZE_ARCHITECTURE_ID
+from gocube_golden.torus9_m137_5ch import SCRATCH_ARCHITECTURE_ID, SIZE_ARCHITECTURE_ID, KOMI_ARCHITECTURE_ID
 from test_five_channel_boards import scratch_parent
 
 
@@ -72,11 +72,13 @@ def test_shared_parameters_and_gradients(tmp_path):
         assert learner.model.input_projection.weight.grad.abs().sum() > 0
 
 
-@pytest.mark.parametrize("architecture", [SCRATCH_ARCHITECTURE_ID, SIZE_ARCHITECTURE_ID])
-@pytest.mark.parametrize("golden2", [False, True])
+@pytest.mark.parametrize("architecture,golden2", [
+    (arch, local) for arch in (SCRATCH_ARCHITECTURE_ID, SIZE_ARCHITECTURE_ID) for local in (False, True)
+] + [(KOMI_ARCHITECTURE_ID, True)])
 def test_mixed_generation_and_reload(tmp_path, architecture, golden2):
     from gocube_golden.golden2 import referee_contract
-    referee = referee_contract(1.5) if golden2 else None
+    komi = 3.5 if architecture == KOMI_ARCHITECTURE_ID else 1.5
+    referee = referee_contract(komi) if golden2 else None
     torch.set_num_threads(1)
     path = tmp_path / "S1.pt"
     scratch_parent(path, architecture)
@@ -94,7 +96,7 @@ def test_mixed_generation_and_reload(tmp_path, architecture, golden2):
     settings = dict(job["training"], games_per_iteration=8, updates_per_iteration=4,
                     mcts_simulations=1, batch_size=2, replay_generations=2)
     if golden2:
-        job["self_play"]["referee"] = "golden-2"
+        job["self_play"].update(referee="golden-2", komi=komi)
     cfg = operator_job._effective(base, settings, job["arena"], dict(job["self_play"], board_mix=weights), daoqi=True)
     assert cfg["self_play"].get("referee") == cfg["arena"].get("referee") == referee
     cfg["execution"].update(device="cpu", workers=1)
@@ -108,6 +110,7 @@ def test_mixed_generation_and_reload(tmp_path, architecture, golden2):
                 ResolvedGenerationInput(parent, generation, resolved, output))
         parent = ArtifactResolver(tmp_path).checkpoint(result.checkpoint)
         raw = torch.load(parent.path, weights_only=True)
+        assert raw["metadata"]["komi"] == komi
         assert raw["metadata"]["architecture_id"] == architecture
         assert raw["metadata"]["board_targets"] == mix.targets
         assert raw["ordinary_update"] == generation * 4
@@ -138,8 +141,24 @@ def test_mixed_generation_and_reload(tmp_path, architecture, golden2):
     continued = operator_job.compile_job(
         {**job, "parent": "online/M2", "run_id": "continued"}, runs_root=tmp_path)
     plan = continued["workflow"]["steps"][0]["config"]
+    assert f"|komi={komi}|" in plan["arena_profile"]
     assert plan["effective_config"]["replay"]["board_targets"] == mix.targets
     assert ("referee=golden-2" in plan["arena_profile"]) == golden2 and plan["arena_profile"].startswith("torus9|")
+    if architecture == KOMI_ARCHITECTURE_ID:
+        # Same optimizer, fresh training and validation data at the new komi.
+        changed = dict(job["self_play"], komi=2.5, board_mix=weights)
+        new_cfg = operator_job._effective(operator_job._base_config(parent), settings, job["arena"], changed, daoqi=True)
+        new_cfg["execution"].update(device="cpu", workers=1)
+        new_root, config = ProductionLineage(tmp_path).prepare(
+            topology="torus9", lineage_id="changed", parent=parent, effective_config=EffectiveConfig.from_dict(new_cfg),
+            experiment_id="test", arm_id="changed")
+        with _test_authority():
+            result = GenerationRunner(production_path_for("torus9")).run(
+                ResolvedGenerationInput(parent, 3, config, OutputLineage("torus9", new_root.name, new_root)))
+        saved = torch.load(ArtifactResolver(tmp_path).checkpoint(result.checkpoint).path, weights_only=True)
+        assert saved["metadata"]["komi"] == 2.5 and saved["ordinary_update"] == 12
+        for split in ("validation_buckets", "replay_buckets"):
+            assert [b["generation"] for b in saved[split]] == [3]
     base = operator_job._base_config(parent)
     with pytest.raises(ValueError, match="explicit mix"):
         operator_job._effective(base, settings, job["arena"], daoqi=True)
@@ -220,3 +239,40 @@ def test_trace_reconstructs_last_point_and_pass(size):
     with pytest.raises(ValueError, match="trace"):
         replace(game, positions=(replace(positions[0], state={"trace_prefix": 1}),
                                  *positions[1:])).validate(board=board)
+
+
+def test_single_board_v4_from_historical_scratch(tmp_path):
+    from gocube_golden.board_spec import BoardSpec
+    from gocube_golden.golden2 import referee_contract
+
+    path = tmp_path / "S1.pt"
+    scratch_parent(path, KOMI_ARCHITECTURE_ID)
+    ref = CheckpointRef("torus9", "source", path.stem, 0, path.name, file_sha256(path))
+    parent = SimpleNamespace(ref=ref, path=path, generation=0)
+    base = EffectiveConfig(
+        topology="torus9", compatibility={"input_channels": 5, "board_spec": asdict(TORUS9),
+            "architecture_id": KOMI_ARCHITECTURE_ID, "target_fingerprint": TORUS9.target_fingerprint()},
+        self_play={"komi": 1.5}, training={"optimizer": "Adam", "weight_decay": 0., "l2_sp": False},
+        replay={"cap": None}, execution={"training_master_seed": 7, "selfplay_master_seed": 99},
+        extensions={"training_driver": SCHEMA, "scratch_parent": ref.to_dict()}).to_dict()
+    job = operator_job.parse_job({"schema": operator_job.SCHEMA, "run_id": "single", "parent": "source/S1",
+                                  "self_play": {"komi": 3.5, "referee": "golden-2"},
+                                  "training": {"games_per_iteration": 2, "updates_per_iteration": 1,
+                                               "mcts_simulations": 1, "batch_size": 2}})
+    cfg = operator_job._effective(base, job["training"], job["arena"], job["self_play"], daoqi=True)
+    cfg["execution"].update(device="cpu", workers=1)
+    root, config = ProductionLineage(tmp_path).prepare(
+        topology="torus9", lineage_id="single", parent=parent, effective_config=EffectiveConfig.from_dict(cfg),
+        experiment_id="test", arm_id="single")
+    with _test_authority():
+        result = GenerationRunner(production_path_for("torus9")).run(
+            ResolvedGenerationInput(parent, 1, config, OutputLineage("torus9", root.name, root)))
+    saved = torch.load(ArtifactResolver(tmp_path).checkpoint(result.checkpoint).path, weights_only=True)
+    board = BoardSpec(9, 9, 3.5)
+    contract = board.target_fingerprint(referee_contract(3.5))
+    assert saved["metadata"]["target_fingerprint"] == contract
+    train, = load_replay(saved["replay_buckets"], split="train", board=board, contract=contract)
+    assert train["score"].tolist() == pytest.approx([-3.5 / 81.5, 3.5 / 81.5])
+    base["compatibility"]["architecture_id"] = SIZE_ARCHITECTURE_ID
+    with pytest.raises(ValueError, match="V4"):
+        operator_job._effective(base, job["training"], job["arena"], job["self_play"], daoqi=True)

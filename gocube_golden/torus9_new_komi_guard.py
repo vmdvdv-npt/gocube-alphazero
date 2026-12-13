@@ -1,6 +1,6 @@
 """Fail-closed observation policy for the Torus9 ``new_komi`` training line.
 
-Actual rules komi belongs to the referee/game contract. It must never be
+V4 reads the referee komi separately from BoardSpec. It must never be
 encoded as a neural-network observation channel again. The historical M137
 6-channel model is permitted only as a read-only conversion source.
 """
@@ -28,7 +28,7 @@ def assert_new_komi_training_observation_contract(
     input_channels: object,
     observation_channels: Sequence[object],
 ) -> dict[str, object]:
-    """Reject any trainable Torus9 contract that can feed komi to the network."""
+    """Reject any trainable Torus9 contract with a komi observation plane."""
     channels = assert_no_komi_neural_observation_channels(
         observation_channels,
         context="Torus9 new_komi training observation",

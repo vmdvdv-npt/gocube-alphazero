@@ -45,6 +45,12 @@ def _cube_arena_search(config: EffectiveConfig):
     )
 
 
+def profile_komi(value: float) -> str:
+    """Preserve existing profile IDs without rounding a configured komi."""
+    short = f"{value:g}"
+    return short if float(short) == value else repr(value)
+
+
 def _torus_profile_id(config: EffectiveConfig) -> str:
     arena = config.arena
     simulations = int(arena.get("simulations", arena.get("mcts_simulations", 64)))
@@ -64,7 +70,7 @@ def _torus_profile_id(config: EffectiveConfig) -> str:
         if isinstance(shape, (list, tuple)) and shape:
             channels = shape[0]
     profile = (
-        f"torus{size}|komi={komi:g}|simulations={simulations}"
+        f"torus{size}|komi={profile_komi(komi)}|simulations={simulations}"
         f"|cpuct={cpuct:g}|fpu={fpu:g}|watchdog={watchdog}"
     )
     if channels == 5:

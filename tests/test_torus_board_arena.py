@@ -21,7 +21,7 @@ from gocube_golden.provenance import file_sha256
 from gocube_golden.rules import prepare_legal_actions
 from gocube_golden.run_storage import topology_for_profile
 from gocube_golden.state import PASS
-from gocube_golden.torus9_m137_5ch import SIZE_ARCHITECTURE_ID
+from gocube_golden.torus9_m137_5ch import KOMI_ARCHITECTURE_ID, SIZE_ARCHITECTURE_ID
 from test_offline_scratch import register
 from tools.arena_profiles import get_profile
 from test_orchestrator_v2_arena_runner import _resolved, SHA_A
@@ -66,7 +66,7 @@ def test_operator_to_cpu_worker_and_result(tmp_path, size, monkeypatch, referee)
     resolver = ArtifactResolver(tmp_path)
     raw = match(size)
     if referee == "golden-2":
-        raw["arenas"][0]["referee"] = referee
+        raw["arenas"][0].update(referee=referee, komi=3.5)
     normalized = job.parse_job(raw)
     assert job.parse_job(normalized) == normalized
     step, = launch_operator_job(raw, runs_root=tmp_path, check_only=True)["resolved"]["workflow"]["steps"]
@@ -105,6 +105,7 @@ def test_operator_to_cpu_worker_and_result(tmp_path, size, monkeypatch, referee)
     assert rows[0]["start_trace"] == rows[1]["start_trace"]
     for row in rows:
         if referee == "golden-2":
+            assert row["komi"] == row["referee"]["komi"] == 3.5
             assert row["referee"] == summary["referee"] == identity.scientific_contract["referee"]
             assert row["rules_fingerprint"] == identity.scientific_contract["rules_fingerprint"]
             assert len(row["formal_area"]) == size**2
@@ -174,7 +175,7 @@ def test_invalid_size(size):
 def test_rules_and_legacy_profile():
     for referee in ("daoqi", "mixed", "chinese", "japanese"):
         raw = match(16)
-        raw["arenas"][0]["referee"] = referee
+        raw["arenas"][0].update(referee=referee, komi=3.5)
         with pytest.raises(ValueError, match="golden"):
             job.parse_job(raw)
     assert get_profile("torus16").referee == "daoqi"
@@ -219,3 +220,25 @@ def test_periodic_and_final_boards_are_independent(tmp_path):
     assert get_profile(cfg.arena_profile).referee == "golden"
     with pytest.raises(ValueError, match="board_size"):
         job.parse_job({**raw, "self_play": {"rules": "mixed"}})
+
+
+@pytest.mark.parametrize("size", [9, 13, 16, 19])
+@pytest.mark.parametrize("training_komi,arena_komi", [(1.5, 3.5), (3.5, 2.5)])
+def test_arena_rebinds_v4_komi(tmp_path, size, training_komi, arena_komi):
+    path = synthetic_node(tmp_path, "source", BoardSpec(9, 9, training_komi),
+                          architecture_id=KOMI_ARCHITECTURE_ID).path
+    profile = get_profile(f"torus{size}|komi={arena_komi}|5ch|referee=golden-2")
+    model = profile.load_parent_model(profile.load_identity(path), torch.device("cpu"))
+    assert model.architecture_id == KOMI_ARCHITECTURE_ID
+    assert model.board == BoardSpec(size, size, arena_komi)
+
+
+@pytest.mark.parametrize("komi", [None, True, "3.5", float("nan"), float("inf"), 7.5])
+def test_invalid_operator_komi(komi):
+    raw = match(9)
+    raw["arenas"][0].update(komi=komi, referee="golden-2")
+    with pytest.raises(ValueError, match="komi"):
+        job.parse_job(raw)
+    raw["arenas"][0].update(komi=3.5, referee="golden")
+    with pytest.raises(ValueError, match="komi"):
+        job.parse_job(raw)

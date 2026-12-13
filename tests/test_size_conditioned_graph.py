@@ -8,7 +8,8 @@ from gocube_golden.model_factory import (
 )
 from gocube_golden.state import initial_state
 from gocube_golden.torus9_m137_5ch import (
-    SIZE_ARCHITECTURE_ID, SizeConditionedGraphNet, build_five_channel_observation,
+    KOMI_ARCHITECTURE_ID, SIZE_ARCHITECTURE_ID, SizeConditionedGraphNet,
+    Torus9M137FiveChannelEvaluator, build_five_channel_observation,
 )
 
 
@@ -101,4 +102,32 @@ def test_checkpoint_rebuilds_geometry_and_rejects_ambiguous_v3():
         load_model({**raw, "model_state_dict": {**model.state_dict(), "size_features": torch.ones(2)}})
     raw["metadata"]["architecture_config"]["size_conditioning"]["features"].reverse()
     with pytest.raises(ValueError, match="architecture"):
+        load_model(raw)
+
+
+@pytest.mark.parametrize("size", [9, 13, 19])
+def test_komi_feature_sign_gradient_and_restoration(size):
+    source = new_model(hidden=16, blocks=2, architecture_id=KOMI_ARCHITECTURE_ID)
+    a, b = (shared_board_model(source, BoardSpec(size, size, k)) for k in (1.5, 3.5))
+    x = empty(a.board).repeat(2, 1, 1)
+    x[1, 2] = -1
+    assert torch.equal(x[0], empty(b.board))
+    with torch.no_grad():
+        source.komi_input.weight.fill_(0.25)
+    delta = b.project_input(x) - a.project_input(x)
+    expected = torch.tensor([-0.5, 0.5]).view(2, 1, 1) / size
+    torch.testing.assert_close(delta, expected.expand_as(delta))
+    assert a.komi_input.weight is b.komi_input.weight
+    policy, wdl = b(x)
+    assert not torch.equal(wdl, a(x)[1])
+    (policy[0, -1] + wdl[0, 0]).backward()
+    assert source.komi_input.weight.grad.abs().sum() > 0
+    raw = {"metadata": model_metadata(b), "model_state_dict": b.state_dict()}
+    restored = load_model(raw)
+    assert restored.board.komi == 3.5
+    with pytest.raises(ValueError, match="komi"):
+        Torus9M137FiveChannelEvaluator(restored).evaluate(initial_state(topology=a.board.graph, komi=1.5))
+    torch.testing.assert_close(restored(x), (policy, wdl))
+    raw["metadata"]["komi"] = 1.5
+    with pytest.raises(ValueError, match="komi"):
         load_model(raw)

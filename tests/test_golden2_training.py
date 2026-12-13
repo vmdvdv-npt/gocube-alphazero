@@ -53,6 +53,23 @@ def test_throw_in_replay_and_paired_start_agree():
     result = _finish_game(game, referee=golden2.ID)
     assert result["formal_result"] == "BLACK" and result["mapped_result"] == "A_WIN"
     assert result["margin_black"] == 1.5 and result["formal_area"] == list(area)
+
+    # The same three-point area lead loses at 3.5. Rebuild the state identities
+    # for this synthetic game, keeping the trace, visits and ownership identical.
+    board = replace(TORUS9, komi=3.5)
+    new_ref = golden2.referee_contract(board.komi)
+    target = board.target_fingerprint(new_ref)
+    switched = replace(
+        record, start_state=core.torus9_state_identity(initial_state(topology=board.graph, komi=board.komi)),
+        positions=tuple(replace(p, state={"trace_prefix": p.ply - 1}) for p in positions),
+        profile_id=core.profile_id_for(board), selfplay_contract_id=core.search_id_for(board),
+        profile_fingerprint=target, referee=new_ref, formal_result="WHITE")
+    new_row = game_targets(switched, board=board)
+    validate_game(new_row, board=board, contract=target)
+    assert new_row["z"][:2].tolist() == [[0., 0., 1.], [1., 0., 0.]]
+    assert new_row["score"][:2].tolist() == pytest.approx([-0.5 / 81.5, 0.5 / 81.5])
+    with pytest.raises(ValueError, match="contract"):
+        validate_game(new_row, board=TORUS9, contract=contract)
     task["trace"] = []
     with pytest.raises(ValueError, match="history"):
         _finish_game(game, referee=golden2.ID)
