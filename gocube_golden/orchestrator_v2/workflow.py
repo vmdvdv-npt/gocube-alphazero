@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, is_dataclass
 from datetime import datetime, timezone
 import fcntl
@@ -476,6 +477,65 @@ def pending_arena_stop(root: Path, state: Mapping[str, object]):
     return None if request == state.get("consumed_arena_stop") else request
 
 
+class _ArenaStopped(BaseException):
+    """Cooperative cancellation, never a failed training or experiment action."""
+
+
+_active_boundary = ContextVar("workflow_arena_boundary", default=None)
+
+
+class ArenaBoundary:
+    """Serialize operator requests with admission and durable match completion."""
+
+    def __init__(self, runner, state, step):
+        self.runner = runner
+        self.state = state
+        self.step = step
+
+    def begin(self, name, *, last=False):
+        with arena_boundary_lock(self.runner.root):
+            active = {"name": name, "step": self.step.step_id, "last": last}
+            pending = pending_arena_stop(self.runner.root, self.state)
+            if pending and pending["match"] != active:
+                raise WorkflowError("Unconsumed stop belongs to another Arena")
+            self.state["active_arena"] = active
+            self.state["last_started"] = name
+            self.state["last_arena"] = last
+            self.runner._persist(self.state, strict=True)
+
+    def finish(self, *, valid=True):
+        with arena_boundary_lock(self.runner.root):
+            match = self.state.pop("active_arena")
+            request = pending_arena_stop(self.runner.root, self.state)
+            if request and request["match"] != match:
+                raise WorkflowError("Stop does not match active Arena")
+            completed = self.state.setdefault("completed_arenas", {})
+            completed.setdefault(match["step"], {})[match["name"]] = valid
+            if request:
+                self.state["consumed_arena_stop"] = request
+            if request and valid and not match["last"]:
+                self.state["state"] = "SOFT_STOPPED"
+                owner = self.state["steps"][match["step"]]
+                if owner["status"] == "RUNNING":
+                    owner["status"] = "SOFT_STOPPED"
+            self.runner._persist(self.state, strict=True)
+            if self.state["state"] == "SOFT_STOPPED":
+                raise _ArenaStopped()
+
+
+@contextmanager
+def embedded_arenas(boundary):
+    token = _active_boundary.set(boundary)
+    try:
+        yield
+    finally:
+        _active_boundary.reset(token)
+
+
+def current_arena_boundary():
+    return _active_boundary.get()
+
+
 class WorkflowRunner:
     """Execute a persisted workflow using injected existing-action handlers."""
 
@@ -600,7 +660,7 @@ class WorkflowRunner:
 
     @staticmethod
     def _select(config: Mapping[str, object], outputs: Mapping[str, object]) -> dict[str, object]:
-        if config.get("rule") in {"arena-winner", "arena-series-winner"}:
+        if config.get("rule") == "arena-winner":
             return WorkflowRunner._select_arena_winner(config, outputs)
         source_raw = config.get("source", config.get("candidates"))
         if source_raw is None:
@@ -680,7 +740,7 @@ class WorkflowRunner:
                     or choice.get("checkpoint") != arena.get(role + "_checkpoint")
                     or not isinstance(choice.get("effective_config"), Mapping)):
                 raise WorkflowDecisionRequired("Winner selection checkpoint identity does not match the Arena")
-        if wins == losses and config.get("rule") != "arena-series-winner":
+        if wins == losses and config.get("tie") != "reference":
             raise WorkflowDecisionRequired("Arena is tied; operator decision required before training")
         role = "candidate" if wins > losses else "reference"
         choice = choices[role]
@@ -690,7 +750,7 @@ class WorkflowRunner:
             "selected_key": role,
             "selected_score": wins if role == "candidate" else losses,
             "selected_effective_config": _jsonable(choice["effective_config"]),
-            "rule": ("arena-series-winner:score-majority;tie=reference" if config.get("rule") == "arena-series-winner" else "arena-winner:strict-wins-majority;tie=stop"),
+            "rule": ("arena-winner:score-majority;tie=reference" if config.get("tie") == "reference" else "arena-winner:strict-wins-majority;tie=stop"),
             "evaluation_id": arena.get("evaluation_id"),
             "evaluation_fingerprint": arena.get("evaluation_fingerprint"),
             "metrics": _jsonable(metrics),
@@ -744,9 +804,16 @@ class WorkflowRunner:
             if state.get("state") == "FAILED":
                 raise WorkflowError(str(state.get("failure", "workflow is durably failed")))
             state["state"] = "RUNNING"
-            series = any(step.config.get("rule") == "arena-series-winner" for step in self.spec.steps)
-            if series:
-                state["arena_stop_protocol"] = 1
+            state["arena_stop_protocol"] = 2
+            steps = self.spec.steps
+            # A selection is part of committing the preceding match.
+            boundaries = {}
+            for i, action in enumerate(steps):
+                if action.action == "arena":
+                    end = i
+                    if i + 1 < len(steps) and steps[i + 1].action == "select" and action.step_id in steps[i + 1].dependencies:
+                        end += 1
+                    boundaries[action.step_id] = steps[end].step_id
 
             while True:
                 steps_state = state["steps"]
@@ -781,39 +848,31 @@ class WorkflowRunner:
                         raise WorkflowError(
                             f"workflow step {step.step_id} config must resolve to an object"
                         )
-                    admission = series and step.action == "arena"
-                    with arena_boundary_lock(self.root) if admission else nullcontext():
-                        if admission:
-                            request = pending_arena_stop(self.root, state)
-                            if request and request["before"] == step.step_id:
-                                if steps_state[request["winner"]]["status"] != "COMPLETED":
-                                    raise WorkflowError("Arena stop requires a committed winner")
-                                state["state"] = "SOFT_STOPPED"
-                                state["consumed_arena_stop"] = request
-                                self._persist(state, strict=True)
-                                return state
-                        record["status"] = "RUNNING"
-                        record["attempts"] = int(record.get("attempts", 0)) + 1
-                        record["resolved_config"] = _jsonable(resolved_config)
-                        started_at = _now()
-                        record["started_at"] = started_at
-                        timestamps = record.setdefault("timestamps", {})
-                        if isinstance(timestamps, dict):
-                            timestamps["started_at"] = started_at
-                        events = state.setdefault("events", [])
-                        if isinstance(events, list):
-                            events.append(
-                                {
-                                    "at": started_at,
-                                    "step_id": step.step_id,
-                                    "action": step.action,
-                                    "attempt": record["attempts"],
-                                    "status": "RUNNING",
-                                    "config": _jsonable(resolved_config),
-                                }
-                            )
-                        self._persist(state)
+                    boundary = ArenaBoundary(self, state, step)
+                    record["status"] = "RUNNING"
+                    record["attempts"] = int(record.get("attempts", 0)) + 1
+                    record["resolved_config"] = _jsonable(resolved_config)
+                    started_at = _now()
+                    record["started_at"] = started_at
+                    timestamps = record.setdefault("timestamps", {})
+                    if isinstance(timestamps, dict):
+                        timestamps["started_at"] = started_at
+                    events = state.setdefault("events", [])
+                    if isinstance(events, list):
+                        events.append(
+                            {
+                                "at": started_at,
+                                "step_id": step.step_id,
+                                "action": step.action,
+                                "attempt": record["attempts"],
+                                "status": "RUNNING",
+                                "config": _jsonable(resolved_config),
+                            }
+                        )
+                    self._persist(state)
                     try:
+                        if step.action == "arena":
+                            boundary.begin(step.step_id, last=boundaries[step.step_id] == steps[-1].step_id)
                         if step.action == "select":
                             result = self._select(resolved_config, outputs)
                         elif step.action == "stop":
@@ -835,15 +894,16 @@ class WorkflowRunner:
                                     for item in parameters.values()
                                 )
                             )
-                            if accepts_keywords:
-                                result = handler(
-                                    config=dict(resolved_config),
-                                    step=step,
-                                    state=state,
-                                    resume=record["attempts"] > 1,
-                                )
-                            else:
-                                result = handler(dict(resolved_config))
+                            with embedded_arenas(boundary if step.action != "arena" else None):
+                                if accepts_keywords:
+                                    result = handler(
+                                        config=dict(resolved_config),
+                                        step=step,
+                                        state=state,
+                                        resume=record["attempts"] > 1,
+                                    )
+                                else:
+                                    result = handler(dict(resolved_config))
                         record["outputs"] = _jsonable(result)
                         if (step.action == "continuous_training" and isinstance(result, Mapping)
                                 and result.get("state") in ("PAUSED", "SOFT_STOPPED")):
@@ -869,7 +929,10 @@ class WorkflowRunner:
                                     "result": _jsonable(result),
                                 }
                             )
-                        self._persist(state)
+                        if step.step_id in boundaries.values():
+                            boundary.finish()
+                        else:
+                            self._persist(state)
                         progressed = True
                         if step.action == "stop" or (
                                 step.action == "continuous_training" and "offline_scratch" in step.config
@@ -879,6 +942,8 @@ class WorkflowRunner:
                             state["stopped_at"] = _now()
                             self._persist(state)
                             return state
+                    except _ArenaStopped:
+                        return state
                     except (KeyboardInterrupt, SystemExit):
                         raise
                     except Exception as exc:

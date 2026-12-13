@@ -15,6 +15,20 @@ job**, проверьте реальные артефакты и выполни�
 
 ## Единственная публичная граница запуска
 
+**УСТАРЕВШИЙ GOLDEN ЗАПРЕЩЁН.** Для новых игр Torus 5CH действуют Golden-2 и
+MCTS (последовательный PUCT). Строка `golden-sequential-puct-v1` обозначает
+реализацию поиска, судья задаётся отдельно. GNS пока не включён. В `job --check`
+проверьте `execution_policy`, профили матчей и effective config. При смене
+реализации поиска запуск блокируется до пересмотра политики.
+
+Для другого поддерживаемого судьи сначала согласуйте цель с оператором.
+В исходном JSON укажите явный режим и непустое поле верхнего уровня
+`override_reason`. Проверка и запуск печатают предупреждение с причиной.
+Эта строка не разрешает Golden. Для него требуется отдельное решение владельца
+и изменение политики. Старый план с другим умолчанием нельзя возобновить
+через новый код. Исторические данные сохраняют исходную разметку.
+
+
 Работайте из отдельного worktree, если требуется разрешённое изменение кода.
 Не меняйте рабочее дерево, HEAD или immutable runtime действующего процесса.
 Код и это руководство для настоящего запуска должны быть закоммичены;
@@ -74,7 +88,7 @@ job**, проверьте реальные артефакты и выполни�
 ## Параметры и наследование
 
 Верхний уровень: `schema`, `run_id`, `topology`, `parent`, `training`, `arena`,
-`execution`, `ab_tests`, `arenas`, `self_play`, `winner_selection`, `offline_scratch`, `replay_budget`, `final_arena`, `policy_target_mix`, `learning_curve`, `arena_series`. Неизвестные поля
+`execution`, `ab_tests`, `arenas`, `self_play`, `winner_selection`, `offline_scratch`, `replay_budget`, `final_arena`, `policy_target_mix`, `learning_curve`, `override_reason`. Неизвестные поля
 отвергаются. `run_id`, id теста/арены и имена arms: буквы, цифры, `_`, `-`, `.`,
 первый символ — буква или цифра. Один run_id нельзя перепрофилировать изменением JSON.
 `topology` по умолчанию `torus9`; остальные значения этим публичным job не поддерживаются.
@@ -241,7 +255,7 @@ lineage по provenance. Self-play выключен, вход 5×81, выбор�
 Валидация охватывает всю выборку validation. Побеждает checkpoint с минимальной
 суммой потерь по его версии модели (четыре слагаемых в V2–V4, шесть в V5). Test оценивается только для выбранной модели по окончании.
 В примере единственная Arena сравнивает её с M313, 768 партий, 64 simulations,
-paired starts и color swap, судья Golden, коми 1.5, шум выключен, promotion нет.
+paired starts и color swap, судья Golden-2, коми 1.5, шум выключен, promotion нет.
 
 После каждой валидации, включая последнюю на границе бюджета, откройте
 `metrics/heads.svg` в каталоге lineage. Графики показывают средние
@@ -385,8 +399,7 @@ MIX=configs/operator/torus9-v3-16x128-board-mix-v1.json
 а стартовый отчёт содержит его `training_seed`. 16×16 оставлен для отдельной
 проверки переноса. Второй этап не запускается автоматически.
 
-В этом примере self-play и Arena используют исторический Golden. На позициях
-с мёртвыми камнями он может дать другого победителя, чем Golden-2.
+В новых заданиях self-play и Arena используют Golden-2.
 
 При формировании новых обучающих примеров 9×9 валидатор воспроизводит партию
 из начального состояния. Перед каждым ходом он сверяет номер хода, выбранное
@@ -472,10 +485,7 @@ Learning rate, batch и clipping задаёт новый job. Offline-распи
 в `training/iter-*.json` показывает фактический порядок.
 
 Режим использует тор с замыканием по обеим осям, пятиканальную сеть,
-по умолчанию судью Golden (площадь, позиционное суперко, два паса) и коми 1,5 на всех
-размерах. Коми для больших досок не калибровали. Выбор `board_mix`
-без поля `self_play.referee` заменяет обычного для Torus9 судью Daoqi на Golden в self-play,
-периодической и финальной Arena. Веса и моменты Adam общие. Размер графа,
+судью Golden-2 и коми 1,5 по умолчанию на всех размерах. Веса и моменты Adam общие. Размер графа,
 индекс паса, нормализация счёта и формы целей соответствуют реальной доске.
 Лимит ходов равен 500 × площадь / 81 с округлением вверх. Партии,
 достигшие лимита без результата, исключаются из обучения и валидации.
@@ -817,14 +827,13 @@ tree_reuse и board_size. Для winner_selection доступны те же п�
 * `board_size` принимает целое число 9, 13, 16 или 19. Без поля сохраняется
   прежний режим 9×9. В `arena` значение задаёт размер периодических матчей
   и общий размер по умолчанию. Его можно переопределить в `arenas[]`,
-  `final_arena`, `winner_selection` и `ab_tests[].arena`. Для последовательной
-  серии задайте `arena_series.board_size`, для offline scratch — `offline_scratch.arena.board_size`.
+  `final_arena`, `winner_selection` и `ab_tests[].arena`. Для offline scratch используйте `offline_scratch.arena.board_size`.
 * Оставьте `topology` равной `torus9` для задания с двумя зарегистрированными
   моделями Torus9 5CH (scratch, включая board_mix, или производные M137).
   Для каждой сети Arena проверяет исходный снимок, переносит параметры
   в памяти и строит таблицу соседей выбранного тора. Размер оценки
   не меняет self-play, replay, веса и Adam.
-* На больших досках по умолчанию используется Golden с коми 1,5. Коми для этих
+* На больших досках по умолчанию используется Golden-2 с коми 1,5. Коми для этих
   размеров не калибровали. Поддерживается `tree_reuse`. Для каждой пары
   генерируется уникальная стартовая позиция по `master_seed`, с 2, 4, …, 16
   легальными ходами без паса по очереди. Обе партии восстанавливают полную
@@ -842,9 +851,7 @@ tree_reuse и board_size. Для winner_selection доступны те же п�
 
 ### Golden-2 в self-play, replay и Arena
 
-В обычном online job Torus9 5CH добавьте `"referee": "golden-2"` в `self_play`.
-Периодическая и финальная Arena наследуют выбор. Для отдельного матча задайте
-`"referee": "golden-2"` в элементе `arenas` для 9×9, 13×13, 16×16 или 19×19.
+Golden-2 применяется по умолчанию в self-play, A/B и Arena всех размеров.
 Для обучения на нескольких размерах используйте такой фрагмент задания.
 
 ```text
@@ -859,9 +866,7 @@ Golden-2 оценивает терминальные узлы MCTS и итог �
 
 Для перехода с исторического Golden 9×9 создайте новую линию. Обучение и
 валидация используют только свежие партии. Для `board_mix` выберите исходный
-scratch-снимок. При продолжении Golden-2 повторите выбор судьи и размеров.
-Не совмещайте этот режим с `self_play.rules`, A/B или `replay_budget`.
-Существующие задания без нового параметра сохраняют прежние значения по умолчанию.
+scratch-снимок. При продолжении повторите размеры досок.
 
 ### Проверка Golden-2 без запуска обучения
 
@@ -879,18 +884,13 @@ scratch-снимок. При продолжении Golden-2 повторите 
 
 ### Судья Дао-ци (Daoqi) в Torus9
 
-Новые operator jobs Torus9 5CH без `board_mix` используют Дао-ци по умолчанию в self-play,
-периодической Arena, online A/B и выборе победителя. Отдельная Arena тоже
-использует Дао-ци по умолчанию. Для отдельного исторического сравнения можно
-явно указать `"referee": "golden"` внутри элемента `arenas`. Offline A/B по
-историческому Golden replay сохраняет Golden, как и ранее зарегистрированные
-Golden jobs. Cube сохраняет правила Golden GoCube. Бот использует ту же команду
-`job`. Строка «Судья» входит в существующее сообщение TRAINING STARTED.
+Для отдельного сравнения с Daoqi укажите судью и цель эксперимента.
 
 ```json
 {
   "schema": "gocube-operator-job-v1",
   "run_id": "torus9-daoqi-referee-example",
+  "override_reason": "Проверка подсчёта против внешнего эталона Daoqi",
   "arenas": [{
     "id": "paired",
     "candidate": "branch-a/M260",
@@ -914,14 +914,6 @@ GoCube проверяет каждый ход и superko. Для термина�
 и коми. После двух пасов он сверяет доску с полной историей ходов и фиксирует тот же
 результат и карту владения для WDL, score, ownership и Arena. Серия Daoqi
 имеет отдельную идентичность и исключена из исторического Golden Elo.
-
-При продолжении старого job используйте его исходный JSON, run_id и execution
-pin. Для перехода с Golden создайте новый run_id и выберите исходный checkpoint
-как parent. Веса, Adam и его счётчики продолжаются, новый replay набирается под
-Дао-ци. Первые подходящие игры первого шарда выделяются целиком в фиксированную
-валидацию и хранятся по ссылке в checkpoint. Совместимые checkpoints Daoqi
-могут продолжать свой replay и валидацию. Offline replay с родителем Daoqi
-пока не поддерживается.
 
 ### Torus9 с японским и китайским подсчётом для S118
 
@@ -974,54 +966,11 @@ Arena укажите `arenas[].referee` со значением `chinese`, `japa
 игроков, правила и бюджет поиска. Флаг не меняет self-play. Поле
 `arena_contract_fingerprint` учитывает параметры сравнения.
 
-### Отдельная Arena GoCube против оригинального Daoqi
+### Внешний игрок Daoqi
 
-В Arena-only job задайте `arenas[].external_player` с `engine: "daoqi"` и
-абсолютным путём `installation` к каталогу `external/daoqi` установленного
-билда из [этапа 2](../daoqi/stage2.md). Укажите `candidate` как
-`lineage/checkpoint_id` и `referee: "daoqi"`. Бюджеты задаются независимо
-через `mcts_simulations` GoCube и `external_player.visits` Daoqi.
-Параметры Daoqi включают `precision` (`fp32` или `fp16`), `capacity`,
-`analysis_workers` и `timeout_seconds`. В `arenas[].execution` можно
-указать `workers`, `games_per_worker`, `inference_batch_rows` и
-`inference_batch_wait_ms`. По умолчанию 8 × 8 контекстов, batch cap 64,
-ожидание 4 мс. `games` должно быть положительным чётным числом.
-Внешний игрок занимает место поля `reference`.
-
-По умолчанию `master_seed` и число пар определяют фиксированный набор
-стартов. Для заданного набора используйте `arenas[].startset` с
-абсолютным `path` к файлу `torus9-frozen-startset-v1` и, при необходимости,
-массивом `pair_indices`. У файла должны совпасть seed и fingerprint.
-В Arena входят ровно две партии на выбранный старт со сменой цветов.
-Файл `startset.json` в завершённой внешней оценке сохраняет использованные
-старты для повторного запуска.
-
-Сначала проверьте параметры диагностики. Повторите проверку перед основным
-сравнением после оценки диагностики. Из worktree этого изменения на Legion:
-
-```sh
-REPO=/home/codex/projects/gocube-alphazero
-PY="$REPO/.venv/bin/python"
-V2=gocube_golden.orchestrator_v2.production_entrypoint
-JOB=configs/operator/torus9-m313-vs-daoqi-diagnostic.json
-"$PY" -m "$V2" job "$JOB" --runs-root "$REPO/runs" --check
-"$PY" -m "$V2" job "$JOB" --runs-root "$REPO/runs"
-```
-
-Для основного сравнения используйте `configs/operator/torus9-m313-vs-daoqi-main.json`.
-При смене места установки укажите свой абсолютный путь. Новый `run_id`
-регистрирует новое сравнение. Результаты доступны в
-`runs/torus9/evaluations/<evaluation-id>/` и исключены из исторического
-Golden Elo. В `summary.json` есть официальный результат, статистика
-парных стартов, производительность и дополнительный пересчёт Golden.
-GoCube сохраняет подсчёт территории Golden внутри поиска. Номинально
-одинаковые бюджеты не гарантируют одинаковой вычислительной стоимости.
-
-Адаптер берёт ход с `order=0` из финального ответа JSON Analysis после
-проверки фактического числа visits. При точном равенстве оценок вывода
-Analysis и GTP `genmove` возможны разные способы разрешения ничьей.
-Seed фиксирует старты и используется GoCube. Оригинальный Daoqi сам
-управляет внутренними RNG своего Analysis-процесса.
+Внешний игрок выполняет обязательный дополнительный пересчёт Golden.
+Запуск с `external_player` заблокирован. Это ограничение не касается выбора
+Daoqi судьёй для двух сетей GoCube.
 
 ## Возобновление, мониторинг и остановка
 
@@ -1302,7 +1251,7 @@ Policy Surprise weight. This provenance does not change either sampler or Adam.
 маркера ломают contract test и блокируют новый запуск. Старые job продолжают
 исполняться на своём прежнем commit; новую инструкцию читайте вместе с этим pin.
 
-<!-- reviewed-interface-sha256: 47436173ed0d63e976eb9032f05123e2ccae125e3c8f5d1b4807d1a47e5d6590 -->
+<!-- reviewed-interface-sha256: 26449bf1f1551e4e9ce11e23ecd34b76c312f6e753503de953975c36f3e4aea1 -->
 
 ## B64 bounded performance audit
 
@@ -1380,60 +1329,10 @@ CPU clocks and serialized state remain intact. Unsupported execution options,
 heterogeneous groups and aliased parameters retain ordinary Adam dispatch.
 `configs/diagnostics/b64-next-speedup-nsys-20261007.json` selects its short trace.
 
-## One fresh self-play package: replay-budget snapshots
+## Архивный режим replay_budget
 
-Replay-budget jobs keep Golden rules for training and both snapshot Arenas. They require a Golden parent with historical validation data. Ordinary new online jobs use Daoqi by default.
-
-`job.replay_budget` is an opt-in one-generation experiment with exactly these fields:
-
-```json
-{"snapshots": [2560, 5120], "holdout_fraction": 0.1,
- "split_seed": 2026101211, "arena_seed": 2026101212}
-```
-
-Use `training.iterations: 1`, `updates_per_iteration: 5120` and explicit ordinary
-self-play parameters. Exactly two positive increasing snapshots are required;
-the last must equal updates_per_iteration. No ab_tests, arenas or winner_selection
-may be supplied. Set `arena.every_iterations > 1` to disable the ordinary
-periodic arena for this one-generation job. `arena.games`, simulations and tree
-reuse apply to both snapshot arenas. The compiler appends two standard Arena
-actions referencing the saved training outputs and the original registered parent.
-Both use the explicit arena_seed, paired starts/color swap and standard outbox.
-No winner is automatically promoted. The job ends after the second Arena.
-
-Before generating games the adapter freezes ceil(fraction * games) whole game IDs
-using split_seed. Those games are saved with split=validation in the newly created
-shards; they are excluded from training in this generation AND from inherited
-training replay. No existing shard is edited. The holdout is a selection/diagnostic
-panel, not a fresh independent test after model selection. Actual eligible game and
-position counts are recorded (games with no eligible targets cannot enter a panel).
-
-One Adam trajectory trains on the same rolling window throughout. Each snapshot
-has full optimizer/counter state, metadata, hashes, accumulated step metrics and
-fixed evaluation panels (32 batches each: fresh holdout, old validation, training
-window). The metadata records actual processed updates; snapshot effective config
-retains the full planned generation budget. Snapshot labels are M<generation>-u<N>.
-They are sibling candidates sharing the actual parent and new generation replay;
-they are not additional self-play generations. Normal later training drops the
-one-shot replay_budget extension when inheriting a parent.
-
-Completed snapshots are atomically published and immutable. An interrupted
-unfinished generation can reuse completed self-play shards and continue from its
-last sealed snapshot; a completed generation is reused by the standard generation
-runner. Snapshot reload verifies model and full Adam tensors. Registration of
-snapshot graph nodes completes before the generation commit fence. Runtime remains
-under the standard generation worker permits, heartbeat, supervisor and controller.
-The standard terminal FAILED/STOPPED policy is unchanged; this is not a force-restart
-interface. For this mode training wall time includes snapshot evaluation/save and,
-after interruption, covers only the current attempt; see replay_budget timing note.
-
-Concrete job: `configs/operator/az29-fresh-replay-budget-20261012-v1.json`.
-Predeclared interpretation: compare both candidates against the original parent,
-apply Holm correction to the two paired sign-tests, require complete valid arenas
-and >50% candidate score for a positive claim. A larger numerical win rate alone
-does not establish superiority of 5120 over 2560. Analysis is performed from saved
-Arena evidence after completion; the job never changes its plan based on results.
-
+Обучающий модуль исключает сочетание Golden-2 и `replay_budget`. Проверка
+останавливает такое задание до вычислений. Автоматического перехода на Golden нет.
 
 ## Final ordinary-training Arena against an explicit reference
 
@@ -1487,60 +1386,8 @@ contract. Existing production checkpoint handling is unchanged.
 
 ## D270 policy-target transfer pilot
 
-The reanalysis/transfer diagnostic is available only through
-`production_entrypoint d270-policy-target-pilot CONFIG`. Read this section and
-run the same command with `--check` before execution. The check verifies the
-AZ23 B/M269 checkpoint and complete Adam state, confirms D270 is absent from
-the parent's replay, verifies D270 shard/raw-game SHA identities and actor
-hashes, freezes the split and selected positions, and validates the selected
-raw full states against saved observations, legal masks, and original targets.
-It does not write output or run search/training. The configured output must be a new directory outside
-`runs_root`.
-
-The pilot splits whole D270 games into train/validation/test at 70/15/15 with
-seed `2026101207`, then selects 512/128/128 eligible positions, at most one per
-game and balanced across four ply phases (plies 1–8, 9–24, 25–64, 65+) and both
-colors. It records the full selection before search. A 16-train-position,
-1,600-simulation timing pilot is included in the frozen train sample. Compute
-is uncapped; the timing estimate does not reduce or otherwise change the
-sample.
-
-Each selected position is reconstructed from its saved full state, including
-positional-superko history, and checked against the saved observation and legal
-mask. Search uses fixed AZ23 B/M269, a fresh tree, root noise off, and 1,600
-simulations. It saves prior, visits, Q, final policy, actual visit budget, and
-the original policy/WDL/ownership/score targets. No new complete games are
-played.
-
-Both learner branches start from the same M269 model and full Adam state, use
-the same seed and sample order, and run exactly 128 updates at LR `2.5e-5`,
-batch 64, clip 8. A trains on the stored policy; B trains on the reanalyzed
-policy. WDL, ownership, and score targets remain the original D270 values.
-Test metrics are read only after both branches finish their fixed 128 updates.
-Diagnostic checkpoints and targets are written outside the production
-lineage. There is no Arena, self-play, or automatic promotion.
-
-The report compares parent/A/B policy CE and KL to original and new targets on
-the same positions, plus WDL CE/Brier, ownership CE, score MSE/MAE, and policy
-change from the parent. Its primary B−A test KL to new targets uses 5,000
-paired game-cluster bootstrap draws with a fixed seed. This measures target
-transfer, not target quality or playing strength. The teacher model, search
-budget, root noise, and tree state all differ from historical targets; D270
-has prior investigative exposure and is not fully independent. Other-head
-deltas are reported as paired B−A game-cluster intervals; only a clear test
-deterioration in those heads blocks the separate-usefulness candidate rule.
-
-The command does not resume an existing output directory. If interrupted,
-preserve that partial directory and use a new empty output path for a fresh
-run. Example configuration:
-`configs/diagnostics/d270-policy-target-pilot-20261012.json`.
-
-```bash
-.venv/bin/python -m gocube_golden.orchestrator_v2.production_entrypoint \
-  d270-policy-target-pilot configs/diagnostics/d270-policy-target-pilot-20261012.json --check
-.venv/bin/python -m gocube_golden.orchestrator_v2.production_entrypoint \
-  d270-policy-target-pilot configs/diagnostics/d270-policy-target-pilot-20261012.json
-```
+Выполнение D270 через V2 заблокировано из-за старого GoldenSearchAdapter.
+Для проверки входных данных без поиска остаётся `d270-policy-target-pilot CONFIG --check`.
 
 ## Frozen replay learning curve (opt-in diagnostic)
 
@@ -1614,29 +1461,6 @@ must share this exclusion set and start from the pre-fresh parent. Never label
 existing models that trained on these games as holdout models. Freeze the
 confirmation split and short budget before running that second job.
 
-### Zero-shot M313 и S118000 на Torus16
-
-Для S118000 (ScratchGraphNet 16×128) используйте сначала
-`configs/operator/torus16-s118000-vs-daoqi-diagnostic.json` (16 партий),
-затем `configs/operator/torus16-s118000-vs-daoqi-main.json` (64 партии).
-Допускаются только два исходных SHA256. При переносе меняется геометрия
-доски, все обученные параметры сохраняются. Средняя разница очков
-со стороны кандидата записана в `mean_margin_candidate`. Для M313
-также сохраняется `mean_margin_m313`.
-
-Для отдельной Arena с исходным M313 используйте последовательно
-`configs/operator/torus16-m313-vs-daoqi-diagnostic.json` и
-`configs/operator/torus16-m313-vs-daoqi-main.json`. Как в примере Daoqi,
-сначала выполните `job --check` для каждого запуска. После диагностики
-проверьте отсутствие технических результатов, бюджеты и FP32.
-Поле `external_player.board_size` по умолчанию равно 9. Значение 16
-выбирает только исследовательскую Arena M313 или S118000, без обучения, tree reuse
-и внешнего startset. Контракт фиксирует 64/64, коми 1,5, предел 3160
-ходов с префиксом, судью Daoqi и пересчёт Golden. Селектор и разрешение
-на чтение checkpoint относятся к Torus9. Партии и результаты находятся
-в `runs/torus16/evaluations/<evaluation-id>/`. Страты стартов содержат
-2, 4, …, 16 случайных легальных ходов без пасов, цвета меняются в паре.
-
 ## CUDA Graphs для арены Torus9
 
 Для модели `ScratchGraphNet` 5CH с 16 блоками и шириной 128 центральный
@@ -1655,23 +1479,31 @@ confirmation split and short budget before running that second job.
 При асинхронном запуске графа часть времени GPU попадает в ожидание копирования
 на CPU, поэтому отдельный показатель `forward_ms` не отражает весь расчёт.
 
-## Sequential Arena selection
+## Выбор соперника в arenas
 
-The exclusive `arena_series` operator section runs registered checkpoints in order without training or self-play. Example:
+Для одного сравнения оставьте один элемент. Для следующего матча с победителем
+укажите `select_winner` в предыдущем и `reference: "previous_winner"` в следующем.
+Проверка заранее разрешает все checkpoint и проверяет всех возможных соперников.
 
 ```json
-{"schema":"gocube-operator-job-v1", "run_id":"arena-series-example",
- "arena_series":{"leader":"lineage/S122000", "challengers":["lineage/S118000","lineage/S114000","lineage/S104000"],
- "games":768, "mcts_simulations":64, "master_seed":2026092902,
- "tree_reuse":false, "execution":{"workers":16,"games_per_worker":12,
- "inference_batch_rows":64,"inference_batch_wait_ms":4}}}
+{"schema":"gocube-operator-job-v1", "run_id":"winner-example",
+ "arena":{"games":768,"mcts_simulations":64},
+ "arenas":[
+   {"id":"first","candidate":"lineage/S118000","reference":"lineage/S122000","select_winner":true},
+   {"id":"second","candidate":"lineage/S114000","reference":"previous_winner","select_winner":true}
+ ]}
 ```
 
-All selectors are resolved and SHA-verified before launch. Each challenger is the candidate against the current leader as reference; candidate replaces the leader only with more than half the points. A tie retains the reference. A complete VALID Arena with zero technical games and matching checkpoint identities is required before selection and the next Arena. The final `winner-N` workflow output contains the winner and the metrics of the final comparison. Each Arena uses the same seed and number of pairs, so it receives the same generated starting positions and color swaps. Each uses Golden, CUDA central inference, standard notifications, path resolver, and strict production checks. `execution` accepts workers (must be 16), games_per_worker, inference_batch_rows and inference_batch_wait_ms. Defaults are 8 contexts, cap 64 and wait 4 ms. Run the normal `job --check` and `job` commands; no other sections can accompany `arena_series`.
+При равенстве очков остаётся reference. Выбор требует VALID, полного числа
+игр, отсутствия технических исходов и совпадения идентификаторов. Результат
+сохраняется в `winner-<id>`. Для обычных матчей и матчей с выбором победителя
+доступен один объект `arenas[].execution` с полями `workers` (16, другое число только для `small_diagnostic`),
+`games_per_worker`, `inference_batch_rows`, `inference_batch_wait_ms`.
+Старая секция `arena_series` отклоняется. При переносе параметров используйте новый run_id.
 
-### Остановка между сравнениями arena_series
+### Мягкая остановка матча
 
-Для серии, запущенной с поддержкой этой команды, укажите исходные параметры и тот же каталог запусков.
+Для действующего матча передайте исходный JSON и тот же runs root.
 
 ```bash
 V2=gocube_golden.orchestrator_v2.production_entrypoint
@@ -1680,11 +1512,15 @@ V2=gocube_golden.orchestrator_v2.production_entrypoint
 ```
 
 Команда возвращает ответ сразу. При `stop_requested: true` контроллер доиграет
-`last_started`, проверит результат, сохранит `winner-N` и освободит блокировку.
+`last_started`, проверит результат, при необходимости сохранит `winner-<id>` и освободит блокировку.
 Повторный запрос безопасен. Если следующая арена уже начала выполняться, запрос
 относится к ней. При `last_arena: true` серия завершается обычным `COMPLETED`.
 Ошибки проверки результата сохраняют обычное поведение. Старые версии протокола
-эту команду не поддерживают.
+эту команду не поддерживают. Для встроенной Arena обучения, scratch или A/B
+остановка происходит после публикации результата. При продолжении вложенный
+шаг снова проверяет идентичность сохранённого результата и использует его повторно.
+Для встроенного матча статус SOFT_STOPPED относится к workflow. Для полного
+выключения дождитесь также освобождения контроллера.
 
 Дождитесь `state: SOFT_STOPPED` и `controller_active: false`. Для продолжения
 с первого незавершённого сравнения на той же ревизии выполните проверку и

@@ -13,9 +13,12 @@ JSON и передаёт исполнение существующим continuou
 [`arenas[].board_size`](ORCHESTRATOR_V2_LAUNCH_GUIDE.md#arena-на-больших-досках).
 [Пример трёх матчей](../../configs/operator/arena-torus-13-16-19-v1.json)
 оставляет обе исходные модели в Torus9. Размер периодической Arena задаёт
-`arena.board_size`. На больших досках по умолчанию используется Golden, коми 1,5.
+`arena.board_size`. На больших досках по умолчанию используется Golden-2, коми 1,5.
 
-Для [Golden-2](ORCHESTRATOR_V2_LAUNCH_GUIDE.md#golden-2-в-self-play-replay-и-arena)
+Старый Golden запрещён. MCTS и Golden-2 применяются по умолчанию.
+Для другого поддерживаемого судьи согласуйте изменение и задайте `override_reason`.
+Все сравнения задаются через [arenas](ORCHESTRATOR_V2_LAUNCH_GUIDE.md#выбор-соперника-в-arenas).
+Для явного указания [Golden-2](ORCHESTRATOR_V2_LAUNCH_GUIDE.md#golden-2-в-self-play-replay-и-arena)
 задайте `"referee": "golden-2"` в `self_play` обычного online job Torus9 5CH
 или в элементе `arenas` отдельного матча. Выбор в `self_play` распространяется
 на replay, периодическую и финальную Arena, включая режим `board_mix`.
@@ -391,7 +394,7 @@ self-play settings. See the launch guide for the full configuration and paths.
 | max_steps, max_passes | Хотя бы один положительный лимит. Первый целый. Используется меньший бюджет, число полных batches по лимиту проходов округляется вниз. |
 | validate_every, save_every | Положительные интервалы в optimizer steps. Дополнительные checkpoints на новом минимуме, смене LR, паузе, остановке, перед Arena и при завершении. |
 | schedule | Обязательный rates и опциональные warmup, stage_steps, patience, min_steps, min_delta, stop_on_plateau. |
-| arena | Опциональная финальная Arena. reference обязателен. games (по умолчанию 192, чётное ≥192), mcts_simulations (128), master_seed, tree_reuse, board_size и referee как у отдельной Arena. На больших досках доступны Golden и Golden-2. Для V5 с Golden-2 можно указать komi матча от 1,5 до 6,5 с шагом 1. every_steps добавляет промежуточные сравнения текущих весов. |
+| arena | Опциональная финальная Arena. reference обязателен. games (по умолчанию 192, чётное ≥192), mcts_simulations (128), master_seed, tree_reuse, board_size и referee как у отдельной Arena. На больших досках используется Golden-2. Для V5 с Golden-2 можно указать komi матча от 1,5 до 6,5 с шагом 1. every_steps добавляет промежуточные сравнения текущих весов. |
 
 В V3 для площади A берутся признаки `(sqrt(A) - 9) / 10` и
 `1 - 81.5 / (A + 0.5)`. Три линейные проекции без смещения добавляют
@@ -528,7 +531,7 @@ resume and whole-game exclusion interface. Example:
 При [проверенном разбиении](../diagnostics/torus9-m250-m313/README.md)
 на 2 439 756 тренировочных позиций и batch 128 бюджет составляет до 95 302
 обновлений с возможной досрочной остановкой. Лучший по validation снимок
-проходит Arena с M313 по Golden (768 партий, 64 симуляции).
+проходит Arena с M313 по Golden-2 (768 партий, 64 симуляции).
 
 Для переноса возьмите один и тот же `best_checkpoint` из `report.json` как
 исходный снимок для 13×13 и 19×19. Для каждого размера используйте свой

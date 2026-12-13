@@ -33,7 +33,7 @@
     "validate_every": 2000, "save_every": 5000,
     "arena": {
       "reference": "torus9-offline-scratch-16x128-m250-m313-v1/S92000",
-      "games": 768, "mcts_simulations": 64, "referee": "golden",
+      "games": 768, "mcts_simulations": 64, "referee": "golden-2",
       "master_seed": 2026121204, "tree_reuse": true
     }
   }

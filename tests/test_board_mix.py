@@ -78,7 +78,7 @@ def test_shared_parameters_and_gradients(tmp_path):
 def test_mixed_generation_and_reload(tmp_path, architecture, golden2):
     from gocube_golden.golden2 import referee_contract
     komi = {KOMI_ARCHITECTURE_ID: 3.5, MLV_ARCHITECTURE_ID: 6.5}.get(architecture, 1.5)
-    referee = referee_contract(komi) if golden2 else None
+    referee = referee_contract(komi)
     torch.set_num_threads(1)
     path = tmp_path / "S1.pt"
     scratch_parent(path, architecture)
@@ -97,7 +97,7 @@ def test_mixed_generation_and_reload(tmp_path, architecture, golden2):
                     mcts_simulations=1, batch_size=2, replay_generations=2)
     if golden2:
         job["self_play"].update(referee="golden-2", komi=komi)
-    cfg = operator_job._effective(base, settings, job["arena"], dict(job["self_play"], board_mix=weights), daoqi=True)
+    cfg = operator_job._effective(base, settings, job["arena"], dict(job["self_play"], board_mix=weights))
     assert cfg["self_play"].get("referee") == cfg["arena"].get("referee") == referee
     cfg["execution"].update(device="cpu", workers=1)
     root, resolved = ProductionLineage(tmp_path).prepare(
@@ -145,11 +145,11 @@ def test_mixed_generation_and_reload(tmp_path, architecture, golden2):
     plan = continued["workflow"]["steps"][0]["config"]
     assert f"|komi={komi}|" in plan["arena_profile"]
     assert plan["effective_config"]["replay"]["board_targets"] == mix.targets
-    assert ("referee=golden-2" in plan["arena_profile"]) == golden2 and plan["arena_profile"].startswith("torus9|")
+    assert "referee=golden-2" in plan["arena_profile"] and plan["arena_profile"].startswith("torus9|")
     if architecture in (KOMI_ARCHITECTURE_ID, MLV_ARCHITECTURE_ID):
         # Same optimizer, fresh training and validation data at the new komi.
         changed = dict(job["self_play"], komi=2.5, board_mix=weights)
-        new_cfg = operator_job._effective(operator_job._base_config(parent), settings, job["arena"], changed, daoqi=True)
+        new_cfg = operator_job._effective(operator_job._base_config(parent), settings, job["arena"], changed)
         new_cfg["execution"].update(device="cpu", workers=1)
         new_root, config = ProductionLineage(tmp_path).prepare(
             topology="torus9", lineage_id="changed", parent=parent, effective_config=EffectiveConfig.from_dict(new_cfg),
@@ -163,9 +163,9 @@ def test_mixed_generation_and_reload(tmp_path, architecture, golden2):
             assert [b["generation"] for b in saved[split]] == [3]
     base = operator_job._base_config(parent)
     with pytest.raises(ValueError, match="explicit mix"):
-        operator_job._effective(base, settings, job["arena"], daoqi=True)
+        operator_job._effective(base, settings, job["arena"])
     with pytest.raises(ValueError, match="fresh scratch"):
-        operator_job._effective(base, settings, job["arena"], {"board_mix": {"13": 1, "19": 1}}, daoqi=True)
+        operator_job._effective(base, settings, job["arena"], {"board_mix": {"13": 1, "19": 1}})
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -261,7 +261,7 @@ def test_single_board_v4_from_historical_scratch(tmp_path):
                                   "self_play": {"komi": 3.5, "referee": "golden-2"},
                                   "training": {"games_per_iteration": 2, "updates_per_iteration": 1,
                                                "mcts_simulations": 1, "batch_size": 2}})
-    cfg = operator_job._effective(base, job["training"], job["arena"], job["self_play"], daoqi=True)
+    cfg = operator_job._effective(base, job["training"], job["arena"], job["self_play"])
     cfg["execution"].update(device="cpu", workers=1)
     root, config = ProductionLineage(tmp_path).prepare(
         topology="torus9", lineage_id="single", parent=parent, effective_config=EffectiveConfig.from_dict(cfg),
@@ -277,4 +277,4 @@ def test_single_board_v4_from_historical_scratch(tmp_path):
     assert train["score"].tolist() == pytest.approx([-3.5 / 81.5, 3.5 / 81.5])
     base["compatibility"]["architecture_id"] = SIZE_ARCHITECTURE_ID
     with pytest.raises(ValueError, match="V4"):
-        operator_job._effective(base, job["training"], job["arena"], job["self_play"], daoqi=True)
+        operator_job._effective(base, job["training"], job["arena"], job["self_play"])

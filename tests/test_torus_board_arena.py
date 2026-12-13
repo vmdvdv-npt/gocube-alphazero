@@ -54,7 +54,7 @@ def match(size):
 
 
 @pytest.mark.parametrize("size,referee", [
-    (13, "golden"), (16, "golden"), (19, "golden"),
+    (13, "default"), (16, "default"), (19, "default"),
     (9, "golden-2"), (13, "golden-2"), (16, "golden-2"), (19, "golden-2"),
 ])
 def test_operator_to_cpu_worker_and_result(tmp_path, size, monkeypatch, referee):
@@ -82,6 +82,7 @@ def test_operator_to_cpu_worker_and_result(tmp_path, size, monkeypatch, referee)
         assert identity.scientific_contract["policy_size"] == size**2 + 1
         with pytest.raises(ValueError, match="startset"):
             replace(request, startset=get_topology_binding("torus9").arena_startset(master_seed=request.master_seed, games=2))
+    assert get_profile(request.profile).referee == "golden-2"
     assert identity.scientific_contract["tree_reuse"]
     assert identity.scientific_contract["simulations"] == 2
     assert identity.scientific_contract["watchdog"] == (1000 * size**2 + 80) // 81
@@ -198,8 +199,8 @@ def test_example_and_series_use_distinct_board_contracts(tmp_path):
     assert [r.evaluation_topology for r in requests] == ["torus13", "torus16", "torus19"]
     assert len({r.startset.fingerprint for r in requests}) == 3
     assert len({ArenaRunner._identity(r).fingerprint for r in requests}) == 3
-    raw = {"schema": job.SCHEMA, "run_id": "series", "arena_series": {
-        "leader": "a/M250", "challengers": ["b/M250"], "board_size": 16}}
+    raw = {"schema": job.SCHEMA, "run_id": "series", "arenas": [
+        {"id": "one", "reference": "a/M250", "candidate": "b/M250", "select_winner": True, "board_size": 16}]}
     step = job.compile_job(raw, resolver=resolver)["workflow"]["steps"][0]
     assert step["config"]["profile"].startswith("torus16|")
 
@@ -212,12 +213,12 @@ def test_periodic_and_final_boards_are_independent(tmp_path):
     assert job.parse_job({**raw, "final_arena": {"reference": "b/M1"}})["final_arena"]["board_size"] == 19
     node = synthetic_node(tmp_path, "a")
     arena = parsed["arena"]
-    profile = job._arena_profile(arena, daoqi=True)
+    profile = job._arena_profile(arena)
     cfg = ContinuousTrainingConfig(parent_checkpoint=node.ref, lineage_id="train",
         effective_config=config(TORUS9), generations=1, arena_cadence=1, arena_profile=profile,
         arena_config=job._arena_execution(arena))
     assert cfg.arena_startset.id == "torus19-evaluation-starts-v2"
-    assert get_profile(cfg.arena_profile).referee == "golden"
+    assert get_profile(cfg.arena_profile).referee == "golden-2"
     with pytest.raises(ValueError, match="board_size"):
         job.parse_job({**raw, "self_play": {"rules": "mixed"}})
 
@@ -240,5 +241,5 @@ def test_invalid_operator_komi(komi):
     with pytest.raises(ValueError, match="komi"):
         job.parse_job(raw)
     raw["arenas"][0].update(komi=3.5, referee="golden")
-    with pytest.raises(ValueError, match="komi"):
+    with pytest.raises(ValueError, match="GOLDEN"):
         job.parse_job(raw)

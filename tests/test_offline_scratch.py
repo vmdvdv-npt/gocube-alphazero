@@ -324,7 +324,7 @@ def test_supervised_pair_mixed_architecture_cpu(fixture, tmp_path, monkeypatch):
     candidate = resolver.checkpoint(store.last)
     reference = resolver.checkpoint(plan["reference"])
     item = dict(plan["offline_scratch"]["arena"], games=2, mcts_simulations=1, id="pair")
-    config = _arena_step(raw, item, candidate, reference, None, daoqi=False, execution_commit=None)["config"]
+    config = _arena_step(raw, item, candidate, reference, None, execution_commit=None)["config"]
     config["arena_config"].update(workers=1, games_per_worker=1, device="cpu",
                                   inference_batch_rows=1, strict_production=False)
     request = production_entrypoint._standalone_arena_request(config, resolver)
@@ -440,10 +440,7 @@ def test_validation_winner_to_three_boards(fixture, version, architecture):
     effective = EffectiveConfig.from_dict(config["effective_config"])
     assert effective.compatibility["architecture_id"] == architecture
     assert effective.extensions["scratch_parent"] == output["checkpoint"]
-    if version == "v4":
-        assert "validation_buckets" not in effective.extensions
-    else:
-        assert not effective.extensions["validation_buckets"]
+    assert "validation_buckets" not in effective.extensions
     mix = board_mix(effective)
     assert mix.games == mix.updates == {"9": 32, "13": 48, "19": 80}
     assert not (root.parent / online["run_id"]).exists()
@@ -493,7 +490,7 @@ def test_size_conditioning_from_registered_random_initialization(fixture):
     for label in ("S0", result["checkpoint"]["checkpoint_id"]):
         effective = compiled(dict(job, parent="scratch/" + label), resolver)["effective_config"]
         assert effective["compatibility"]["architecture_id"] == SIZE_ARCHITECTURE_ID
-        assert effective["extensions"]["validation_buckets"] == []
+        assert "validation_buckets" not in effective["extensions"]
         assert set(effective["replay"]["board_targets"]) == set(BOARDS)
     source = root / "checkpoints/S0.pt"
     args = dict(seed=cfg["training_seed"], learning_rate=.001, batch_size=2, allow_size_s0=True)

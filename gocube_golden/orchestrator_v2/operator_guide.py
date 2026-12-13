@@ -12,6 +12,9 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 # Changes to these launch/mode interfaces require reviewing the guide and
 # updating its contract marker. This is checked by CI and before job launch.
 INTERFACE_PATHS = (
+    "gocube_golden/orchestrator_v2/game_policy.py",
+    "gocube_golden/arena_contract.py",
+    "gocube_golden/search.py",
     "gocube_golden/orchestrator_v2/board_mix.py",
     "gocube_golden/orchestrator_v2/scratch_job.py",
     "gocube_golden/orchestrator_v2/adaptation.py",

@@ -456,6 +456,14 @@ def test_arena_does_not_report_completion_on_engine_failure(tmp_path, monkeypatc
     assert "ARENA COMPLETED" not in sent[0][1]
 
 
+def test_production_arena_rejects_legacy_golden(tmp_path):
+    from gocube_golden.orchestrator_v2.execution_permit import _test_authority
+
+    request = replace(_request(tmp_path), profile="torus9|5ch")
+    with _test_authority(), pytest.raises(ValueError, match="УСТАРЕВШИЙ GOLDEN"):
+        ArenaRunner().run(request)
+
+
 def test_production_arena_path_emits_completion(tmp_path, monkeypatch):
     from gocube_golden.orchestrator_v2.execution_permit import _test_authority
 
@@ -468,7 +476,7 @@ def test_production_arena_path_emits_completion(tmp_path, monkeypatch):
     def production_summary(*, request, output, engine_kwargs):
         return _fake_engine(**engine_kwargs), SimpleNamespace(commit="executed-commit")
     monkeypatch.setattr(runner, "_production_summary", production_summary)
-    request = replace(_request(tmp_path), execution_code_commit="test-commit")
+    request = replace(_request(tmp_path), profile="torus9|5ch|referee=golden-2", execution_code_commit="test-commit")
     with _test_authority():
         result = runner.run(request)
     assert result.execution_code_commit == "executed-commit"
@@ -550,3 +558,41 @@ def test_incomplete_output_preserves_invalid_intent_without_child(tmp_path, monk
     with pytest.raises(RuntimeError, match="intent is malformed"):
         runner.run(request)
     assert intent_path.read_text() == intent
+
+
+@pytest.mark.parametrize("action", ["continuous_training", "experiment"])
+def test_nested_arena_stop_reuses_committed_result(tmp_path, action):
+    from gocube_golden.orchestrator_v2 import operator_job
+    from gocube_golden.orchestrator_v2.operator_pause import arena_control
+    from gocube_golden.orchestrator_v2.workflow import WorkflowRunner, WorkflowSpec
+
+    payload = {"schema": operator_job.SCHEMA, "run_id": "nested", "parent": "source/M1"}
+    plan = {"workflow_id": "nested", "topology": "torus9",
+            "steps": [{"step_id": "owner", "action": action, "config": {}}]}
+    base = tmp_path / "torus9" / "orchestration"
+    registration = base / "jobs" / "nested"
+    registration.mkdir(parents=True)
+    (registration / "parameters.json").write_text(json.dumps(operator_job.parse_job(payload)))
+    (registration / "resolved.json").write_text(json.dumps({"workflow": plan}))
+    calls = []
+
+    def engine(**kwargs):
+        calls.append("engine")
+        assert arena_control(payload, tmp_path, request_stop=True)["stop_requested"]
+        return _fake_engine(**kwargs)
+
+    runner = ArenaRunner(engine=engine, runs_root=tmp_path)
+    request = replace(_request(tmp_path), profile="torus9|5ch|referee=golden-2")
+
+    def owner(**kwargs):
+        result = runner.run(request)
+        calls.append("after")
+        return {"evaluation_id": result.evaluation_id}
+
+    workflow = WorkflowRunner(WorkflowSpec.from_dict(plan), root=base / "workflows" / "nested",
+                              handlers={action: owner})
+    assert workflow.run()["state"] == "SOFT_STOPPED"
+    assert calls == ["engine"]
+    assert workflow.run()["state"] == "COMPLETED"
+    assert calls == ["engine", "after"]
+    assert arena_control(payload, tmp_path)["completed_comparisons"] == 1
