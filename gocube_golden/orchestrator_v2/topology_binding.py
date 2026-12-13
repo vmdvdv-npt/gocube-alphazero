@@ -79,7 +79,7 @@ def _torus_profile_id(config: EffectiveConfig) -> str:
 
 
 def torus_profile(*, size, komi, simulations, five_channel, referee, reuse=False,
-                  cpuct=1.25, fpu=0.0, watchdog=None, wdl_only=False):
+                  cpuct=1.25, fpu=0.0, watchdog=None, wdl_only=False, backends=None):
     """Serialize one Torus Arena contract, including the referee used for search."""
     if type(reuse) is not bool:
         raise ValueError("arena.tree_reuse must be a boolean")
@@ -92,6 +92,7 @@ def torus_profile(*, size, komi, simulations, five_channel, referee, reuse=False
         + ("|tree_reuse=true" if reuse else "")
         + (f"|referee={referee}" if referee and referee != "golden" else "")
         + ("|utility=wdl" if wdl_only else "")
+        + ("|backends=" + ",".join(backends[role] for role in ("candidate", "reference")) if backends else "")
     )
 
 

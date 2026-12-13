@@ -11,7 +11,7 @@ import math
 import time
 from typing import Any, Mapping, MutableMapping, Sequence
 
-from . import golden2
+from . import golden2, gns
 from .neural import model_hash
 from .execution_reference import (
     assess_legion_torus9_selfplay_execution,
@@ -72,6 +72,7 @@ class Torus9SelfPlayWorkerContext:
     referee: dict[str, object] | None = None
     daoqi_oracle: str | None = field(default=None, compare=False)
     board: BoardSpec = TORUS9
+    search_backend: str = gns.PYTHON
 
 
 def _write_torus9_shared_observation(payload: object, destination: Any) -> None:
@@ -95,7 +96,7 @@ def _decode_torus9_shared_output(policy: Any, wdl: Any, *, board: BoardSpec = TO
 class _Torus9CooperativeGame:
     """One Torus9 game stepped between neural evaluations.
 
-    The session is the canonical Golden PUCT implementation.  This object
+    The selected search session owns traversal and backup.  This object
     only turns its evaluation suspension points into the generic execution
     engine's ``InferenceNeed`` messages and keeps the existing record logic.
     """
@@ -120,21 +121,27 @@ class _Torus9CooperativeGame:
         self.technical: str | None = None
         self.error: str | None = None
         self._session: SequentialPUCTSession | None = None
-        self._tree = SearchTree(context.contract.tree_reuse)
+        tree = gns.NativeTree if context.search_backend == gns.BACKEND else SearchTree
+        self._tree = tree(context.contract.tree_reuse)
         self._root_noise: _t9.Torus9RootNoiseEvaluator | None = None
         self._nn_evaluations = 0
         self._search_mode = 'fixed'
         self._search_simulations = context.contract.simulations
 
     def _finish(self) -> _t9.Torus9SelfPlayGameRecord:
+        fingerprint = self.context.contract.fingerprint
+        if self.context.referee is not None or self.context.search_backend == gns.BACKEND:
+            contract = {"search": fingerprint, "referee": self.context.referee}
+            if self.context.search_backend == gns.BACKEND:
+                contract["backend"] = gns.semantics(self.context.contract.tree_reuse)
+            fingerprint = sha256_fingerprint(contract)
         record = _t9.Torus9SelfPlayGameRecord(
             run_id=self.context.run_id,
             game_id=self.game_id,
             profile_id=self.context.profile_id,
             profile_fingerprint=self.context.profile_fingerprint,
             selfplay_contract_id=self.context.contract.contract_id,
-            selfplay_contract_fingerprint=self.context.contract.fingerprint if self.context.referee is None else
-                sha256_fingerprint({"search": self.context.contract.fingerprint, "referee": self.context.referee}),
+            selfplay_contract_fingerprint=fingerprint,
             model_checkpoint_label=self.context.model_checkpoint_label,
             model_hash=self.context.expected_model_hash,
             checkpoint_artifact_hash=self.context.checkpoint_artifact_hash,
@@ -169,7 +176,8 @@ class _Torus9CooperativeGame:
             seed=derive_seed(search_seed, "dirichlet"),
             alpha=self.context.contract.dirichlet_alpha,
         ) if self._search_mode != 'cheap' else None
-        self._session = SequentialPUCTSession(
+        session = gns.NativeSession if self.context.search_backend == gns.BACKEND else SequentialPUCTSession
+        self._session = session(
             self.state,
             replace(self.context.contract.settings, simulations=self._search_simulations),
             adapter=self._adapter(),

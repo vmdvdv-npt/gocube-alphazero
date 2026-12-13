@@ -567,6 +567,11 @@ def validate_config(config):
     if int(config.replay['generations']) <= 0:
         raise ValueError('Replay window must be positive')
     caps = resolve_search_mode(config.self_play)
+    if 'search_backend' in config.self_play:
+        from . import gns
+        if (config.self_play['search_backend'] not in (gns.PYTHON, gns.BACKEND)
+                or (config.self_play.get('referee') or {}).get('id') != 'golden-2'):
+            raise ValueError("Invalid self-play backend or referee")
     if type(config.self_play.get('tree_reuse', False)) is not bool:
         raise ValueError('self_play.tree_reuse must be a boolean')
     if caps is None:
@@ -878,6 +883,7 @@ def run_generation(resolved):
                     pause_signal=pause_signal, snapshot_factory=shard_snapshot, recovering=recovering, offset=offset,
                     workers=int(cfg.execution['workers']), simulations=caps.full_simulations if caps else int(cfg.self_play['mcts_simulations']),
                     **({'search_mode': 'pcr', 'pcr': dict(cfg.self_play['pcr'])} if caps else {}),
+                    **({'search_backend': cfg.self_play['search_backend']} if 'search_backend' in cfg.self_play else {}),
                     **({'tree_reuse': True} if cfg.self_play.get('tree_reuse', False) else {}),
                     **referee_options,
                     **({'board_model': actor} if mix else {}),

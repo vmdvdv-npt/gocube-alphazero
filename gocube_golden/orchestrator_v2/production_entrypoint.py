@@ -370,6 +370,7 @@ def _torus_profile_with_search(profile: str, search: Mapping[str, object]) -> st
         five_channel=getattr(parsed, "observation_shape", (6,))[0] == 5,
         reuse=search.get("tree_reuse", getattr(parsed, "tree_reuse", False)),
         referee=parsed.referee, wdl_only=getattr(parsed, "wdl_only", False),
+        backends=getattr(parsed, "search_backends", None),
     )
 
 
@@ -1264,7 +1265,7 @@ def _require_committed_job_code() -> None:
     from .operator_guide import GUIDE_PATH
 
     dirty = subprocess.run(
-        ["git", "status", "--porcelain", "--untracked-files=all", "--", "gocube_golden", "tools", "selfplay_engine.py", GUIDE_PATH],
+        ["git", "status", "--porcelain", "--untracked-files=all", "--", "gocube_golden", "native/gns", "tools", "selfplay_engine.py", GUIDE_PATH],
         cwd=_repo_root(), check=True, capture_output=True, text=True,
     ).stdout.strip()
     if dirty:
@@ -1294,6 +1295,8 @@ def launch_operator_job(payload: Mapping[str, object], *, runs_root: str | Path 
     pin = str(load_v2_config(pin_path)["commit"]) if pin_path.is_file() else None
     resolved = compile_job(payload, runs_root=root, execution_commit=pin)
     policy = resolved["execution_policy"]
+    if policy["experimental_gns"]:
+        print("ЭКСПЕРИМЕНТАЛЬНЫЙ GNS: " + json.dumps(policy, ensure_ascii=False), file=sys.stderr)
     if policy["referee_overrides"]:
         print("ОТКЛОНЕНИЕ ОТ GOLDEN-2: " + json.dumps(policy, ensure_ascii=False), file=sys.stderr)
     configured = load_config() is not None

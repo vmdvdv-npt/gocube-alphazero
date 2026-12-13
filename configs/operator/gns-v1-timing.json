@@ -1,0 +1,96 @@
+{
+  "schema": "gocube-operator-job-v1",
+  "run_id": "gns-v1-s114000-timing-20261213-golden2",
+  "override_reason": "Compare experimental GNS v1 with the Python MCTS baseline at equal simulations on S114000",
+  "topology": "torus9",
+  "arenas": [
+    {
+      "id": "timing-9",
+      "candidate": "torus9-v5-16x128-mlv-m250-m313-v1/S114000",
+      "reference": "torus9-v5-16x128-mlv-m250-m313-v1/S114000",
+      "games": 16,
+      "mcts_simulations": 16,
+      "master_seed": 2026121301,
+      "referee": "golden-2",
+      "tree_reuse": true,
+      "search_backends": {
+        "candidate": "daoqi-native-v1",
+        "reference": "golden-python"
+      },
+      "execution": {
+        "workers": 4,
+        "games_per_worker": 4,
+        "inference_batch_rows": 64,
+        "inference_batch_wait_ms": 4
+      },
+      "board_size": 9,
+      "small_diagnostic": true
+    },
+    {
+      "id": "timing-13",
+      "candidate": "torus9-v5-16x128-mlv-m250-m313-v1/S114000",
+      "reference": "torus9-v5-16x128-mlv-m250-m313-v1/S114000",
+      "games": 16,
+      "mcts_simulations": 16,
+      "master_seed": 2026121301,
+      "referee": "golden-2",
+      "tree_reuse": true,
+      "search_backends": {
+        "candidate": "daoqi-native-v1",
+        "reference": "golden-python"
+      },
+      "execution": {
+        "workers": 4,
+        "games_per_worker": 4,
+        "inference_batch_rows": 64,
+        "inference_batch_wait_ms": 4
+      },
+      "board_size": 13,
+      "small_diagnostic": true
+    },
+    {
+      "id": "timing-16",
+      "candidate": "torus9-v5-16x128-mlv-m250-m313-v1/S114000",
+      "reference": "torus9-v5-16x128-mlv-m250-m313-v1/S114000",
+      "games": 16,
+      "mcts_simulations": 16,
+      "master_seed": 2026121301,
+      "referee": "golden-2",
+      "tree_reuse": true,
+      "search_backends": {
+        "candidate": "daoqi-native-v1",
+        "reference": "golden-python"
+      },
+      "execution": {
+        "workers": 4,
+        "games_per_worker": 4,
+        "inference_batch_rows": 64,
+        "inference_batch_wait_ms": 4
+      },
+      "board_size": 16,
+      "small_diagnostic": true
+    },
+    {
+      "id": "timing-19",
+      "candidate": "torus9-v5-16x128-mlv-m250-m313-v1/S114000",
+      "reference": "torus9-v5-16x128-mlv-m250-m313-v1/S114000",
+      "games": 16,
+      "mcts_simulations": 16,
+      "master_seed": 2026121301,
+      "referee": "golden-2",
+      "tree_reuse": true,
+      "search_backends": {
+        "candidate": "daoqi-native-v1",
+        "reference": "golden-python"
+      },
+      "execution": {
+        "workers": 4,
+        "games_per_worker": 4,
+        "inference_batch_rows": 64,
+        "inference_batch_wait_ms": 4
+      },
+      "board_size": 19,
+      "small_diagnostic": true
+    }
+  ]
+}

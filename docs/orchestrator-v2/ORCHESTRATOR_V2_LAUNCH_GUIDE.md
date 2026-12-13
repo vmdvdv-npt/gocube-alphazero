@@ -17,7 +17,7 @@ job**, проверьте реальные артефакты и выполни�
 
 **УСТАРЕВШИЙ GOLDEN ЗАПРЕЩЁН.** Для новых игр Torus 5CH действуют Golden-2 и
 MCTS (последовательный PUCT). Строка `golden-sequential-puct-v1` обозначает
-реализацию поиска, судья задаётся отдельно. GNS пока не включён. В `job --check`
+реализацию поиска, судья задаётся отдельно. GNS доступен только по явному запросу. В `job --check`
 проверьте `execution_policy`, профили матчей и effective config. При смене
 реализации поиска запуск блокируется до пересмотра политики.
 
@@ -1251,7 +1251,7 @@ Policy Surprise weight. This provenance does not change either sampler or Adam.
 маркера ломают contract test и блокируют новый запуск. Старые job продолжают
 исполняться на своём прежнем commit; новую инструкцию читайте вместе с этим pin.
 
-<!-- reviewed-interface-sha256: 26449bf1f1551e4e9ce11e23ecd34b76c312f6e753503de953975c36f3e4aea1 -->
+<!-- reviewed-interface-sha256: 58143fcd5b32173d304d4075df65eba10634d75800af0e850ee4171ff03cf7eb -->
 
 ## B64 bounded performance audit
 
@@ -1530,3 +1530,30 @@ V2=gocube_golden.orchestrator_v2.production_entrypoint
 .venv/bin/python -m "$V2" job "$PARAMETERS" --runs-root "$RUNS_ROOT" --check
 .venv/bin/python -m "$V2" resume "$PARAMETERS" --runs-root "$RUNS_ROOT"
 ```
+
+## GoCube Native Search v1
+
+Сначала соберите [ядро GNS](../gns-v1.md) из исполняемой ревизии через
+`tools/daoqi/install.sh --source-only` и `python -m gocube_golden.gns_build`.
+В `arenas[]` для двух 5CH checkpoint задайте `referee=golden-2` (по умолчанию)
+и объект `search_backends` с обоими ключами `candidate` и `reference`.
+Каждый принимает `golden-python` или `daoqi-native-v1`. Разрешён один checkpoint
+с обеих сторон. Поле `execution` задаёт workers, games_per_worker,
+inference_batch_rows и inference_batch_wait_ms. Для Torus9 можно закрепить пул
+`frozen_startset` через pairs и fingerprint всего упорядоченного списка стартов.
+Короткая арена использует начало проверенного пула. Значения cpuct и fpu профиля
+относятся к Python. Параметры GNS фиксированы в версии алгоритма.
+
+В online 5CH с `self_play.referee=golden-2` можно указать
+`self_play.search_backend=daoqi-native-v1`. Без явного выбора действует
+`golden-python`. Для GNS требуется отдельное решение оператора и причина в `override_reason`. Проверка и запуск показывают оба backend и причину.
+
+Для серии S114000 проверьте `configs/operator/gns-v1-s114000.json` через
+`production_entrypoint job FILE --runs-root ROOT --check`, сверьте SHA обоих
+участников и параметры, затем запустите ту же команду без `--check` на свободной
+GPU. После серии отдельно проверьте и запустите `configs/operator/gns-v1-timing.json`.
+Сохраняются штатные уведомления и отдельные evaluation ID.
+
+Для технических арен V5 разрешена также доска 16×16. Broker строит представление
+для инференса из исходного Torus9, заново вычисляя геометрию и сетку разностей
+площади. Набор размеров для обучения V5 остаётся 9, 13 и 19.

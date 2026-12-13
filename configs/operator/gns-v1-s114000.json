@@ -1,0 +1,80 @@
+{
+  "schema": "gocube-operator-job-v1",
+  "run_id": "gns-v1-s114000-ab-20261213-golden2",
+  "override_reason": "Compare experimental GNS v1 with the Python MCTS baseline at equal simulations on S114000",
+  "topology": "torus9",
+  "arenas": [
+    {
+      "id": "ab-64",
+      "candidate": "torus9-v5-16x128-mlv-m250-m313-v1/S114000",
+      "reference": "torus9-v5-16x128-mlv-m250-m313-v1/S114000",
+      "games": 192,
+      "mcts_simulations": 64,
+      "master_seed": 2026121301,
+      "referee": "golden-2",
+      "tree_reuse": false,
+      "search_backends": {
+        "candidate": "daoqi-native-v1",
+        "reference": "golden-python"
+      },
+      "frozen_startset": {
+        "pairs": 96,
+        "fingerprint": "sha256:9bd867ca3684bcf4cf712da13438a7a2bd0c37e4d15b3119e478515a1424168c"
+      },
+      "execution": {
+        "workers": 16,
+        "games_per_worker": 12,
+        "inference_batch_rows": 64,
+        "inference_batch_wait_ms": 4
+      }
+    },
+    {
+      "id": "ab-400",
+      "candidate": "torus9-v5-16x128-mlv-m250-m313-v1/S114000",
+      "reference": "torus9-v5-16x128-mlv-m250-m313-v1/S114000",
+      "games": 192,
+      "mcts_simulations": 400,
+      "master_seed": 2026121301,
+      "referee": "golden-2",
+      "tree_reuse": false,
+      "search_backends": {
+        "candidate": "daoqi-native-v1",
+        "reference": "golden-python"
+      },
+      "frozen_startset": {
+        "pairs": 96,
+        "fingerprint": "sha256:9bd867ca3684bcf4cf712da13438a7a2bd0c37e4d15b3119e478515a1424168c"
+      },
+      "execution": {
+        "workers": 16,
+        "games_per_worker": 12,
+        "inference_batch_rows": 64,
+        "inference_batch_wait_ms": 4
+      }
+    },
+    {
+      "id": "ab-1000",
+      "candidate": "torus9-v5-16x128-mlv-m250-m313-v1/S114000",
+      "reference": "torus9-v5-16x128-mlv-m250-m313-v1/S114000",
+      "games": 100,
+      "mcts_simulations": 1000,
+      "master_seed": 2026121301,
+      "referee": "golden-2",
+      "tree_reuse": false,
+      "search_backends": {
+        "candidate": "daoqi-native-v1",
+        "reference": "golden-python"
+      },
+      "frozen_startset": {
+        "pairs": 96,
+        "fingerprint": "sha256:9bd867ca3684bcf4cf712da13438a7a2bd0c37e4d15b3119e478515a1424168c"
+      },
+      "execution": {
+        "workers": 16,
+        "games_per_worker": 6,
+        "inference_batch_rows": 64,
+        "inference_batch_wait_ms": 4
+      }
+    }
+  ]
+}

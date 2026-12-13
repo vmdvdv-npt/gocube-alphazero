@@ -161,7 +161,7 @@ def _arena_runs(value, *, defaults):
     normalized = []
     names = set()
     allowed = {"id", "candidate", "reference", "select_winner", "games", "mcts_simulations", "master_seed",
-               "tree_reuse", "referee", "komi", "utility", "external_player", "execution", "startset", "small_diagnostic", "board_size"}
+               "tree_reuse", "referee", "komi", "utility", "search_backends", "frozen_startset", "external_player", "execution", "startset", "small_diagnostic", "board_size"}
     for index, raw_item in enumerate(value):
         item = _object(raw_item, allowed, f"arenas[{index}]")
         arena_id = _name(item.get("id"), f"arenas[{index}].id")
@@ -170,6 +170,20 @@ def _arena_runs(value, *, defaults):
         names.add(arena_id)
         candidate = _selector(item.get("candidate"), f"arenas[{index}].candidate")
         external = item.get("external_player")
+        referee = require_current_referee(item.get("referee", "daoqi" if external is not None else golden2.ID))
+        backends = item.get("search_backends")
+        if "search_backends" in item:
+            from .. import gns
+            backends = _object(backends, {"candidate", "reference"}, "search_backends")
+            if (len(backends) != 2 or any(v not in (gns.BACKEND, gns.PYTHON) for v in backends.values())
+                    or external is not None or referee != golden2.ID):
+                raise ValueError("search_backends requires candidate and reference with Golden-2")
+        if "frozen_startset" in item:
+            frozen = _object(item["frozen_startset"], {"pairs", "fingerprint"}, "frozen_startset")
+            if (not backends or item.get("board_size", defaults.get("board_size", 9)) != 9
+                    or not re.fullmatch("sha256:[0-9a-f]{64}", str(frozen.get("fingerprint")))):
+                raise ValueError("frozen_startset requires Torus9 backend comparison and fingerprint")
+            _integer(frozen.get("pairs"), "frozen_startset.pairs")
         select = item.get("select_winner", False)
         if type(select) is not bool or (select and external is not None):
             raise ValueError("select_winner requires a boolean and two checkpoints")
@@ -210,7 +224,6 @@ def _arena_runs(value, *, defaults):
             minimum=0,
         )
         reuse = _tree_reuse(item.get("tree_reuse", defaults.get("tree_reuse", False)), f"arenas[{index}].tree_reuse")
-        referee = require_current_referee(item.get("referee", "daoqi" if external is not None else golden2.ID))
         size = _board_size(item.get("board_size", defaults.get("board_size", 9)))
         if external is not None and ("board_size" in item or "board_size" in defaults):
             raise ValueError("External Daoqi uses external_player settings, not Arena board_size")
@@ -228,6 +241,8 @@ def _arena_runs(value, *, defaults):
                 **({"komi": _golden2_komi(item["komi"], referee)} if "komi" in item else {}),
                 **({"board_size": size} if "board_size" in item or "board_size" in defaults else {}),
                 "candidate": candidate,
+                **({"frozen_startset": frozen} if "frozen_startset" in item else {}),
+                **({"search_backends": backends} if backends else {}),
                 **({"reference": reference} if external is None else {
                     "external_player": player.to_dict(),
                     "execution": _execution_settings(item.get("execution", {})),
@@ -253,7 +268,7 @@ def parse_job(value):
     raw = dict(value)
     reason = raw.pop("override_reason")
     if not isinstance(reason, str) or not reason.strip():
-        raise ValueError("override_reason must explain the change in referee")
+        raise ValueError("override_reason must explain the change in referee or search")
     return {**_parse_job(raw), "override_reason": reason.strip()}
 
 
@@ -273,9 +288,20 @@ def execution_policy(job):
     scratch = job.get("offline_scratch", {}).get("arena", {})
     if scratch.get("referee", golden2.ID) != golden2.ID:
         choices["offline_scratch.arena"] = scratch["referee"]
+    from .. import gns
+    backends = {item["id"]: item["search_backends"] for item in job.get("arenas", [])
+                if "search_backends" in item}
+    self_play = job.get("self_play", {}).get("search_backend", gns.PYTHON)
+    native = self_play == gns.BACKEND or any(gns.BACKEND in pair.values() for pair in backends.values())
+    if native and not job.get("override_reason"):
+        raise ValueError("ЭКСПЕРИМЕНТАЛЬНЫЙ GNS. Укажите причину в override_reason.")
     if choices and not job.get("override_reason"):
         raise ValueError(f"ОТКЛОНЕНИЕ ОТ GOLDEN-2: {choices}. Укажите причину в override_reason.")
+    if native:
+        from ..gns_build import load
+        load()
     return {"referee_default": golden2.ID, "search": "MCTS", "implementation": implementation,
+            "self_play_backend": self_play, "arena_backends": backends, "experimental_gns": native,
             "referee_overrides": choices, "override_reason": job.get("override_reason")}
 
 
@@ -316,8 +342,13 @@ def _parse_job(value):
 
     self_play = None
     if 'self_play' in raw:
-        self_play = _object(raw['self_play'], {'search_mode', 'pcr', 'master_seed', 'tree_reuse', 'rules', 'board_mix', 'referee', 'komi'}, 'self_play')
+        self_play = _object(raw['self_play'], {'search_mode', 'pcr', 'master_seed', 'tree_reuse', 'search_backend', 'rules', 'board_mix', 'referee', 'komi'}, 'self_play')
         require_current_referee(self_play.get('referee', golden2.ID))
+        if 'search_backend' in self_play:
+            from .. import gns
+            if self_play['search_backend'] not in (gns.PYTHON, gns.BACKEND) or 'rules' in self_play:
+                raise ValueError('Explicit self_play.search_backend requires golden-2')
+            self_play.setdefault('referee', golden2.ID)
         if 'komi' in self_play:
             self_play['komi'] = _golden2_komi(self_play['komi'], self_play.get('referee', golden2.ID))
         if 'rules' in self_play and self_play['rules'] not in MODES:
@@ -860,12 +891,12 @@ def _arena_profile(arena, *, rules=None):
 
     return torus_profile(size=size, komi=arena.get("komi", 1.5), simulations=arena["mcts_simulations"],
                          five_channel=rules not in MODES, reuse=arena.get("tree_reuse", False),
-                         referee=rules, wdl_only=arena.get("utility") == "wdl")
+                         referee=rules, wdl_only=arena.get("utility") == "wdl", backends=arena.get("search_backends"))
 
 
 def _validate_arena_player(player, item):
     if player.effective_config.config.compatibility.get("architecture_id") == MLV_ARCHITECTURE_ID:
-        multi_value.check_condition(item.get("board_size", 9), item.get("komi", 1.5))
+        multi_value.check_condition(item.get("board_size", 9), item.get("komi", 1.5), inference_only=True)
         if item.get("referee") in MODES:
             raise ValueError("V5 requires an area-scoring 5CH Arena")
 
@@ -895,6 +926,14 @@ def _arena_step(job, item, candidate, reference, previous, *, execution_commit):
         },
     }
     config["arena_config"].update(item.get("execution", {}))
+    if "search_backends" in item:
+        config["workload"]["search_backends"] = item["search_backends"]
+        for role in ("candidate", "reference"):
+            config[role + "_label"] += "-" + item["search_backends"][role]
+    if "frozen_startset" in item:
+        from tools.arena_profiles.torus9 import frozen_prefix
+        frozen_prefix(item["frozen_startset"], item["master_seed"], item["games"] // 2, item.get("komi", 1.5))
+        config["workload"]["frozen_startset"] = item["frozen_startset"]
     config["execution_code_commit"] = execution_commit or resolve_execution_commit(Path(__file__).resolve().parents[2], "HEAD")
     return {
         "step_id": step_id,

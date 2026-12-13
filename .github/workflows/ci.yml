@@ -42,6 +42,11 @@ jobs:
             tools/arena_engine.py \
             tools/arena_profiles
 
+      - name: Build pinned GoCube Native Search (CPU)
+        run: |
+          tools/daoqi/install.sh --source-only
+          python -m gocube_golden.gns_build
+
       - name: Run Golden regression suite
         run: python -m pytest -q -m "not katago_reference"
 
