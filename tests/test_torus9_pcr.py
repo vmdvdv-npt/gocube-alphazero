@@ -198,7 +198,7 @@ def test_operator_config_identity_and_workflow_resume(tmp_path, monkeypatch):
         assert result['state'] == 'COMPLETED'
     assert len(calls) == 1 and calls[0]['pcr']['full_probability'] == .25
     # Omitting the mode in a new job must use fixed even after a PCR parent.
-    fixed = job._effective(cfg.to_dict(),normalized['training'],normalized['arena'],daoqi=True)
+    fixed = job._effective(cfg.to_dict(),normalized['training'],normalized['arena'])
     assert resolve_search_mode(fixed['self_play']) is None
     assert fixed['self_play']['referee'] == cfg.self_play['referee']
 

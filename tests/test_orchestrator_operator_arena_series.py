@@ -15,10 +15,12 @@ def node(name, i):
 
 
 def params():
-    return {"schema": job.SCHEMA, "run_id": "series", "arena_series": {
-        "leader": "lineage/S4", "challengers": ["lineage/S3", "lineage/S2", "lineage/S1"],
-        "games": 768, "mcts_simulations": 64, "master_seed": 123,
-        "execution": {"workers": 16, "games_per_worker": 12, "inference_batch_rows": 64, "inference_batch_wait_ms": 4}}}
+    return {"schema": job.SCHEMA, "run_id": "series", "arenas": [
+        {"id": str(i), "candidate": f"lineage/S{4-i}", "select_winner": True,
+         "reference": "previous_winner" if i > 1 else "lineage/S4",
+         "games": 768, "mcts_simulations": 64, "master_seed": 123,
+         "execution": {"workers": 16, "games_per_worker": 12, "inference_batch_rows": 64, "inference_batch_wait_ms": 4}}
+        for i in range(1, 4)]}
 
 
 def test_series_compiles_pinned_conditional_arenas(monkeypatch):
@@ -34,10 +36,10 @@ def test_series_compiles_pinned_conditional_arenas(monkeypatch):
         assert cfg["arena_config"]["inference_batch_wait_ms"] == 4
         assert cfg["arena_config"]["strict_production"] is True
         assert cfg["master_seed"] == 123
-        assert "referee=daoqi" not in cfg["profile"]
+        assert "referee=golden-2" in cfg["profile"]
     assert job.parse_job(job.parse_job(params())) == job.parse_job(params())
     with pytest.raises(ValueError):
-        job.parse_job({**params(), "training": {"iterations": 0}})
+        job.parse_job({**params(), "arena_series": {}})
 
 
 def select(wins, losses, draws, validity="VALID", technical=0, mismatch=False):
@@ -45,7 +47,7 @@ def select(wins, losses, draws, validity="VALID", technical=0, mismatch=False):
     arena = {"validity": validity, "candidate_checkpoint": candidate, "reference_checkpoint": reference,
              "metrics": {"candidate_wins": wins, "reference_wins": losses, "draws": draws, "valid_games": 768},
              "summary": {"technical_games": technical}}
-    return WorkflowRunner._select({"rule": "arena-series-winner", "arena_result": arena, "expected_games": 768,
+    return WorkflowRunner._select({"rule": "arena-winner", "tie": "reference", "arena_result": arena, "expected_games": 768,
         "candidates": {"candidate": {"checkpoint": reference if mismatch else candidate, "effective_config": {}},
                        "reference": {"checkpoint": reference, "effective_config": {}}}}, {})
 
@@ -85,15 +87,24 @@ def test_series_runs_order_and_stops_on_invalid(monkeypatch, tmp_path):
     assert len(seen) == 1
 
 
-def test_series_operator_stop_commits_winner_and_resumes_once(monkeypatch, tmp_path, capsys):
+@pytest.mark.parametrize("chain", [True, False])
+def test_operator_stop_commits_result_and_resumes_once(monkeypatch, tmp_path, capsys, chain):
     import json
     from gocube_golden.orchestrator_v2 import production_entrypoint as entry
-    from gocube_golden.orchestrator_v2.operator_pause import arena_series_control
+    from gocube_golden.orchestrator_v2.operator_pause import arena_control
     from gocube_golden.orchestrator_v2.workflow import WorkflowSpec
+
+    def payload():
+        raw = params()
+        if not chain:
+            for item in raw["arenas"]:
+                del item["select_winner"]
+                item["reference"] = "lineage/S4"
+        return raw
 
     nodes = {f"lineage/S{i}": node(f"S{i}", i) for i in range(1, 5)}
     monkeypatch.setattr(job, "resolve_checkpoint", lambda selector, *, resolver: nodes[selector])
-    plan = job.compile_job(params(), resolver=SimpleNamespace(), execution_commit="a" * 40)
+    plan = job.compile_job(payload(), resolver=SimpleNamespace(), execution_commit="a" * 40)
     base = tmp_path / "torus9" / "orchestration"
     folder = base / "jobs" / "series"
     folder.mkdir(parents=True)
@@ -101,7 +112,7 @@ def test_series_operator_stop_commits_winner_and_resumes_once(monkeypatch, tmp_p
     from gocube_golden.provenance import canonical_json
     from gocube_golden.notifications import telegram
     from gocube_golden.orchestrator_v2.immutable_runtime import ImmutableRuntimeManager
-    parameters.write_text(canonical_json(job.parse_job(params())) + "\n")
+    parameters.write_text(canonical_json(job.parse_job(payload())) + "\n")
     (folder / "resolved.json").write_text(canonical_json(plan) + "\n")
     (folder / "execution-commit.json").write_text(canonical_json({"commit": "a" * 40}) + "\n")
     monkeypatch.setattr(telegram, "load_config", lambda: ("mock", "mock"))
@@ -134,20 +145,21 @@ def test_series_operator_stop_commits_winner_and_resumes_once(monkeypatch, tmp_p
 
     stopped = run()
     assert stopped["state"] == "SOFT_STOPPED"
-    assert stopped["steps"]["winner-1"]["outputs"]["selected"]["checkpoint_id"] == "S3"
+    if chain:
+        assert stopped["steps"]["winner-1"]["outputs"]["selected"]["checkpoint_id"] == "S3"
     assert stopped["steps"]["arena-2"]["attempts"] == 0
     assert command("status")["controller_active"] is False
     assert command("stop-after-arena")["state"] == "SOFT_STOPPED"
     assert command("resume")["runtime"] == "a" * 40
     assert run()["state"] == "COMPLETED"
-    assert seen == [("S3", "S4"), ("S2", "S3"), ("S1", "S2")]
+    assert seen == [("S3", "S4"), ("S2", "S3" if chain else "S4"), ("S1", "S2" if chain else "S4")]
     assert command("status")["completed_comparisons"] == 3
-    wrong = params()
-    wrong["arena_series"]["games"] = 64
+    wrong = payload()
+    wrong["arenas"][0]["games"] = 64
     with pytest.raises(ValueError, match="parameters differ"):
-        arena_series_control(wrong, tmp_path, request_stop=True)
+        arena_control(wrong, tmp_path, request_stop=True)
     legacy = json.loads((root / "state.json").read_text())
     del legacy["arena_stop_protocol"]
     (root / "state.json").write_text(json.dumps(legacy))
     with pytest.raises(ValueError, match="pinned workflow"):
-        arena_series_control(params(), tmp_path, request_stop=True)
+        arena_control(payload(), tmp_path, request_stop=True)

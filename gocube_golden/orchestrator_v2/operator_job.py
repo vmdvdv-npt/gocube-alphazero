@@ -13,9 +13,8 @@ import math
 from pathlib import Path
 import re
 
-from tools.arena_daoqi import DaoqiOptions, DaoqiPlayer
+from tools.arena_daoqi import DaoqiOptions
 from tools.arena_profiles import LARGE_TORI, arena_move_limit
-from tools.arena_profiles.torus9 import _load_frozen_starts
 
 from .. import golden2, multi_value
 from ..artifact_graph import CheckpointNode, EffectiveConfig
@@ -29,11 +28,12 @@ from ..torus9_m137_5ch import (
 from ..board_spec import TORUS9, TORUS9_RULES
 from ..torus9_rules import MODES, contract as rule_contract
 from ..torus9_five_channel_training import SCHEMA as DRIVER, validate_config
+from .game_policy import require_current_referee, require_mcts
 from .board_mix import BOARDS, BoardMix
 from .continuous_training import ContinuousTrainingConfig
 from .experiment_plan import ExperimentConfig
 from .immutable_runtime import resolve_execution_commit
-from .topology_binding import profile_komi
+from .topology_binding import torus_profile
 from .workflow import WorkflowSpec
 
 SCHEMA = "gocube-operator-job-v1"
@@ -132,48 +132,18 @@ def _arena(value, *, defaults=ARENA_DEFAULTS):
     return result
 
 
-def _external_execution(value):
+def _execution_settings(value):
     defaults = {"workers": 8, "games_per_worker": 8, "inference_batch_rows": 64,
                 "inference_batch_wait_ms": 4.0}
-    result = {**defaults, **_object(value, set(defaults), "external Arena execution")}
+    result = {**defaults, **_object(value, set(defaults), "Arena execution")}
     for key in ("workers", "games_per_worker", "inference_batch_rows"):
-        _integer(result[key], f"external Arena execution.{key}")
+        _integer(result[key], f"Arena execution.{key}")
     wait = result["inference_batch_wait_ms"]
     if type(wait) not in (float, int) or not math.isfinite(wait) or wait < 0:
-        raise ValueError("external Arena inference_batch_wait_ms must be finite and non-negative")
+        raise ValueError("Arena inference_batch_wait_ms must be finite and non-negative")
     if result["games_per_worker"] > result["inference_batch_rows"]:
-        raise ValueError("external Arena batch cap must cover one worker's lanes")
+        raise ValueError("Arena batch cap must cover one worker's lanes")
     return result
-
-
-def _external_startset(value, *, seed, games):
-    if value is None:
-        return {}, {}
-    item = _object(value, {"path", "pair_indices"}, "external Arena startset")
-    path = item.get("path")
-    if not isinstance(path, str) or not Path(path).is_absolute():
-        raise ValueError("external Arena startset.path must be an absolute path")
-    path = Path(path).resolve(strict=True)
-    indices = item.get("pair_indices")
-    if indices is not None and (
-        not isinstance(indices, list) or any(type(index) is not int or index < 0 for index in indices)
-        or len(indices) != len(set(indices))
-    ):
-        raise ValueError("external Arena startset.pair_indices must be unique nonnegative integers")
-    raw = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(raw, Mapping) or not isinstance(raw.get("fingerprint"), str):
-        raise ValueError("external Arena startset requires a declared fingerprint")
-    starts = _load_frozen_starts(
-        path, master_seed=seed, pair_indices=indices, expected_fingerprint=raw["fingerprint"], komi=1.5,
-    )
-    if (len(starts) != games // 2 or len({row.get("start_id") for row in starts}) != len(starts)
-            or len({row.get("pair_id") or row.get("start_id") for row in starts}) != len(starts)):
-        raise ValueError("external Arena startset must contain one distinct start per color-swapped pair")
-    reference = {"id": "torus9-frozen-startset-v1", "fingerprint": raw["fingerprint"],
-                 "artifact": {"path": path.name, "sha256": file_sha256(path)}}
-    workload = {"startset_path": str(path), "startset_fingerprint": raw["fingerprint"],
-                **({"pair_indices": indices} if indices is not None else {})}
-    return {"startset": reference}, workload
 
 
 def _golden2_komi(value, referee):
@@ -183,14 +153,14 @@ def _golden2_komi(value, referee):
     return validate_komi(value)
 
 
-def _arena_runs(value, *, defaults, legacy_referee=False):
+def _arena_runs(value, *, defaults):
     if value is None:
         return []
     if not isinstance(value, list):
         raise ValueError("arenas must be a list")
     normalized = []
     names = set()
-    allowed = {"id", "candidate", "reference", "games", "mcts_simulations", "master_seed",
+    allowed = {"id", "candidate", "reference", "select_winner", "games", "mcts_simulations", "master_seed",
                "tree_reuse", "referee", "komi", "utility", "external_player", "execution", "startset", "small_diagnostic", "board_size"}
     for index, raw_item in enumerate(value):
         item = _object(raw_item, allowed, f"arenas[{index}]")
@@ -200,14 +170,30 @@ def _arena_runs(value, *, defaults, legacy_referee=False):
         names.add(arena_id)
         candidate = _selector(item.get("candidate"), f"arenas[{index}].candidate")
         external = item.get("external_player")
+        select = item.get("select_winner", False)
+        if type(select) is not bool or (select and external is not None):
+            raise ValueError("select_winner requires a boolean and two checkpoints")
+        execution = {}
         if external is not None:
             if "reference" in item or not isinstance(external, Mapping):
                 raise ValueError("external_player requires an object and replaces reference")
             player = DaoqiOptions.from_dict(external)
         else:
-            if "execution" in item or "startset" in item:
-                raise ValueError("standalone Arena execution and startset overrides require external_player")
-            reference = _selector(item.get("reference"), f"arenas[{index}].reference")
+            if "startset" in item:
+                raise ValueError("startset overrides require external_player")
+            if "execution" in item:
+                base = _arena_execution(defaults)
+                keys = ("workers", "games_per_worker", "inference_batch_rows", "inference_batch_wait_ms")
+                execution = _execution_settings({**{k: base[k] for k in keys},
+                                                 **_object(item["execution"], set(keys), "Arena execution")})
+                if execution["workers"] != 16 and not item.get("small_diagnostic"):
+                    raise ValueError("production Arena requires 16 workers")
+            reference = item.get("reference")
+            if reference == "previous_winner":
+                if not normalized or not normalized[-1].get("select_winner"):
+                    raise ValueError("previous_winner requires select_winner on the preceding Arena")
+            else:
+                reference = _selector(reference, f"arenas[{index}].reference")
         games = _integer(item.get("games", defaults["games"]), f"arenas[{index}].games")
         small = item.get("small_diagnostic", False)
         if type(small) is not bool:
@@ -224,20 +210,18 @@ def _arena_runs(value, *, defaults, legacy_referee=False):
             minimum=0,
         )
         reuse = _tree_reuse(item.get("tree_reuse", defaults.get("tree_reuse", False)), f"arenas[{index}].tree_reuse")
-        referee = item.get("referee", "daoqi" if external is not None else "golden")
+        referee = require_current_referee(item.get("referee", "daoqi" if external is not None else golden2.ID))
         size = _board_size(item.get("board_size", defaults.get("board_size", 9)))
         if external is not None and ("board_size" in item or "board_size" in defaults):
             raise ValueError("External Daoqi uses external_player settings, not Arena board_size")
-        if size != 9 and referee not in ("golden", "golden-2"):
-            raise ValueError("Large-board Arena requires referee=golden or golden-2")
+        if size != 9 and referee != golden2.ID:
+            raise ValueError("Large-board Arena requires referee=golden-2")
         if external is not None and referee != "daoqi":
             raise ValueError("External Daoqi comparisons require referee=daoqi")
         if "utility" in item and (item["utility"] != "wdl" or referee not in MODES):
             raise ValueError("utility=wdl requires a chinese, japanese or mixed Arena")
-        if legacy_referee and referee in (*MODES, "golden-2"):
-            raise ValueError("Rule-conditioned Arena requires a new job")
-        if referee not in ("golden", "golden-2", "daoqi", *MODES):
-            raise ValueError(f"arenas[{index}].referee must be golden, golden-2, daoqi, chinese, japanese or mixed")
+        if referee not in ("golden-2", "daoqi", *MODES):
+            raise ValueError(f"arenas[{index}].referee must be golden-2, daoqi, chinese, japanese or mixed")
         normalized.append(
             {
                 "id": arena_id,
@@ -246,14 +230,16 @@ def _arena_runs(value, *, defaults, legacy_referee=False):
                 "candidate": candidate,
                 **({"reference": reference} if external is None else {
                     "external_player": player.to_dict(),
-                    "execution": _external_execution(item.get("execution", {})),
+                    "execution": _execution_settings(item.get("execution", {})),
                     **({"startset": item["startset"]} if "startset" in item else {}),
                 }),
                 "games": games,
                 "mcts_simulations": simulations,
                 "master_seed": seed,
                 **({"utility": item["utility"]} if "utility" in item else {}),
-                **({"referee": referee} if (external is not None or "referee" in item) and (referee == "daoqi" or not legacy_referee) else {}),
+                "referee": referee,
+                **({"select_winner": True} if select else {}),
+                **({"execution": execution} if execution else {}),
                 **({"small_diagnostic": True} if small else {}),
                 **({"tree_reuse": reuse} if "tree_reuse" in item or "tree_reuse" in defaults else {}),
             }
@@ -261,7 +247,39 @@ def _arena_runs(value, *, defaults, legacy_referee=False):
     return normalized
 
 
-def parse_job(value, *, legacy_referee=False):
+def parse_job(value):
+    if not isinstance(value, Mapping) or "override_reason" not in value:
+        return _parse_job(value)
+    raw = dict(value)
+    reason = raw.pop("override_reason")
+    if not isinstance(reason, str) or not reason.strip():
+        raise ValueError("override_reason must explain the change in referee")
+    return {**_parse_job(raw), "override_reason": reason.strip()}
+
+
+def execution_policy(job):
+    """Review actual scientific defaults before resolving artifacts or launching."""
+    implementation = require_mcts()
+    if "replay_budget" in job:
+        raise ValueError("replay_budget requires legacy GOLDEN targets and cannot run with Golden-2")
+    choices = {}
+    if "rules" in job.get("self_play", {}):
+        choices["self_play"] = job["self_play"]["rules"]
+    for item in job.get("arenas", []):
+        if "external_player" in item:
+            raise ValueError("External Daoqi performs a legacy GOLDEN rescore. Execution blocked.")
+        if item["referee"] != golden2.ID:
+            choices["arenas." + item["id"]] = item["referee"]
+    scratch = job.get("offline_scratch", {}).get("arena", {})
+    if scratch.get("referee", golden2.ID) != golden2.ID:
+        choices["offline_scratch.arena"] = scratch["referee"]
+    if choices and not job.get("override_reason"):
+        raise ValueError(f"ОТКЛОНЕНИЕ ОТ GOLDEN-2: {choices}. Укажите причину в override_reason.")
+    return {"referee_default": golden2.ID, "search": "MCTS", "implementation": implementation,
+            "referee_overrides": choices, "override_reason": job.get("override_reason")}
+
+
+def _parse_job(value):
     raw = _object(
         value,
         {
@@ -282,27 +300,7 @@ def parse_job(value, *, legacy_referee=False):
         )
 
     if "arena_series" in raw:
-        if set(raw) - {"schema", "run_id", "topology", "arena_series"}:
-            raise ValueError("arena_series is an exclusive Arena-only job")
-        series = _object(raw["arena_series"], {"leader", "challengers", "games", "mcts_simulations", "master_seed", "tree_reuse", "execution", "board_size"}, "arena_series")
-        leader = _selector(series.get("leader"), "arena_series.leader")
-        challengers = series.get("challengers")
-        if not isinstance(challengers, list) or not challengers:
-            raise ValueError("arena_series.challengers must be a nonempty list")
-        challengers = [_selector(x, "arena_series.challengers") for x in challengers]
-        if len(set([leader] + challengers)) != len(challengers) + 1:
-            raise ValueError("arena_series checkpoints must be distinct")
-        item = _arena_runs([{"id": "series", "candidate": challengers[0], "reference": leader,
-                             **{k: series[k] for k in ("games", "mcts_simulations", "master_seed", "tree_reuse", "board_size") if k in series}}], defaults=_arena({}))[0]
-        execution = _external_execution({"workers": 16, **_object(series.get("execution", {}),
-            {"workers", "games_per_worker", "inference_batch_rows", "inference_batch_wait_ms"}, "arena_series.execution")})
-        if execution["workers"] != 16:
-            raise ValueError("arena_series requires 16 workers")
-        return {"schema": SCHEMA, "run_id": raw["run_id"], "topology": "torus9", "arena_series": {
-            **({"board_size": item["board_size"]} if "board_size" in item else {}),
-            "leader": leader, "challengers": challengers, "games": item["games"],
-            "mcts_simulations": item["mcts_simulations"], "master_seed": item["master_seed"],
-            "tree_reuse": item.get("tree_reuse", False), "execution": execution}}
+        raise ValueError("arena_series retired. Use arenas with select_winner and reference=previous_winner")
 
     if "offline_scratch" in raw:
         from .scratch_job import normalize
@@ -319,9 +317,10 @@ def parse_job(value, *, legacy_referee=False):
     self_play = None
     if 'self_play' in raw:
         self_play = _object(raw['self_play'], {'search_mode', 'pcr', 'master_seed', 'tree_reuse', 'rules', 'board_mix', 'referee', 'komi'}, 'self_play')
+        require_current_referee(self_play.get('referee', golden2.ID))
         if 'komi' in self_play:
-            self_play['komi'] = _golden2_komi(self_play['komi'], self_play.get('referee'))
-        if 'rules' in self_play and (legacy_referee or self_play['rules'] not in MODES):
+            self_play['komi'] = _golden2_komi(self_play['komi'], self_play.get('referee', golden2.ID))
+        if 'rules' in self_play and self_play['rules'] not in MODES:
             raise ValueError('self_play.rules requires chinese, japanese or mixed on the current Daoqi runtime')
         if 'tree_reuse' in self_play:
             _tree_reuse(self_play['tree_reuse'], 'self_play.tree_reuse')
@@ -329,7 +328,7 @@ def parse_job(value, *, legacy_referee=False):
             _integer(self_play['master_seed'], 'self_play.master_seed', minimum=0)
         resolve_search_mode(self_play)
     arena = _arena(raw.get("arena", {}))
-    arenas = _arena_runs(raw.get("arenas", []), defaults=arena, legacy_referee=legacy_referee)
+    arenas = _arena_runs(raw.get("arenas", []), defaults=arena)
     winner_selection = None
     if raw.get("winner_selection") is not None:
         selection = _object(raw["winner_selection"],
@@ -463,11 +462,11 @@ def parse_job(value, *, legacy_referee=False):
     parent = raw.get("parent")
     training_requested = training["iterations"] != 0
     if self_play and "referee" in self_play:
-        if (legacy_referee or self_play["referee"] != "golden-2" or "rules" in self_play
-                or not training_requested or normalized_tests or winner_selection or "replay_budget" in raw):
-            raise ValueError("self_play.referee requires golden-2 and ordinary online training without rules or A/B")
+        if (self_play["referee"] != golden2.ID or "rules" in self_play or
+                not (training_requested or any("offline_replay" not in t for t in normalized_tests))):
+            raise ValueError("self_play.referee requires golden-2 and online training without rules")
     if self_play and "board_mix" in self_play:
-        if (legacy_referee or not training_requested or normalized_tests or winner_selection
+        if (not training_requested or normalized_tests or winner_selection
                 or "replay_budget" in raw or "rules" in self_play):
             raise ValueError("board_mix requires ordinary online training without rules or A/B")
         BoardMix.parse(self_play["board_mix"], training["games_per_iteration"], training["updates_per_iteration"])
@@ -500,7 +499,7 @@ def parse_job(value, *, legacy_referee=False):
         if not isinstance(training['iterations'], int) or training['iterations'] <= 0 or normalized_tests or winner_selection or raw.get('replay_budget'):
             raise ValueError('final_arena requires finite ordinary training without A/B, selection or replay_budget')
         item = _object(raw['final_arena'], {'reference', 'games', 'mcts_simulations', 'master_seed', 'tree_reuse', 'board_size'}, 'final_arena')
-        final_arena = {k: v for k, v in _arena_runs([{'id': 'final', 'candidate': parent, **item}], defaults=arena)[0].items() if k not in ('id', 'candidate')}
+        final_arena = {k: v for k, v in _arena_runs([{'id': 'final', 'candidate': parent, **item}], defaults=arena)[0].items() if k not in ('id', 'candidate', 'referee')}
     if self_play and "rules" in self_play and any(
         item.get("board_size", 9) != 9 for item in (arena, final_arena or {}, winner_selection or {})
     ):
@@ -514,7 +513,7 @@ def parse_job(value, *, legacy_referee=False):
             raise ValueError('replay_budget requires arena.every_iterations > 1 to avoid duplicate periodic Arena')
         budget = parameters(raw['replay_budget'], training['updates_per_iteration'])
     return {
-        **({"winner_selection": {k: v for k, v in winner_selection.items() if k != "id"}}
+        **({"winner_selection": {k: v for k, v in winner_selection.items() if k not in ("id", "referee")}}
            if winner_selection is not None else {}),
         **({"self_play": self_play} if self_play is not None else {}),
         **({"replay_budget": budget} if budget is not None else {}),
@@ -721,11 +720,12 @@ def _adaptation_replay(root, meta):
     }
 
 
-def _effective(base, training, arena, self_play=None, offline=None, *, daoqi):
+def _effective(base, training, arena, self_play=None, offline=None):
     cfg = copy.deepcopy(base)
     # A new job defaults to fixed even when its parent used PCR.
     cfg['self_play'].pop('pcr', None)
     cfg['self_play'].pop('search_mode', None)
+    cfg['self_play'].pop('search_backend', None)
     # Reuse always requires explicit opt-in for the new job.
     cfg['self_play'].pop('tree_reuse', None)
     if self_play is not None:
@@ -772,12 +772,12 @@ def _effective(base, training, arena, self_play=None, offline=None, *, daoqi):
     board = replace(TORUS9, komi=cfg["self_play"].get("komi", TORUS9.komi))
     if board != TORUS9 and cfg["compatibility"].get("architecture_id") not in KOMI_ARCHITECTURE_IDS:
         raise ValueError("Configurable training komi requires V4 or V5")
-    local_referee = golden2.referee_contract(board.komi) if (self_play or {}).get("referee") == golden2.ID else None
+    local_referee = golden2.referee_contract(board.komi) if offline is None and mode is None else None
     old_komi = base["self_play"].get("komi", TORUS9.komi)
     komi_change = (local_referee is not None and board.komi != old_komi
                    and base["self_play"].get("referee") == golden2.referee_contract(old_komi))
     if local_referee:
-        if offline is not None or not daoqi or mode or cfg["compatibility"].get("input_channels") != 5:
+        if cfg["compatibility"].get("input_channels") != 5:
             raise ValueError("Golden-2 requires online 5CH training")
         cfg["self_play"]["referee"] = cfg["arena"]["referee"] = local_referee
         cfg["arena"]["komi"] = board.komi
@@ -800,7 +800,7 @@ def _effective(base, training, arena, self_play=None, offline=None, *, daoqi):
             raise ValueError("Changing board_mix referee requires a fresh scratch parent")
         cfg["replay"]["board_targets"] = mix.targets
     elif mode is not None:
-        if (offline is not None or not daoqi or cfg["compatibility"].get("architecture_id")
+        if (offline is not None or cfg["compatibility"].get("architecture_id")
                 not in (SCRATCH_ARCHITECTURE_ID, RULES_ARCHITECTURE_ID)):
             raise ValueError("Rule conditioning requires an online Torus9 scratch or derived ordinary checkpoint")
         referee = rule_contract(mode)
@@ -815,18 +815,6 @@ def _effective(base, training, arena, self_play=None, offline=None, *, daoqi):
     elif local_referee:
         if not komi_change and base["self_play"].get("referee") not in (None, local_referee):
             raise ValueError("Incompatible parent referee for Golden-2")
-    elif daoqi and offline is None:
-        if base["self_play"].get("referee") == golden2.referee_contract(board.komi):
-            raise ValueError("Continue Golden-2 with explicit self_play.referee")
-        from tools.arena_profiles.daoqi_referee import referee_contract
-        from ..torus9_adaptation import target_fingerprint
-        referee = referee_contract(1.5)
-        cfg["self_play"]["referee"] = referee
-        if arena.get("board_size", 9) == 9:
-            cfg["arena"]["referee"] = referee
-        cfg["compatibility"]["target_fingerprint"] = target_fingerprint(referee)
-        for field in ("initial_replay_buckets", "validation_buckets"):
-            cfg["extensions"].pop(field, None)
     elif cfg["self_play"].get("referee") is not None:
         raise ValueError("Historical Golden replay experiments cannot take a Daoqi parent")
     result = EffectiveConfig.from_dict(cfg)
@@ -834,8 +822,8 @@ def _effective(base, training, arena, self_play=None, offline=None, *, daoqi):
     return result.to_dict()
 
 
-def _offline_effective(base, training, arena, offline, self_play=None, training_seed=None, *, daoqi=False):
-    cfg = _effective(base, training, arena, self_play, offline=offline, daoqi=daoqi)
+def _offline_effective(base, training, arena, offline, self_play=None, training_seed=None):
+    cfg = _effective(base, training, arena, self_play, offline=offline)
     if offline is not None:
         if any(len(row["buckets"]) != training["replay_generations"] for row in offline):
             raise ValueError("offline replay window differs from requested replay_generations")
@@ -864,57 +852,38 @@ def _arena_execution(arena):
     }
 
 
-def _arena_profile(arena, *, daoqi=False, rules=None):
+def _arena_profile(arena, *, rules=None):
+    rules = require_current_referee(rules if rules is not None else golden2.ID)
     size = _board_size(arena.get("board_size", 9))
-    if size != 9:
-        if rules in MODES or rules == "daoqi":
-            raise ValueError("Large-board Arena requires Golden")
-        daoqi = False
-    return (
-        f"torus{size}|komi={profile_komi(arena.get('komi', 1.5))}|simulations={arena['mcts_simulations']}"
-        f"|cpuct=1.25|fpu=0|watchdog={arena_move_limit(size)}"
-        + ("" if rules in MODES else "|5ch")
-        + ("|tree_reuse=true" if arena.get("tree_reuse", False) else "")
-        + (f"|referee={rules}" if rules in (*MODES, "golden-2") else "|referee=daoqi" if daoqi else "")
-    )
+    if size != 9 and rules != golden2.ID:
+        raise ValueError("Large-board Arena requires Golden-2")
+
+    return torus_profile(size=size, komi=arena.get("komi", 1.5), simulations=arena["mcts_simulations"],
+                         five_channel=rules not in MODES, reuse=arena.get("tree_reuse", False),
+                         referee=rules, wdl_only=arena.get("utility") == "wdl")
 
 
-def _arena_step(job, item, candidate, reference, previous, *, daoqi, execution_commit):
-    arena = {
-        "board_size": item.get("board_size", 9),
-        "komi": item.get("komi", 1.5),
-        "games": item["games"],
-        "mcts_simulations": item["mcts_simulations"],
-        **({"small_diagnostic": True} if item.get("small_diagnostic") else {}),
-        **({"tree_reuse": item["tree_reuse"]} if "tree_reuse" in item else {}),
-    }
+def _validate_arena_player(player, item):
+    if player.effective_config.config.compatibility.get("architecture_id") == MLV_ARCHITECTURE_ID:
+        multi_value.check_condition(item.get("board_size", 9), item.get("komi", 1.5))
+        if item.get("referee") in MODES:
+            raise ValueError("V5 requires an area-scoring 5CH Arena")
+
+
+def _arena_step(job, item, candidate, reference, previous, *, execution_commit):
+    arena = item
     for player in (candidate, reference):
-        if (not isinstance(player, DaoqiPlayer)
-                and player.effective_config.config.compatibility.get("architecture_id") == MLV_ARCHITECTURE_ID):
-            multi_value.check_condition(arena["board_size"], arena["komi"])
-            if item.get("referee") in MODES:
-                raise ValueError("V5 requires an area-scoring 5CH Arena")
+        _validate_arena_player(player, item)
     step_id = "arena-" + item["id"]
-    use_daoqi = item.get("referee", "daoqi" if daoqi and arena["board_size"] == 9 else "golden") == "daoqi"
-    profile = _arena_profile(arena, daoqi=use_daoqi, rules=item.get("referee"))
-    if item.get("utility") == "wdl":
-        profile += "|utility=wdl"
-    if isinstance(reference, DaoqiPlayer) and reference.topology == "torus16":
-        from tools.arena_profiles.torus16 import TORUS16_SOURCES
-        if (candidate.ref.sha256 not in TORUS16_SOURCES or item["mcts_simulations"] != 64
-                or reference.options.visits != 64 or reference.options.precision != "fp32"
-                or item.get("tree_reuse") or "startset" in item):
-            raise ValueError("Torus16 requires M313 or S118000, 64/64 FP32, generated starts and no reuse")
-        profile = "torus16"
+    profile = _arena_profile(arena, rules=item.get("referee"))
     config = {
         "candidate_checkpoint": candidate.ref.to_dict(),
-        **({"external_player": reference.to_dict()} if isinstance(reference, DaoqiPlayer)
-           else {"reference_checkpoint": reference.ref.to_dict()}),
+        "reference_checkpoint": reference.ref.to_dict(),
         "arena_config": _arena_execution(arena),
         "profile": profile,
         "master_seed": item["master_seed"],
         "candidate_label": candidate.ref.checkpoint_id,
-        "reference_label": reference.name if isinstance(reference, DaoqiPlayer) else reference.ref.checkpoint_id,
+        "reference_label": reference.ref.checkpoint_id,
         "comparison": f"{job['run_id']}:{item['id']}",
         "workload": {
             "mode": "diagnostic-only",
@@ -925,15 +894,8 @@ def _arena_step(job, item, candidate, reference, previous, *, daoqi, execution_c
             "arena_id": item["id"],
         },
     }
-    if isinstance(reference, DaoqiPlayer):
-        startset, workload = _external_startset(item.get("startset"), seed=item["master_seed"], games=item["games"])
-        config.update(startset)
-        config["workload"].update(workload)
-        config["arena_config"].update(item["execution"], strict_production=False)
-    if arena["board_size"] != 9 or use_daoqi or item.get("referee") in (*MODES, "golden-2"):
-        # The new Arena implementation can use older checkpoints without moving
-        # either checkpoint owner's immutable execution pin.
-        config["execution_code_commit"] = execution_commit or resolve_execution_commit(Path(__file__).resolve().parents[2], "HEAD")
+    config["arena_config"].update(item.get("execution", {}))
+    config["execution_code_commit"] = execution_commit or resolve_execution_commit(Path(__file__).resolve().parents[2], "HEAD")
     return {
         "step_id": step_id,
         "action": "arena",
@@ -942,39 +904,15 @@ def _arena_step(job, item, candidate, reference, previous, *, daoqi, execution_c
     }
 
 
-def compile_job(value, *, runs_root=None, resolver=None, default_daoqi=True, execution_commit=None):
+def compile_job(value, *, runs_root=None, resolver=None, execution_commit=None):
     """Read/verify input identities and return a deterministic standard workflow."""
-    job = parse_job(value, legacy_referee=not default_daoqi)
-    resolver = resolver or ArtifactResolver(runs_root)
-    if "arena_series" in job:
-        series = job["arena_series"]
-        nodes = [resolve_checkpoint(selector, resolver=resolver) for selector in [series["leader"], *series["challengers"]]]
-        for node in nodes:
-            _require_five_channel_checkpoint(node, "Arena series checkpoint", board_size=series.get("board_size", 9))
-        steps = []
-        previous = None
-        for index, candidate in enumerate(nodes[1:], start=1):
-            item = {"id": str(index), "board_size": series.get("board_size", 9), "games": series["games"], "mcts_simulations": series["mcts_simulations"],
-                    "master_seed": series["master_seed"], "tree_reuse": series["tree_reuse"], "referee": "golden"}
-            step = _arena_step(job, item, candidate, nodes[0], previous, daoqi=False, execution_commit=execution_commit)
-            step["config"]["arena_config"].update(series["execution"])
-            step["config"]["execution_code_commit"] = execution_commit or resolve_execution_commit(Path(__file__).resolve().parents[2], "HEAD")
-            reference = nodes[0].ref.to_dict() if previous is None else {"$ref": previous + ".outputs.selected"}
-            step["config"]["reference_checkpoint"] = reference
-            if previous is not None:
-                step["config"]["reference_label"] = {"$ref": previous + ".outputs.selected.checkpoint_id"}
-            steps.append(step)
-            select_id = "winner-" + str(index)
-            steps.append({"step_id": select_id, "action": "select", "dependencies": [step["step_id"]], "config": {
-                "rule": "arena-series-winner", "arena_result": {"$ref": step["step_id"] + ".outputs"},
-                "expected_games": series["games"], "candidates": {
-                    "candidate": {"checkpoint": candidate.ref.to_dict(), "effective_config": {}},
-                    "reference": {"checkpoint": reference, "effective_config": {}}}}})
-            previous = select_id
-        result = {"referee_default": "daoqi", "schema": "gocube-orchestrator-v2-run-spec-v1", "mode": "workflow",
-                  "workflow": {"workflow_id": job["run_id"], "topology": "torus9", "steps": steps}}
-        WorkflowSpec.from_dict(result["workflow"])
-        return result
+    job = parse_job(value)
+    policy = execution_policy(job)
+    plan = _compile_workflow(job, resolver or ArtifactResolver(runs_root), execution_commit)
+    return {**plan, "referee_default": policy["referee_default"], "execution_policy": policy}
+
+
+def _compile_workflow(job, resolver, execution_commit):
     if "offline_scratch" in job:
         from .scratch_job import compile_scratch
         workflow = {"workflow_id": job["run_id"], "topology": "torus9",
@@ -1024,9 +962,6 @@ def compile_job(value, *, runs_root=None, resolver=None, default_daoqi=True, exe
         }
         WorkflowSpec.from_dict(result["workflow"])
         return result
-    # Historical replay-budget panels use Golden targets and Golden evaluation.
-    if job.get("replay_budget"):
-        default_daoqi = False
     mixed_boards = "board_mix" in job.get("self_play", {})
     selection = job.get("winner_selection")
     if selection is not None:
@@ -1037,19 +972,19 @@ def compile_job(value, *, runs_root=None, resolver=None, default_daoqi=True, exe
             _require_five_channel_checkpoint(node, "Winner selection " + role, board_size=item.get("board_size", 9))
             candidates[role] = node
         step = _arena_step(job, item, candidates["candidate"], candidates["reference"], None,
-                           daoqi=default_daoqi, execution_commit=execution_commit)
+                           execution_commit=execution_commit)
         steps.append(step)
         choices = {}
         for role, node in candidates.items():
-            effective = _effective(_base_config(node, historical_replay=not default_daoqi),
-                                   job["training"], job["arena"], job.get("self_play"), daoqi=default_daoqi)
+            effective = _effective(_base_config(node, historical_replay=False),
+                                   job["training"], job["arena"], job.get("self_play"))
             choices[role] = {"checkpoint": node.ref.to_dict(), "effective_config": effective}
             ContinuousTrainingConfig(
                 parent_checkpoint=node.ref.to_dict(), lineage_id=job["run_id"],
                 effective_config=effective, generations=job["training"]["iterations"],
                 arena_cadence=job["arena"]["every_iterations"],
                 arena_config=_arena_execution(job["arena"]),
-                arena_profile=_arena_profile(job["arena"], daoqi=default_daoqi),
+                arena_profile=_arena_profile(job["arena"]),
             )
         steps.append({"step_id": "winner", "action": "select",
                       "dependencies": [step["step_id"]], "config": {
@@ -1069,7 +1004,7 @@ def compile_job(value, *, runs_root=None, resolver=None, default_daoqi=True, exe
                 parent = validation_winner(job["parent"].split("/")[0], resolver)
             else:
                 parent = resolve_parent(job["parent"], resolver=resolver)
-            need_history = not default_daoqi or any("offline_replay" in test for test in job["ab_tests"])
+            need_history = any("offline_replay" in test for test in job["ab_tests"])
             if mixed_boards:
                 base = _base_config(parent, historical_replay=False, board_sizes=job["self_play"]["board_mix"],
                                     komi=job["self_play"].get("komi"))
@@ -1078,10 +1013,8 @@ def compile_job(value, *, runs_root=None, resolver=None, default_daoqi=True, exe
             if base["compatibility"].get("input_channels") not in (5, TORUS9_RULES.input_channels):
                 raise ValueError("Simple jobs cannot launch retired 6-channel training")
             if training_requested:
-                main_config = _effective(base, job["training"], arena, job.get("self_play"), daoqi=default_daoqi)
+                main_config = _effective(base, job["training"], arena, job.get("self_play"))
             parent_ref = parent.ref.to_dict()
-            if job.get('replay_budget'):
-                main_config['extensions']['replay_budget'] = job['replay_budget']
         if training_requested:
             config = {
                 "parent_checkpoint": parent_ref,
@@ -1093,7 +1026,6 @@ def compile_job(value, *, runs_root=None, resolver=None, default_daoqi=True, exe
                 "arena_reference_parent": arena.get("compare_to_parent", False),
                 "arena_config": _arena_execution(arena),
                 "arena_profile": _arena_profile(dict(arena, komi=main_config.get("self_play", {}).get("komi", 1.5)),
-                                                daoqi=default_daoqi and not mixed_boards,
                                                 rules=job.get("self_play", {}).get("rules") or job.get("self_play", {}).get("referee")),
                 "arena_master_seed": ARENA_RUN_MASTER_SEED,
                 "arena_workload": {
@@ -1150,14 +1082,13 @@ def compile_job(value, *, runs_root=None, resolver=None, default_daoqi=True, exe
                             offline,
                             job.get("self_play"),
                             training_seed=test.get("training_seed"),
-                            daoqi=default_daoqi and offline is None,
                         ),
                     }
                     for arm in test.get("arms", {"A": {}, "B": {}})
                 ],
                 "arena": {
                     "config": _arena_execution(test_arena),
-                    "profile": _arena_profile(test_arena, daoqi=default_daoqi and offline is None),
+                    "profile": _arena_profile(test_arena),
                     "master_seed": test_arena.get("master_seed", ARENA_RUN_MASTER_SEED),
                     "winner_rule": "candidate_if_wins_gt_losses_else_reference",
                 },
@@ -1184,29 +1115,15 @@ def compile_job(value, *, runs_root=None, resolver=None, default_daoqi=True, exe
             )
             previous = step_id
 
-    if job.get('replay_budget'):
-        for update in job['replay_budget']['snapshots']:
-            item = {'id': 'u'+str(update), 'board_size': job['arena'].get('board_size', 9), 'games': job['arena']['games'],
-                    'mcts_simulations': job['arena']['mcts_simulations'],
-                    'tree_reuse': job['arena'].get('tree_reuse', False),
-                    'master_seed': job['replay_budget']['arena_seed']}
-            step = _arena_step(job, item, parent, parent, previous, daoqi=False, execution_commit=execution_commit)
-            step['config']['candidate_checkpoint'] = {'$ref': 'training.outputs.snapshots.u'+str(update)}
-            step['config']['candidate_label'] = 'updates-'+str(update)
-            steps.append(step)
-            previous = step['step_id']
-
     if job.get('final_arena'):
         item = {'id': 'final', **job['final_arena']}
         reference = (parent if item['reference'] == job['parent']
                      else resolve_checkpoint(item['reference'], resolver=resolver))
-        if 'referee' in job.get('self_play', {}):
-            item['referee'] = job['self_play']['referee']
-            item['komi'] = main_config['self_play']['komi']
+        item['komi'] = main_config['self_play'].get('komi', 1.5)
         if 'rules' in job.get('self_play', {}):
             item['referee'] = job['self_play']['rules']
         _require_five_channel_checkpoint(reference, 'Final Arena reference', rules=item.get('referee'), board_size=item.get('board_size', 9))
-        step = _arena_step(job, item, parent, reference, previous, daoqi=default_daoqi and not mixed_boards, execution_commit=execution_commit)
+        step = _arena_step(job, item, parent, reference, previous, execution_commit=execution_commit)
         step['config']['candidate_checkpoint'] = {'$ref': 'training.outputs.checkpoint'}
         step['config']['candidate_label'] = 'training-final'
         steps.append(step)
@@ -1215,28 +1132,38 @@ def compile_job(value, *, runs_root=None, resolver=None, default_daoqi=True, exe
     # Arena-only (or post-training) comparisons are compiled into ordinary V2
     # workflow Arena actions. The operator plan stores immutable checkpoint
     # references with hashes; no checkpoint is copied into the evaluation.
+    possible_winners = []
     for item in job["arenas"]:
         candidate = resolve_checkpoint(item["candidate"], resolver=resolver)
         _require_five_channel_checkpoint(candidate, "Arena candidate", rules=item.get("referee"), board_size=item.get("board_size", 9))
-        if "external_player" in item:
-            reference = DaoqiPlayer.resolve(DaoqiOptions.from_dict(item["external_player"]))
-        else:
-            reference = resolve_checkpoint(item["reference"], resolver=resolver)
-            _require_five_channel_checkpoint(reference, "Arena reference", rules=item.get("referee"), board_size=item.get("board_size", 9))
-            if candidate.ref.topology != reference.ref.topology:
-                raise ValueError("Arena candidate/reference topologies differ")
-        step = _arena_step(job, item, candidate, reference, previous,
-                           daoqi=default_daoqi, execution_commit=execution_commit)
-        if not isinstance(reference, DaoqiPlayer) and (
-                reference.effective_config.config.extensions.get("training_driver") == "offline_scratch"
-                or reference.effective_config.config.compatibility.get("architecture_id") in SCRATCH_ARCHITECTURE_IDS):
-            # A historical candidate's runtime predates scratch metadata.
-            step["config"]["execution_code_commit"] = execution_commit or resolve_execution_commit(Path(__file__).resolve().parents[2], "HEAD")
+        dynamic = item["reference"] == "previous_winner"
+        if not dynamic:
+            possible_winners = [resolve_checkpoint(item["reference"], resolver=resolver)]
+        for opponent in possible_winners:
+            _require_five_channel_checkpoint(opponent, "Arena reference", rules=item["referee"],
+                                             board_size=item.get("board_size", 9))
+            if (dynamic or item.get("select_winner")) and opponent.ref == candidate.ref:
+                raise ValueError("Winner comparison requires distinct checkpoints")
+            _validate_arena_player(opponent, item)
+        reference = possible_winners[0]
+        possible_winners.append(candidate)
+        step = _arena_step(job, item, candidate, reference, previous, execution_commit=execution_commit)
+        config = step["config"]
+        if item.get("reference") == "previous_winner":
+            config["reference_checkpoint"] = {"$ref": previous + ".outputs.selected"}
+            config["reference_label"] = {"$ref": previous + ".outputs.selected.checkpoint_id"}
         steps.append(step)
         previous = step["step_id"]
+        if item.get("select_winner"):
+            select_id = "winner-" + item["id"]
+            steps.append({"step_id": select_id, "action": "select", "dependencies": [previous], "config": {
+                "rule": "arena-winner", "tie": "reference", "arena_result": {"$ref": previous + ".outputs"},
+                "expected_games": item["games"], "candidates": {
+                    role: {"checkpoint": config[role + "_checkpoint"], "effective_config": {}}
+                    for role in ("candidate", "reference")}}})
+            previous = select_id
 
     result = {
-        **({"referee_default": "daoqi"} if default_daoqi else {}),
         "schema": "gocube-orchestrator-v2-run-spec-v1",
         "mode": "workflow",
         "workflow": {
