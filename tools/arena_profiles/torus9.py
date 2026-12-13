@@ -426,7 +426,7 @@ class Torus9ArenaProfile:
             raise ValueError("Torus9 checkpoint architecture metadata is malformed")
         if metadata.get("architecture_id") == MLV_ARCHITECTURE_ID:
             from gocube_golden.multi_value import check_condition
-            check_condition(self.topology.width, self.komi)
+            check_condition(self.topology.width, self.komi, inference_only=True)
             if self.referee in rule_play.MODES:
                 raise ValueError("V5 requires an area-scoring 5CH Arena")
         native_board = native_board_checkpoint(metadata)

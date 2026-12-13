@@ -14,9 +14,10 @@ BOARD_SIZES = (9, 13, 19)
 AREA_CHANNELS = 32
 
 
-def check_condition(size, komi):
-    if size not in BOARD_SIZES:
-        raise ValueError("V5 requires a 9, 13 or 19 square torus")
+def check_condition(size, komi, *, inference_only=False):
+    sizes = (9, 13, 16, 19) if inference_only else BOARD_SIZES
+    if size not in sizes:
+        raise ValueError(f"V5 requires a square torus with size in {sizes}")
     if komi not in KOMI:
         raise ValueError("Unsupported V5 komi")
 

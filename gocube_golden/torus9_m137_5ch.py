@@ -217,8 +217,8 @@ class KomiConditionedGraphNet(SizeConditionedGraphNet):
 class MultiValueGraphNet(KomiConditionedGraphNet):
     """V5 adds a single shared, integer area head to the V4 trunk."""
 
-    def __init__(self, *, hidden: int, blocks: int, board: BoardSpec):
-        multi_value.check_condition(board.width, board.komi)
+    def __init__(self, *, hidden: int, blocks: int, board: BoardSpec, inference_only=False):
+        multi_value.check_condition(board.width, board.komi, inference_only=inference_only)
         if board.width != board.height:
             raise ValueError("V5 requires a square torus")
         super().__init__(hidden=hidden, blocks=blocks, board=board)

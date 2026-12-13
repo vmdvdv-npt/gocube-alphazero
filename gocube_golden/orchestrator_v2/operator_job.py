@@ -913,7 +913,7 @@ def _arena_step(job, item, candidate, reference, previous, *, daoqi, execution_c
     for player in (candidate, reference):
         if (not isinstance(player, DaoqiPlayer)
                 and player.effective_config.config.compatibility.get("architecture_id") == MLV_ARCHITECTURE_ID):
-            multi_value.check_condition(arena["board_size"], arena["komi"])
+            multi_value.check_condition(arena["board_size"], arena["komi"], inference_only=True)
             if item.get("referee") in MODES:
                 raise ValueError("V5 requires an area-scoring 5CH Arena")
     step_id = "arena-" + item["id"]

@@ -225,3 +225,28 @@ def test_invalid_v5_metadata_and_conditions():
         del metadata[key]
         with pytest.raises(ValueError):
             load_model({"metadata": metadata, "model_state_dict": net.state_dict()})
+
+
+@pytest.mark.parametrize("komi", [1.5, 6.5])
+def test_v5_arena_torus16_inference_only(komi, tmp_path):
+    source = model().eval()
+    board = BoardSpec(16, 16, komi)
+    path = tmp_path / "synthetic.pt"
+    meta = model_metadata(source)
+    torch.save({"metadata": meta, "model_state_dict": source.state_dict()}, path)
+    path.with_suffix(".metadata.json").write_text(json.dumps(meta))
+    profile = get_profile(f"torus16|komi={komi}|5ch|backends=daoqi-native-v1,golden-python")
+    actor = profile.load_parent_model(profile.load_identity(path), torch.device("cpu"))
+    assert actor.board == board and not actor.training
+    assert not any(p.requires_grad for p in actor.parameters())
+    torch.testing.assert_close(dict(actor.named_parameters()), dict(source.named_parameters()), rtol=0, atol=0)
+    obs = torch.zeros(2, 5, 256)
+    obs[0, 2], obs[1, 2] = 1, -1
+    p, v, _, _, area = actor.forward_training(obs)
+    assert p.shape == (2, 257) and area.shape == (2, 513)
+    policy, wdl = profile.infer_batch(actor, obs, torch.device("cpu"))
+    torch.testing.assert_close(policy, p.softmax(1))
+    expected = v.softmax(1) if komi == 1.5 else mv.score_wdl(area, obs[:, 2, 0])[:, -1]
+    torch.testing.assert_close(wdl, expected)
+    with pytest.raises(ValueError, match="square"):
+        shared_board_model(source, board)

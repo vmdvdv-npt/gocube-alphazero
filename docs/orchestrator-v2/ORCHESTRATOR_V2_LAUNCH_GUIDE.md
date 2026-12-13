@@ -1302,7 +1302,7 @@ Policy Surprise weight. This provenance does not change either sampler or Adam.
 маркера ломают contract test и блокируют новый запуск. Старые job продолжают
 исполняться на своём прежнем commit; новую инструкцию читайте вместе с этим pin.
 
-<!-- reviewed-interface-sha256: 60ee3142932b70556d15ab1941d8e13cb90833b8b57c3863d033849c5a5ba8c3 -->
+<!-- reviewed-interface-sha256: 80d8cb617f6846c42f5a58c1177b4cbf98a53e59b3a2f5cf0ab1942e525c8d40 -->
 
 ## B64 bounded performance audit
 
@@ -1717,3 +1717,7 @@ inference_batch_rows и inference_batch_wait_ms. Для Torus9 можно зак
 участников и параметры, затем запустите ту же команду без `--check` на свободной
 GPU. После серии отдельно проверьте и запустите `configs/operator/gns-v1-timing.json`.
 Сохраняются штатные уведомления и отдельные evaluation ID.
+
+Для технических арен V5 разрешена также доска 16×16. Broker строит представление
+для инференса из исходного Torus9, заново вычисляя геометрию и сетку разностей
+площади. Набор размеров для обучения V5 остаётся 9, 13 и 19.

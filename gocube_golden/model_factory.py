@@ -148,13 +148,17 @@ def inference_board_model(source, board: BoardSpec):
     if (not isinstance(source, (ScratchGraphNet, Torus9M137FiveChannelGraphNet))
             or not source.board.is_torus9_5ch or board.input_channels != 5):
         raise ValueError("Arena transfer requires a five-channel Torus9 network")
-    return _copy_to_board(source, board).eval().requires_grad_(False)
+    return _copy_to_board(source, board, inference_only=True).eval().requires_grad_(False)
 
 
-def _copy_to_board(source, board):
+def _copy_to_board(source, board, *, inference_only=False):
     architecture = source.architecture_id if isinstance(source, SizeConditionedGraphNet) else None
-    target = new_model(hidden=source.hidden, blocks=source.blocks_count, board=board,
-                       architecture_id=architecture)
+    if inference_only and architecture == MLV_ARCHITECTURE_ID:
+        target = MultiValueGraphNet(hidden=source.hidden, blocks=source.blocks_count,
+                                    board=board, inference_only=True)
+    else:
+        target = new_model(hidden=source.hidden, blocks=source.blocks_count, board=board,
+                           architecture_id=architecture)
     parameters = dict(source.named_parameters())
     if parameters.keys() != dict(target.named_parameters()).keys():
         raise ValueError("Incompatible parameter names for board transfer")
