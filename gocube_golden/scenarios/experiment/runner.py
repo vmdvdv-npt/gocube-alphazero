@@ -100,7 +100,7 @@ class ExperimentRunResult:
 
 def _write_json(path: Path, payload: Mapping[str, object]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    atomic_write_text(path, canonical_json(dict(payload)) + "\n")
+    atomic_write_text(path, canonical_json(dict(payload)) + "\n", strict=True)
 
 
 def _read_json(path: Path) -> Mapping[str, object]:
@@ -466,7 +466,7 @@ class ExperimentRunnerV2:
                                  "training": serialized["training"], "replay": serialized["replay"],
                                  "compatibility": serialized["compatibility"],
                                  "arena": {"enabled": False}, "stop_after_iterations": arm.generations})
-                raw_current = raw_record.get("current_checkpoint") if offline else None
+                raw_current = raw_record.get("current_checkpoint")
                 checkpoint = self.resolver.checkpoint(raw_current) if raw_current else parent
                 if raw_current:
                     completed = checkpoint.generation - parent.generation
@@ -507,16 +507,18 @@ class ExperimentRunnerV2:
                         raise ExperimentRunnerError(
                             f"arm {arm.arm_id} train_one returned a child with the wrong parent"
                         )
+                    raw_record["current_checkpoint"] = checkpoint.ref.to_dict()
+                    state["updated_at"] = self._now()
+                    _write_json(self.state_path, state)
                     if offline:
-                        raw_record["current_checkpoint"] = checkpoint.ref.to_dict()
-                        state["updated_at"] = self._now()
-                        _write_json(self.state_path, state)
                         self._notify_operator(
                             "GENERATION_COMMITTED", f"Offline arm {arm_id}: M{checkpoint.generation} committed.",
                             key_suffix=f"generation:{arm_id}:{checkpoint.ref.sha256}",
                             payload={"lineage_id": lineage_id, "arm_id": arm_id,
                                      "generation": checkpoint.generation,
                                      "checkpoint": checkpoint.ref.to_dict(), "selfplay_games": 0})
+                    from ...orchestrator_v2.workflow import operation_boundary
+                    operation_boundary()
                 self._validate_final(arm, parent, checkpoint)
                 raw_record["final_checkpoint"] = checkpoint.ref.to_dict()
                 state["updated_at"] = self._now()

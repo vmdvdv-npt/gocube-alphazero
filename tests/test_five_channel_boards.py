@@ -40,7 +40,7 @@ def scratch_parent(path, architecture_id=SCRATCH_ARCHITECTURE_ID):
     return raw
 
 
-@pytest.mark.parametrize("size", [9, 13, 19])
+@pytest.mark.parametrize("size", [9, 13, 16, 19])
 def test_board_transfer_selfplay_and_resume(tmp_path, size):
     torch.set_num_threads(1)
     board = BoardSpec(width=size, height=size, komi=1.5 if size == 9 else 2.5)
@@ -110,7 +110,7 @@ def test_same_size_wrong_geometry_and_tampering():
         load_model(raw)
 
 
-@pytest.mark.parametrize("board", [TORUS9, BoardSpec(13, 13, 2.5), BoardSpec(19, 19, 3.5)])
+@pytest.mark.parametrize("board", [TORUS9, BoardSpec(13, 13, 2.5), BoardSpec(16, 16, 3.5), BoardSpec(19, 19, 3.5)])
 def test_generation_uses_selected_board_for_shards_and_child(tmp_path, board):
     from types import SimpleNamespace
     from gocube_golden.artifact_graph import CheckpointRef, EffectiveConfig
@@ -228,7 +228,7 @@ def test_online_scratch_architecture_loads_through_serving_catalog(tmp_path):
     assert not playable.network.training
 
 
-@pytest.mark.parametrize("size", [9, 13, 19])
+@pytest.mark.parametrize("size", [9, 13, 16, 19])
 def test_replay_corruption(size):
     board = BoardSpec(size, size, 1.5 if size == 9 else 2.5)
     n = board.point_count

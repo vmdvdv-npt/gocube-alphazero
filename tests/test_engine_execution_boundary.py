@@ -116,9 +116,9 @@ def test_standalone_decision_cannot_wake_legacy_training(monkeypatch, tmp_path):
     assert not (tmp_path / 'decision.json').exists()
 
 
-def test_policy_target_mixture_requires_authority_before_accessing_inputs(tmp_path):
-    from gocube_golden.orchestrator_v2.policy_target_mixture import run
+def test_retired_policy_target_mixture_rejected_before_accessing_inputs(tmp_path):
+    from gocube_golden.orchestrator_v2.operator_job import compile_job, SCHEMA
 
-    with pytest.raises(RuntimeError, match="Orchestrator V2"):
-        run({}, runs_root=tmp_path)
+    with pytest.raises(ValueError, match="unknown fields: policy_target_mix"):
+        compile_job({"schema": SCHEMA, "run_id": "old", "policy_target_mix": {}}, runs_root=tmp_path)
     assert not list(tmp_path.iterdir())

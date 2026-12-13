@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import replace
-from datetime import datetime, timezone
 import fcntl
 import json
 import __main__
@@ -19,8 +18,8 @@ import time
 from types import SimpleNamespace
 from typing import Any, Mapping
 
-from ..process_supervision import atomic_write_json, atomic_write_text
-from ..provenance import canonical_json
+from ..process_supervision import atomic_write_text
+from ..provenance import canonical_json, sha256_fingerprint
 from ..run_storage import ACTIVE, RUNS_ROOT
 from ..telegram_notifier import TelegramError, telegram_test
 from ..notifications import coerce_event_sink, create_telegram_dispatcher, flush_all, migrate_legacy_storage, operator_event
@@ -28,7 +27,6 @@ from .arena_runner import ArenaRunRequest, ArenaRunnerV2
 from .artifact_resolver import ArtifactResolver
 from .continuous_training import ContinuousTrainingConfig, ContinuousTrainingRunnerV2
 from .contracts import StartsetRef
-from .generation_runner import OutputLineage
 from .pause import PausePaths
 from .execution_permit import (
     _child_execution_permit,
@@ -40,21 +38,10 @@ from .experiment_plan import ExperimentConfig
 from ..scenarios.calibration import CalibrationArm, CalibrationRunner
 from ..scenarios.experiment.runner import ExperimentRunnerV2
 from .immutable_runtime import execution_commit_from_lineage, resolve_execution_commit
-from .komi_calibration import KomiCalibrationConfig
-from ..scenarios.komi.runner import ProductionKomiCalibrationRunnerV2
-from .run_spec import RunMode, RunSpecV2, supervision_policy_for
-from .supervisor import SupervisorPolicy
+from .supervisor import supervision_policy_for
 from .topology_binding import TORUS_ARENA, evaluation_topology, get_topology_binding, torus_profile
 from .version import mark_v2_process
-from .workflow import WorkflowRunner, WorkflowSpec
-from .torus9_production import Torus9ProductionLineage
-from ..performance_tuning import (
-    Mode as TuningMode,
-    PerformanceTuningRunner,
-    Plan as TuningPlan,
-    ProductionTrainOneExecutor,
-    scientific_contract_fingerprint,
-)
+from .workflow import ARENA_SEARCH_FIELDS, WorkflowRunner, WorkflowSpec, _validate_fixed_search_options
 from tools.arena_engine import ArenaExecutionConfig, DEFAULT_MASTER_SEED
 
 
@@ -121,10 +108,16 @@ _ARENA_CONTROLLER_MODES = frozenset({
     "continuous",
     "experiment",
     "calibration",
-    "komi-calibration",
     "performance-tuning",
     "test",
 })
+
+
+def _require_workflow_owner():
+    owner = active_authority()
+    if owner is None or owner.mode not in {"workflow", "test"}:
+        raise RuntimeError("production action requires the operator workflow controller")
+    return owner
 
 
 def _require_controller_owned_arena() -> None:
@@ -147,21 +140,8 @@ def _continuous_config(payload: Mapping[str, object]) -> ContinuousTrainingConfi
     if missing:
         raise ValueError(f"continuous config is missing: {', '.join(missing)}")
     effective_config = raw["effective_config"]
-    # Workflow selection commonly resolves a scalar komi while the training
-    # action still receives the base effective config.  Apply it to the real
-    # immutable config contract here; a free-standing ``config.komi`` field
-    # must never be silently ignored by the training runner.
     if "komi" in raw:
-        from .komi_calibration import effective_config_with_komi
-        from ._continuous_training_core import _effective_config as normalize_effective_config
-
-        try:
-            effective_config = normalize_effective_config(effective_config)  # type: ignore[arg-type]
-            effective_config = effective_config_with_komi(
-                effective_config, float(raw["komi"])
-            )
-        except (TypeError, ValueError) as exc:
-            raise ValueError(f"continuous.komi cannot be applied to effective_config: {exc}") from exc
+        raise ValueError("set self_play.komi in the operator job so the driver validates targets and replay")
     selected_profile = raw.get("selected_profile", raw.get("execution_profile"))
     if isinstance(selected_profile, str):
         try:
@@ -197,41 +177,6 @@ def _experiment_config(payload: Mapping[str, object]) -> ExperimentConfig:
     return ExperimentConfig.from_dict(raw)
 
 
-def _komi_calibration_config(payload: Mapping[str, object]) -> KomiCalibrationConfig:
-    return KomiCalibrationConfig.from_dict(payload)
-
-
-def _request_parent_soft_stop(parent: object) -> None:
-    owner_root = Path(getattr(parent, "owner_root")).resolve()
-    control = owner_root / "control" / "soft-stop.json"
-    payload = {
-        "schema": "gocube-continuous-training-soft-stop-v1",
-        "requested_at": datetime.now(timezone.utc).isoformat(),
-        "requested_by": "komi-calibration",
-        "mode": "finish-current-generation-no-next-generation",
-    }
-    atomic_write_text(control, canonical_json(payload) + "\n")
-
-
-_ARENA_SEARCH_FIELDS = frozenset(
-    {
-        "simulations",
-        "mcts_simulations",
-        "cpuct",
-        "fpu",
-        "tree_reuse",
-        "watchdog",
-        "technical_move_limit",
-        "komi",
-        "root_noise",
-        "temperature",
-        "fast_search",
-        "resign",
-        "deterministic_tie_break",
-    }
-)
-
-
 def _arena_config(value: object) -> ArenaExecutionConfig:
     if isinstance(value, ArenaExecutionConfig):
         return value
@@ -249,7 +194,7 @@ def _arena_config(value: object) -> ArenaExecutionConfig:
             if target in raw:
                 raise ValueError(f"arena_config specifies both {source} and {target}")
             raw[target] = raw.pop(source)
-    unknown = set(raw) - set(ArenaExecutionConfig.__dataclass_fields__) - _ARENA_SEARCH_FIELDS
+    unknown = set(raw) - set(ArenaExecutionConfig.__dataclass_fields__) - ARENA_SEARCH_FIELDS
     unknown -= {"search", "evaluation"}
     if unknown:
         raise ValueError(
@@ -258,7 +203,7 @@ def _arena_config(value: object) -> ArenaExecutionConfig:
         )
     raw.pop("search", None)
     raw.pop("evaluation", None)
-    for field in _ARENA_SEARCH_FIELDS:
+    for field in ARENA_SEARCH_FIELDS:
         raw.pop(field, None)
     return ArenaExecutionConfig(**raw)
 
@@ -271,8 +216,8 @@ def _arena_search(raw: Mapping[str, object], config: ArenaExecutionConfig) -> di
         nested = {}
     if not isinstance(nested, Mapping):
         raise ValueError("Arena search/evaluation config must be an object")
-    if "search" in raw and isinstance(raw["search"], Mapping):
-        unknown = set(raw["search"]) - _ARENA_SEARCH_FIELDS
+    if nested:
+        unknown = set(nested) - ARENA_SEARCH_FIELDS
         if unknown:
             raise ValueError(
                 "Arena search contains unsupported fields: "
@@ -284,13 +229,11 @@ def _arena_search(raw: Mapping[str, object], config: ArenaExecutionConfig) -> di
                 f"Arena search field {key!r} conflicts with its top-level value"
             )
     values: dict[str, object] = {}
-    for key in _ARENA_SEARCH_FIELDS:
+    for key in ARENA_SEARCH_FIELDS:
         if key in nested:
             values[key] = nested[key]
         elif key in raw:
             values[key] = raw[key]
-    if type(values.get("tree_reuse", False)) is not bool:
-        raise ValueError("Arena search.tree_reuse must be a boolean")
     if "simulations" not in values and "mcts_simulations" in values:
         values["simulations"] = values.pop("mcts_simulations")
     elif "simulations" in values and "mcts_simulations" in values:
@@ -299,30 +242,7 @@ def _arena_search(raw: Mapping[str, object], config: ArenaExecutionConfig) -> di
         values["watchdog"] = values.pop("technical_move_limit")
     elif "watchdog" in values and "technical_move_limit" in values:
         raise ValueError("Arena search specifies both watchdog and technical_move_limit")
-    fixed = {
-        "root_noise": False,
-        "temperature": 0.0,
-        "fast_search": False,
-        "resign": False,
-        "deterministic_tie_break": True,
-    }
-    for key, expected in fixed.items():
-        if key not in values:
-            continue
-        actual = values[key]
-        if key == "temperature":
-            import math
-            try:
-                valid = math.isfinite(float(actual)) and float(actual) == 0.0
-            except (TypeError, ValueError):
-                valid = False
-        else:
-            valid = type(actual) is bool and actual is expected
-        if not valid:
-            raise ValueError(
-                f"Arena search.{key} is not supported by the Arena engine; "
-                f"the only supported value is {expected!r}"
-            )
+    _validate_fixed_search_options(values, "Arena search")
     return values
 
 
@@ -330,30 +250,7 @@ def _torus_profile_with_search(profile: str, search: Mapping[str, object]) -> st
     from tools.arena_profiles import get_profile
 
     parsed = get_profile(profile)
-    fixed = {
-        "root_noise": False,
-        "temperature": 0.0,
-        "fast_search": False,
-        "resign": False,
-        "deterministic_tie_break": True,
-    }
-    for key, expected in fixed.items():
-        if key not in search:
-            continue
-        actual = search[key]
-        if key == "temperature":
-            import math
-            try:
-                valid = math.isfinite(float(actual)) and float(actual) == 0.0
-            except (TypeError, ValueError):
-                valid = False
-        else:
-            valid = type(actual) is bool and actual is expected
-        if not valid:
-            raise ValueError(
-                f"Arena search.{key} is not supported by the Torus9 engine; "
-                f"the only supported value is {expected!r}"
-            )
+    _validate_fixed_search_options(search, "Arena search")
     komi = float(search.get("komi", getattr(parsed, "komi", 0.5)))
     simulations = int(search.get("simulations", getattr(parsed, "simulations", 64)))
     cpuct = float(search.get("cpuct", getattr(parsed, "cpuct", 1.25)))
@@ -404,11 +301,10 @@ def _standalone_arena_request(raw: Mapping[str, object], resolver: ArtifactResol
     profile = str(raw.get("profile") or binding.default_arena_profile(candidate.effective_config.config))
     search_source = dict(raw)
     if isinstance(raw_config, Mapping):
-        nested_search = raw_config.get("search")
-        if nested_search is not None:
-            search_source["search"] = nested_search
-        for key in _ARENA_SEARCH_FIELDS:
-            if key in raw_config and key not in search_source:
+        for key in ARENA_SEARCH_FIELDS | {"search", "evaluation"}:
+            if key in raw_config:
+                if key in search_source:
+                    raise ValueError(f"duplicate Arena search field {key}")
                 search_source[key] = raw_config[key]
     search = _arena_search(search_source, config)
     if transfer:
@@ -583,6 +479,7 @@ def _calibration_result_record(
 
 def run_calibration_from_config(payload: Mapping[str, object], *, runs_root: str | Path | None = None, arena_runner: object | None = None) -> list[dict[str, object]]:
     _require_file_backed_entrypoint()
+    _require_workflow_owner()
     raw = payload.get("calibration", payload)
     if not isinstance(raw, Mapping):
         raise ValueError("calibration config must be an object")
@@ -648,71 +545,9 @@ def run_calibration_from_config(payload: Mapping[str, object], *, runs_root: str
     return CalibrationRunner(scenario_arms, execute_arm).run()
 
 
-def run_komi_calibration_from_config(payload: Mapping[str, object], *, runs_root: str | Path | None = None, allow_code_rollover: bool | None = None, **runner_kwargs: Any) -> object:
-    _require_file_backed_entrypoint()
-    config = _komi_calibration_config(payload)
-    if allow_code_rollover is not None:
-        if type(allow_code_rollover) is not bool:
-            raise ValueError("allow_code_rollover must be a boolean")
-        config = replace(config, allow_code_rollover=allow_code_rollover)
-    resolver = runner_kwargs.pop("resolver", None) or ArtifactResolver(runs_root)
-    experiment_root = runner_kwargs.get("experiment_root")
-    root = Path(experiment_root).resolve() if experiment_root is not None else resolver.runs_root / "torus9" / "evaluations" / config.calibration_id
-    notifier = TelegramNotifier(_notification_paths(root))
-    arena_runner = runner_kwargs.pop("arena_runner", None) or ArenaRunnerV2(notifier=notifier)
-    if hasattr(arena_runner, "supervisor_policy"):
-        policy_source = payload.get("calibration", payload)
-        if not isinstance(policy_source, Mapping):
-            raise ValueError("calibration config must be an object")
-        setattr(arena_runner, "supervisor_policy", supervision_policy_for(policy_source, "calibration"))
-    child_training = runner_kwargs.pop("child_training", None)
-    calibration_config = config
-    if child_training is None:
-        def child_training(*, parent, config, output_lineage, first_generation):
-            del first_generation
-            production_arena = calibration_config.production_arena_config or ArenaExecutionConfig()
-            selected = float(config.config.arena.get("komi", config.config.self_play.get("komi", 0.5)))
-            profile = calibration_config.production_arena_profile
-            if profile == "torus9":
-                contract = calibration_config.arena_contract
-                profile = (
-                    f"torus9|komi={selected:g}|simulations={contract.simulations}"
-                    f"|cpuct={contract.cpuct:g}|fpu={contract.fpu:g}"
-                    f"|watchdog={contract.watchdog}|5ch"
-                )
-            continuous = ContinuousTrainingConfig(
-                parent_checkpoint=parent.ref,
-                lineage_id=output_lineage.lineage_id,
-                effective_config=config.config,
-                generations=calibration_config.generations,
-                arena_cadence=calibration_config.production_arena_cadence,
-                arena_config=production_arena,
-                arena_master_seed=calibration_config.production_arena_master_seed,
-                arena_profile=profile,
-                arena_workload={"model_gating": "off", "komi": selected},
-                allow_code_rollover=calibration_config.allow_code_rollover,
-            )
-            return ContinuousTrainingRunnerV2(continuous, resolver=resolver, arena_runner=arena_runner, notifier=notifier).run().final_checkpoint
-    stop_parent = runner_kwargs.pop("stop_parent", None) or _request_parent_soft_stop
-    try:
-        with _authority(mode="komi-calibration", topology="torus9", run_id=config.calibration_id):
-            runner = ProductionKomiCalibrationRunnerV2(
-                config,
-                arena_runner=arena_runner,
-                resolver=resolver,
-                experiment_root=root,
-                child_training=child_training,
-                stop_parent=stop_parent,
-                notifier=notifier,
-                **runner_kwargs,
-            )
-            return runner.run()
-    finally:
-        flush_all()
-
-
 def run_continuous_from_config(payload: Mapping[str, object], *, runs_root: str | Path | None = None, allow_code_rollover: bool | None = None, **runner_kwargs: Any) -> object:
     _require_file_backed_entrypoint()
+    _require_workflow_owner()
     config = _continuous_config(payload)
     if allow_code_rollover is not None:
         if type(allow_code_rollover) is not bool:
@@ -734,135 +569,9 @@ def run_continuous_from_config(payload: Mapping[str, object], *, runs_root: str 
         flush_all()
 
 
-def run_performance_tuning_from_config(payload: Mapping[str, object], *, runs_root: str | Path | None = None, **runner_kwargs: Any) -> object:
-    """Run the explicit, budgeted performance-tuning mode.
-
-    The plan prepares one normal production lineage through the existing
-    lineage factory.  ``dry_run`` validates and prints the plan without
-    creating the lineage, starting a child, or publishing an event.
-    """
-
-    _require_file_backed_entrypoint()
-    raw = payload.get("performance_tuning", payload)
-    if not isinstance(raw, Mapping):
-        raise ValueError("performance_tuning config must be an object")
-    required = ("tuning_id", "parent_checkpoint", "effective_config", "baseline", "modes", "measurement_budget")
-    missing = [key for key in required if key not in raw]
-    if missing:
-        raise ValueError("performance_tuning config is missing: " + ", ".join(missing))
-    resolver = runner_kwargs.pop("resolver", None) or ArtifactResolver(runs_root)
-    parent = resolver.checkpoint(raw["parent_checkpoint"])  # type: ignore[arg-type]
-    from ._continuous_training_core import _effective_config as normalize_effective_config
-
-    effective_config = normalize_effective_config(raw["effective_config"])  # type: ignore[arg-type]
-    topology = str(raw.get("topology", effective_config.topology))
-    if topology != effective_config.topology or topology != parent.topology:
-        raise ValueError("performance_tuning topology does not match the parent and effective config")
-    baseline = TuningMode.from_dict(raw["baseline"])  # type: ignore[arg-type]
-    raw_modes = raw["modes"]
-    if not isinstance(raw_modes, list):
-        raise ValueError("performance_tuning.modes must be a list")
-    modes = tuple(TuningMode.from_dict(item, label=f"modes[{index}]") for index, item in enumerate(raw_modes))
-    workers = raw.get("workers", effective_config.execution.get("workers"))
-    if type(workers) is not int or workers <= 0:
-        raise ValueError("performance_tuning workers must be a positive integer")
-    lineage_id = str(raw.get("lineage_id", raw.get("owner_id", f"tuning-{raw['tuning_id']}")))
-    owner_id = str(raw.get("owner_id", lineage_id))
-    predicted_root = resolver.runs_root / topology / ACTIVE / lineage_id
-    raw_contract = raw.get("measurement_contract", {})
-    if not isinstance(raw_contract, Mapping):
-        raise ValueError("performance_tuning.measurement_contract must be an object")
-    measurement_contract = dict(raw_contract)
-    measurement_contract.setdefault("expected_games", effective_config.self_play.get("games_per_iteration", effective_config.self_play.get("games")))
-    plan = TuningPlan(
-        tuning_id=str(raw["tuning_id"]),
-        topology=topology,
-        parent_checkpoint=parent.ref,
-        baseline=baseline,
-        modes=modes,
-        workers=workers,
-        scientific_config_fingerprint=scientific_contract_fingerprint(effective_config),
-        measurement_budget=raw["measurement_budget"],
-        measurement_contract=measurement_contract,
-        owner_id=owner_id,
-        owner_root=predicted_root,
-        execution_code_commit=None if raw.get("execution_code_commit") is None else str(raw["execution_code_commit"]),
-        device_characteristics=dict(raw.get("device_characteristics", {})),  # type: ignore[arg-type]
-        finish_behavior=str(raw.get("finish_behavior", "export_profile")),
-    )
-    dry_run = raw.get("dry_run", False)
-    if type(dry_run) is not bool:
-        raise ValueError("performance_tuning.dry_run must be a boolean")
-    if dry_run:
-        return PerformanceTuningRunner(plan, execute_generation=lambda **_kwargs: None).dry_run()
-    if plan.finish_behavior == "continue_training":
-        raise ValueError("standalone performance_tuning currently supports finish_behavior=export_profile only")
-    lineage_factory = runner_kwargs.pop("lineage_factory", None) or Torus9ProductionLineage(resolver.runs_root)
-    prepare_args = {
-        "topology": topology,
-        "lineage_id": lineage_id,
-        "parent": parent,
-        "effective_config": effective_config,
-        "experiment_id": f"performance-tuning-{plan.tuning_id}",
-        "arm_id": "performance-tuning",
-        "allow_code_rollover": bool(raw.get("allow_code_rollover", False)),
-    }
-    root, resolved_config = lineage_factory.prepare(**prepare_args)
-    manifest_path = Path(root) / "manifest.json"
-    try:
-        manifest_payload = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise RuntimeError("performance tuning owner manifest cannot be read") from exc
-    if not isinstance(manifest_payload, Mapping):
-        raise RuntimeError("performance tuning owner manifest is malformed")
-    execution_commit = manifest_payload.get("execution_code_commit", manifest_payload.get("git_commit"))
-    if not isinstance(execution_commit, str) or not execution_commit:
-        raise RuntimeError("performance tuning owner manifest has no execution code commit")
-    if plan.execution_code_commit is not None and plan.execution_code_commit != execution_commit:
-        raise ValueError("performance_tuning execution_code_commit does not match owner lineage")
-    if plan.execution_code_commit is None:
-        plan = replace(plan, execution_code_commit=execution_commit)
-    output_lineage = OutputLineage(topology, lineage_id, root)
-    train_one = runner_kwargs.pop("train_one", None) or ProductionTrainOne(
-        resolver=resolver,
-        supervisor_policy=supervision_policy_for(raw, "generation"),
-    )
-    executor = runner_kwargs.pop("execute_generation", None) or ProductionTrainOneExecutor(
-        train_one=train_one,
-        config=resolved_config,
-        output_lineage=output_lineage,
-        workers=workers,
-        resolver=resolver,
-    )
-
-    def read_metrics(_result: object, generation: int) -> Mapping[str, object]:
-        summary_path = root / f"iter-{generation:02d}-summary.json"
-        try:
-            summary = json.loads(summary_path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-            return {}
-        return summary if isinstance(summary, Mapping) else {}
-
-    event_sink = runner_kwargs.pop("event_sink", None)
-    if event_sink is None:
-        notifier = TelegramNotifier(_notification_paths(root))
-        event_sink = notifier
-    try:
-        with _authority(mode="performance-tuning", topology=topology, run_id=plan.tuning_id):
-            runner = PerformanceTuningRunner(
-                plan,
-                execute_generation=executor,
-                owner_root=root,
-                metrics_reader=read_metrics,
-                event_sink=event_sink,
-            )
-            return runner.run()
-    finally:
-        flush_all()
-
-
 def run_experiment_from_config(payload: Mapping[str, object], *, runs_root: str | Path | None = None, allow_code_rollover: bool | None = None, **runner_kwargs: Any) -> object:
     _require_file_backed_entrypoint()
+    _require_workflow_owner()
     config = _experiment_config(payload)
     if allow_code_rollover is not None:
         if type(allow_code_rollover) is not bool:
@@ -1276,7 +985,7 @@ def launch_operator_job(payload: Mapping[str, object], *, runs_root: str | Path 
                         check_only: bool = False, resume_only: bool = False,
                         recover_runtime: bool = False) -> dict[str, object]:
     """Accept parameters only; compile and delegate to the standard V2 controller."""
-    from .operator_job import compile_job, parse_job
+    from .operator_job import compile_job, execution_policy, new_parameters, registered_parameters, registration_root
     from .operator_rollover import require_completed_rollover
     from .immutable_runtime import ImmutableRuntimeManager
     from ..notifications.telegram import load_config
@@ -1284,16 +993,31 @@ def launch_operator_job(payload: Mapping[str, object], *, runs_root: str | Path 
     from .operator_guide import announce_guide
 
     guide = announce_guide()
-    normalized = parse_job(payload)
     root = Path(runs_root or RUNS_ROOT).resolve()
-    plan_root = root / normalized["topology"] / "orchestration" / "jobs" / normalized["run_id"]
+    plan_root = registration_root(payload, root)
     pin_path = plan_root / "execution-commit.json"
     saved_plan = plan_root / "resolved.json"
-    registered = load_v2_config(saved_plan) if saved_plan.is_file() else None
+    identity = load_v2_config(pin_path) if pin_path.is_file() else None
+    if identity is not None and ("submission_sha256" in identity) != ("registration_sha256" in identity):
+        raise ValueError("incomplete registration identity")
+    if identity is not None and not (saved_plan.is_file() and (plan_root / "parameters.json").is_file()):
+        raise ValueError("incomplete registered job")
+    registered = load_v2_config(saved_plan) if identity is not None else None
+    normalized = registered_parameters(payload, root) if registered is not None else new_parameters(payload, root)
     if registered is not None and "training" in normalized and registered.get("referee_default") != "golden-2":
         raise ValueError("LEGACY REFEREE BLOCKED. Старый план может запустить GOLDEN. Требуется отдельное разрешение оператора.")
-    pin = str(load_v2_config(pin_path)["commit"]) if pin_path.is_file() else None
-    resolved = compile_job(payload, runs_root=root, execution_commit=pin)
+    pin = str(identity["commit"]) if identity is not None else None
+    if identity is not None and "registration_sha256" in identity:
+        resolved = registered
+        spec = _workflow_spec_from_payload(resolved)
+        if (spec.workflow_id != normalized["run_id"] or spec.topology != normalized["topology"]
+                or resolved["execution_policy"] != execution_policy(normalized)):
+            raise ValueError("registered workflow or execution policy differs")
+    else:
+        # Old pins have no independent plan digest. Require the same expansion.
+        resolved = compile_job(normalized, runs_root=root, execution_commit=pin)
+        if registered is not None and (registered != resolved or normalized != load_v2_config(plan_root / "parameters.json")):
+            raise ValueError("different parameters or resolved plan for registered job")
     policy = resolved["execution_policy"]
     if policy["experimental_gns"]:
         print("ЭКСПЕРИМЕНТАЛЬНЫЙ GNS: " + json.dumps(policy, ensure_ascii=False), file=sys.stderr)
@@ -1308,7 +1032,9 @@ def launch_operator_job(payload: Mapping[str, object], *, runs_root: str | Path 
         owner = resolved["workflow"]["steps"][0]["config"]["lineage_id"]
     pause_paths = PausePaths(root / normalized["topology"] / ACTIVE / owner)
     from .operator_pause import arena_control_active
-    arena_workflow = arena_control_active(payload, root) or any(step["action"] == "arena" for step in resolved["workflow"]["steps"])
+    steps = resolved["workflow"]["steps"]
+    arena_workflow = (len(steps) != 1 or steps[0]["action"] != "continuous_training"
+                      or (registered is not None and arena_control_active(payload, root)))
     recovering_training = (not arena_workflow and pin_path.is_file()
                            and (resume_only or pause_paths.request.is_file()))
     if not configured and not recovering_training:
@@ -1335,13 +1061,24 @@ def launch_operator_job(payload: Mapping[str, object], *, runs_root: str | Path 
                 raise ValueError(f"Operator job {normalized['run_id']!r} already has different parameters; use a new run_id")
         commit = _entrypoint_code_identity()
         new_registration = not pin_path.exists()
-        if pin_path.exists():
-            commit = str(load_v2_config(pin_path)["commit"])
+        if (load_v2_config(pin_path) if pin_path.exists() else None) != identity:
+            raise ValueError("registration changed during preflight, retry with the registered job")
+        if identity is not None:
+            commit = pin
+        else:
+            submitted = sha256_fingerprint(payload)
+            identity = {"commit": commit, "submission_sha256": submitted,
+                        "registration_sha256": sha256_fingerprint([commit, submitted, normalized, resolved])}
+        workflow_state = plan_root.parent.parent / "workflows" / normalized["run_id"] / "state.json"
+        if registered is not None and workflow_state.is_file() and not resume_only:
+            state = load_v2_config(workflow_state)
+            if state["state"] == "PAUSED" and state.get("boundary_control"):
+                raise ValueError("workflow is paused, use resume")
         if resume_only and arena_workflow:
             from .operator_pause import arena_control
             status = arena_control(payload, root)
-            if status["controller_active"] or status["state"] != "SOFT_STOPPED":
-                raise ValueError("resume requires an idle SOFT_STOPPED workflow")
+            if status["controller_active"] or status["state"] not in {"SOFT_STOPPED", "PAUSED"}:
+                raise ValueError("resume requires an idle SOFT_STOPPED or PAUSED workflow")
         elif resume_only:
             from .operator_pause import RegisteredTraining
             existing = RegisteredTraining(payload, root).authorize_resume()
@@ -1361,13 +1098,14 @@ def launch_operator_job(payload: Mapping[str, object], *, runs_root: str | Path 
             runtime = recover_generation_runtime(spec=resolved_spec, runs_root=root, repo_root=_repo_root(), commit=commit)
         else:
             runtime = ImmutableRuntimeManager(_repo_root()).ensure(commit)
+        if new_registration:
+            atomic_write_text(plan_root / "operator-guide.json", canonical_json(guide) + "\n", strict=True)
+        # Publish the pin last. Until then there is no launchable registration.
         for name, value in (("parameters.json", normalized), ("resolved.json", resolved),
-                            ("execution-commit.json", {"commit": commit})):
+                            ("execution-commit.json", identity)):
             path = plan_root / name
             if not path.exists():
-                atomic_write_text(path, canonical_json(value) + "\n")
-        if new_registration:
-            atomic_write_text(plan_root / "operator-guide.json", canonical_json(guide) + "\n")
+                atomic_write_text(path, canonical_json(value) + "\n", strict=True)
         with _authority(
             mode="workflow",
             topology=resolved_spec.topology,
@@ -1430,6 +1168,9 @@ def run_workflow_from_config(
     if not isinstance(raw, Mapping):
         raise ValueError("workflow/scenario config must be an object")
     spec = WorkflowSpec.from_dict(raw)
+    owner = _require_workflow_owner()
+    if owner.mode != "test" and (owner.topology != spec.topology or owner.run_id != spec.workflow_id):
+        raise RuntimeError("controller identity does not match workflow")
     root = (
         Path(runs_root or RUNS_ROOT).resolve()
         / spec.topology
@@ -1500,21 +1241,9 @@ def run_workflow_from_config(
         ),
     )
 
-    def policy_target_mixture_action(*, config, **_):
-        from .policy_target_mixture import run
-        run_id = str(config["run_id"])
-        with _authority(mode="performance-tuning", topology="torus9", run_id=run_id):
-            with _child_execution_permit(
-                action_type="training", topology="torus9", run_id=run_id,
-                code_identity=_entrypoint_code_identity(),
-            ):
-                return run(config, runs_root=runs_root or RUNS_ROOT)
-
-    handlers.setdefault("policy_target_mixture", policy_target_mixture_action)
     try:
-        with _authority(mode="workflow", topology=spec.topology, run_id=spec.workflow_id):
-            state = WorkflowRunner(spec, root=root, handlers=handlers).run(on_acquired=on_acquired)
-        if state["state"] == "PAUSED" and len(spec.steps) == 1:
+        state = WorkflowRunner(spec, root=root, handlers=handlers).run(on_acquired=on_acquired)
+        if state["state"] == "PAUSED" and len(spec.steps) == 1 and not state.get("boundary_control"):
             outputs = state["steps"][spec.steps[0].step_id]["outputs"]
             plan = root.parent.parent / "jobs" / spec.workflow_id
             if (plan / ".registration.lock").is_file():
@@ -1522,34 +1251,6 @@ def run_workflow_from_config(
         return state
     finally:
         flush_all()
-
-
-def run_spec(payload: Mapping[str, object], *, runs_root: str | Path | None = None, **runner_kwargs: Any) -> object:
-    spec = RunSpecV2.from_dict(payload)
-    if active_authority() is None:
-        if spec.mode in {RunMode.ARENA, RunMode.EVALUATION}:
-            raise RuntimeError(
-                "Standalone Arena run-specs are disabled; launch Arena through "
-                "the Orchestrator V2 workflow/operator controller."
-            )
-        raise RuntimeError(
-            "Direct V2 run-specs are disabled; launch production work through "
-            "the single gocube-operator-job-v1 file."
-        )
-    wrapped = {spec.mode.value: dict(spec.payload)}
-    if spec.mode is RunMode.CONTINUOUS:
-        return run_continuous_from_config(wrapped, runs_root=runs_root, **runner_kwargs)
-    if spec.mode is RunMode.PERFORMANCE_TUNING:
-        return run_performance_tuning_from_config(wrapped, runs_root=runs_root, **runner_kwargs)
-    if spec.mode in {RunMode.ARENA, RunMode.EVALUATION}:
-        return run_arena_from_config(wrapped, runs_root=runs_root, **runner_kwargs)
-    if spec.mode is RunMode.EXPERIMENT:
-        return run_experiment_from_config(wrapped, runs_root=runs_root, **runner_kwargs)
-    if spec.mode is RunMode.CALIBRATION:
-        return run_calibration_from_config(wrapped, runs_root=runs_root, **runner_kwargs)
-    if spec.mode in {RunMode.WORKFLOW, RunMode.SCENARIO}:
-        return run_workflow_from_config(wrapped, runs_root=runs_root, **runner_kwargs)
-    raise AssertionError(spec.mode)
 
 
 def drain_notifications(root: str | Path, *, timeout: float = 7.0) -> dict[str, int]:
@@ -1584,10 +1285,6 @@ def main(argv: list[str] | None = None) -> int:
     summary.add_argument('--runs-root', type=Path, default=RUNS_ROOT)
     summary.add_argument('--check', action='store_true')
     summary.set_defaults(kind='experiment-summary')
-    command = subparsers.add_parser("run", help="run one declarative Orchestrator V2 run-spec")
-    command.add_argument("config", type=Path)
-    command.add_argument("--runs-root", type=Path, default=RUNS_ROOT)
-    command.set_defaults(kind="run")
     diagnostic = subparsers.add_parser("register-diagnostic-checkpoint", help="register a pinned diagnostic snapshot for Arena only")
     diagnostic.add_argument("config", type=Path)
     diagnostic.add_argument("--runs-root", type=Path, default=RUNS_ROOT)
@@ -1622,27 +1319,15 @@ def main(argv: list[str] | None = None) -> int:
         if name == "dataset-audit":
             diagnostic.add_argument("--runs-root", type=Path, default=RUNS_ROOT)
         diagnostic.set_defaults(kind=name)
-    audit = subparsers.add_parser("b64-perf-audit", help="bounded in-memory B64 diagnostic; no artifact publication")
-    audit.add_argument("config", type=Path)
-    audit.set_defaults(kind="b64-perf-audit")
-    pilot = subparsers.add_parser(
-        "d270-policy-target-pilot",
-        help="bounded offline reanalysis and policy-target transfer diagnostic",
-    )
-    pilot.add_argument("config", type=Path)
-    pilot.add_argument("--check", action="store_true", help="verify provenance, target alignment, and frozen sample plan without writing, search, or training")
-    pilot.set_defaults(kind="d270-policy-target-pilot")
-    for name in ("continuous", "performance-tuning", "experiment", "komi-calibration", "workflow"):
-        command = subparsers.add_parser(name, help=f"legacy-compatible V2 {name} JSON plan")
-        command.add_argument("config", type=Path)
-        command.add_argument("--runs-root", type=Path, default=RUNS_ROOT)
-        command.add_argument("--allow-code-rollover", action="store_true", default=None)
-        if name == "workflow":
-            command.add_argument("--controller", action="store_true", help=argparse.SUPPRESS)
-            command.add_argument("--startup-ready-fd", type=int, help=argparse.SUPPRESS)
-        command.set_defaults(kind=name)
+    arguments = sys.argv[1:] if argv is None else argv
+    if arguments[:1] == ["workflow"] and "--controller" in arguments:
+        controller = subparsers.add_parser("workflow")
+        controller.add_argument("config", type=Path)
+        controller.add_argument("--runs-root", type=Path, required=True)
+        controller.add_argument("--controller", action="store_true", required=True)
+        controller.add_argument("--startup-ready-fd", type=int)
+        controller.set_defaults(kind="workflow")
     args = parser.parse_args(argv)
-    from .operator_pause import arena_control_active
     if args.kind == "guide":
         print(read_guide())
         return 0
@@ -1666,16 +1351,6 @@ def main(argv: list[str] | None = None) -> int:
     if args.kind == "drain":
         print(json.dumps(drain_notifications(args.root, timeout=args.timeout), sort_keys=True))
         return 0
-    if args.kind == "workflow" and not getattr(args, "controller", False):
-        raise SystemExit(
-            "Direct workflow launches are disabled; use the single "
-            "gocube-operator-job-v1 file."
-        )
-    if args.kind in {"run", "continuous", "performance-tuning", "experiment", "komi-calibration"}:
-        raise SystemExit(
-            "Direct V2 launches are disabled; use the single "
-            "gocube-operator-job-v1 file."
-        )
     payload = load_v2_config(args.config)
     result: object
     if args.kind == "dataset-audit":
@@ -1692,31 +1367,9 @@ def main(argv: list[str] | None = None) -> int:
         if not args.check:
             _require_committed_job_code()
         result = publish_experiment_summary(payload, runs_root=args.runs_root, check_only=args.check)
-    elif args.kind == "d270-policy-target-pilot":
-        from ..offline_policy_target_pilot import check as check_policy_target_pilot
-        if args.check:
-            result = check_policy_target_pilot(payload)
-        else:
-            raise ValueError("D270 uses the legacy GOLDEN search adapter. Execution blocked.")
-    elif args.kind == "b64-perf-audit":
-        with _authority(mode="performance-tuning", topology="torus9", run_id="b64-perf-audit"):
-            with _child_execution_permit(action_type="training", topology="torus9",
-                                         run_id="b64-perf-audit", code_identity=_entrypoint_code_identity()):
-                subprocess.run([sys.executable, "-m", "gocube_golden.b64_perf_audit", str(args.config.resolve())], check=True)
-        result = {"output": payload["output"]}
-    elif args.kind == "stop-after-arena" or (
-        args.kind in {"status", "stop"} and (arena_control_active(payload, args.runs_root) or any(
-            payload.get(k) for k in ("arenas", "winner_selection", "replay_budget", "final_arena", "ab_tests")))
-    ):
-        from .operator_pause import arena_control
-        result = arena_control(payload, args.runs_root, request_stop=args.kind != "status")
-    elif args.kind in {"pause", "status", "stop"}:
-        from .operator_pause import RegisteredTraining
-        control = RegisteredTraining(payload, args.runs_root)
-        if args.kind == "stop":
-            result = control.stop()
-        else:
-            result = control.pause(_publish_pause_confirmation) if args.kind == "pause" else control.status()
+    elif args.kind in {"stop-after-arena", "pause", "status", "stop"}:
+        from .operator_pause import workflow_control
+        result = workflow_control(payload, args.runs_root, args.kind, _publish_pause_confirmation)
     elif args.kind == "resume":
         launch_operator_job(payload, runs_root=args.runs_root, check_only=True)
         result = launch_operator_job(payload, runs_root=args.runs_root, resume_only=True)
@@ -1757,10 +1410,11 @@ def main(argv: list[str] | None = None) -> int:
                 raise RuntimeError(
                     "workflow controller requires the internal startup handshake"
                 )
-            result = run_workflow_from_config(
-                payload, runs_root=args.runs_root,
-                on_acquired=lambda: _send_controller_ready(startup_ready_fd, spec, _entrypoint_code_identity()),
-            )
+            with _authority(mode="workflow", topology=spec.topology, run_id=spec.workflow_id):
+                result = run_workflow_from_config(
+                    payload, runs_root=args.runs_root,
+                    on_acquired=lambda: _send_controller_ready(startup_ready_fd, spec, _entrypoint_code_identity()),
+                )
         finally:
             _close_startup_fd(startup_ready_fd)
     else:
@@ -1777,6 +1431,6 @@ if __name__ == "__main__":
 
 
 __all__ = [
-    "load_v2_config", "run_arena_from_config", "run_calibration_from_config", "run_continuous_from_config", "run_performance_tuning_from_config",
-    "run_experiment_from_config", "run_komi_calibration_from_config", "run_workflow_from_config", "run_spec", "drain_notifications",
+    "load_v2_config", "run_arena_from_config", "run_calibration_from_config", "run_continuous_from_config",
+    "run_experiment_from_config", "run_workflow_from_config", "drain_notifications",
 ]

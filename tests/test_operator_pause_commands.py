@@ -26,7 +26,7 @@ def test_public_commands_pause_at_arena_boundary_and_resume_same_workflow(
     monkeypatch.setattr(pause, "POLL_SECONDS", .01)
     events = RecordingEventSink()
     runner, train, arena, resolver, _ = _runner(tmp_path, generations=2, cadence=1, notifier=events)
-    params = {"schema": operator_job.SCHEMA, "run_id": runner.config.lineage_id,
+    params = {"schema": operator_job.SCHEMA, "profile": "historical-v1", "run_id": runner.config.lineage_id,
               "parent": "source/update-2400", "training": {"iterations": 2}}
     file = tmp_path / "parameters.json"
     atomic_write_json(file, params)
@@ -96,8 +96,11 @@ def test_public_commands_pause_at_arena_boundary_and_resume_same_workflow(
         def continuous(**kwargs):
             out = runner.run()
             return {"lineage_root": str(out.lineage_root), "state": out.state}
-        return entry.run_workflow_from_config(entry.load_v2_config(launched[-1]), runs_root=resolver.runs_root,
-                                              workflow_handlers={"continuous_training": continuous})
+        from gocube_golden.orchestrator_v2.execution_permit import _test_authority
+        with _test_authority():
+            return entry.run_workflow_from_config(
+                entry.load_v2_config(launched[-1]), runs_root=resolver.runs_root,
+                workflow_handlers={"continuous_training": continuous})
 
     with ThreadPoolExecutor(max_workers=1) as executor:
         future = executor.submit(run_workflow)

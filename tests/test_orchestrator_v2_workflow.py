@@ -13,7 +13,7 @@ from gocube_golden.orchestrator_v2.execution_permit import (
     _production_authority,
 )
 import gocube_golden.orchestrator_v2.execution_permit as execution_permit
-from gocube_golden.orchestrator_v2.run_spec import RunSpecV2
+from gocube_golden.orchestrator_v2.supervisor import supervision_policy_for
 from gocube_golden.orchestrator_v2.workflow import (
     WorkflowControllerLease,
     WorkflowError,
@@ -24,24 +24,23 @@ from gocube_golden.orchestrator_v2.production_entrypoint import _continuous_conf
 from tools.arena_profiles import get_profile
 
 
-def test_run_spec_validates_supervision_and_run_owned_search() -> None:
-    spec = RunSpecV2.from_dict(
-        {
-            "mode": "arena",
-            "arena": {
-                "search": {"simulations": 256, "cpuct": 2.0, "fpu": -0.25},
-                "supervision": {
-                    "default": {"max_retries": 1},
-                    "arena": {"progress_timeout_seconds": 90.0},
-                },
-            },
-        }
-    )
-    assert spec.supervision["arena"]["progress_timeout_seconds"] == 90.0
+def test_supervision_overrides_validate_all_actions():
+    policy = supervision_policy_for({"supervision": {
+        "default": {"max_retries": 1}, "arena": {"progress_timeout_seconds": 90.0},
+    }}, "arena")
+    assert policy.max_retries == 1 and policy.progress_timeout_seconds == 90.0
     with pytest.raises(ValueError, match="unsupported"):
-        RunSpecV2.from_dict(
-            {"mode": "arena", "arena": {"search": {"historical_whitelist": True}}}
-        )
+        supervision_policy_for({"supervision": {"arena": {"typo": 1}}}, "generation")
+    with pytest.raises(ValueError, match="conflicting"):
+        supervision_policy_for({"supervision": {"default": {}, "max_retries": 1}}, "generation")
+
+
+@pytest.mark.parametrize("search", [{"historical_whitelist": True}, {"temperature": 1.0}])
+def test_workflow_rejects_unsupported_search(search):
+    with pytest.raises(ValueError):
+        WorkflowSpec.from_dict({"workflow_id": "bad", "topology": "torus9", "steps": [
+            {"step_id": "a", "action": "arena", "config": {"arena_config": {"search": search}}}
+        ]})
 
 
 def test_workflow_controller_lease_is_durable_and_cleans_up_its_own_token(tmp_path: Path) -> None:
@@ -55,14 +54,6 @@ def test_workflow_controller_lease_is_durable_and_cleans_up_its_own_token(tmp_pa
         assert record["pid"] == os.getpid()
         assert record["process_group"] == os.getpgid(os.getpid())
     assert not (root / "runtime" / "controller.json").exists()
-    with pytest.raises(ValueError, match="unsupported"):
-        RunSpecV2.from_dict(
-            {"mode": "arena", "arena": {"supervision": {"arena": {"typo": 1}}}}
-        )
-    with pytest.raises(ValueError, match="only supported value"):
-        RunSpecV2.from_dict(
-            {"mode": "arena", "arena": {"search": {"temperature": 1.0}}}
-        )
 
 
 def test_torus_search_parameters_are_evaluation_owned() -> None:
@@ -325,40 +316,10 @@ def test_workflow_rejects_invalid_calibration_result_for_selection(tmp_path: Pat
         ).run()
 
 
-def test_selected_komi_is_applied_to_real_effective_config() -> None:
-    config = _continuous_config(
-        {
-            "parent_checkpoint": {
-                "topology": "torus9",
-                "lineage_id": "parent",
-                "checkpoint_id": "M0",
-                "generation": 0,
-                "path": "checkpoints/M0.pt",
-                "sha256": "sha256:" + "1" * 64,
-            },
-            "lineage_id": "selected",
-            "effective_config": {
-                "topology": "torus9",
-                "compatibility": {"topology": "torus9", "rules": {"komi": 0.5}},
-                "self_play": {"komi": 0.5},
-                "arena": {"komi": 0.5},
-            },
-            "komi": 2.5,
-            "generations": 0,
-            "arena_cadence": 1,
-            "arena_config": {
-                "games": 2,
-                "workers": 1,
-                "games_per_worker": 1,
-                "inference_batch_rows": 1,
-                "device": "cpu",
-                "strict_production": False,
-            },
-        }
-    )
-    assert config.effective_config.self_play["komi"] == 2.5
-    assert config.effective_config.arena["komi"] == 2.5
-    assert config.effective_config.compatibility["rules"]["komi"] == 2.5
+def test_scalar_komi_cannot_override_validated_targets():
+    with pytest.raises(ValueError, match="self_play.komi"):
+        _continuous_config({"parent_checkpoint": {}, "lineage_id": "selected",
+                            "effective_config": {}, "komi": 2.5, "arena_cadence": 1, "arena_config": {}})
 
 
 def test_soft_stopped_training_resumes_before_dependent_steps(tmp_path):
@@ -386,3 +347,98 @@ def test_soft_stopped_training_resumes_before_dependent_steps(tmp_path):
     assert run()["state"] == "COMPLETED"
     assert run()["state"] == "COMPLETED"
     assert attempts == [False, True]
+
+
+def test_two_workflow_ids_cannot_admit_same_lineage(tmp_path):
+    def runner(name):
+        return WorkflowRunner(WorkflowSpec.from_dict({
+            "workflow_id": name, "topology": "torus9", "steps": [
+                {"step_id": "train", "action": "continuous_training", "config": {"lineage_id": "shared"}}]
+        }), root=tmp_path / name, handlers={"continuous_training": lambda **kw: {}})
+
+    with runner("first")._exclusive_lock():
+        with pytest.raises(WorkflowError, match="already managed"):
+            runner("second").run()
+    assert not (tmp_path / "second/state.json").exists()
+    assert runner("second").run()["state"] == "COMPLETED"
+
+
+@pytest.mark.parametrize("operation,expected", [("pause", "PAUSED"), ("stop", "SOFT_STOPPED")])
+def test_control_survives_interrupted_boundary_write(tmp_path, monkeypatch, operation, expected):
+    from gocube_golden.orchestrator_v2.operator_pause import workflow_control
+    from gocube_golden.orchestrator_v2.operator_job import parse_job, SCHEMA
+    from gocube_golden.process_supervision import atomic_write_json
+
+    payload = {"schema": SCHEMA, "run_id": "mixed", "parent": "base/M1", "training": {"iterations": 1},
+               "arenas": [{"id": "final", "candidate": "base/M1", "reference": "base/M0"}]}
+    base = tmp_path / "torus9/orchestration"
+    plan = base / "jobs/mixed"
+    raw = {"workflow_id": "mixed", "topology": "torus9", "steps": [
+        {"step_id": "train", "action": "continuous_training", "config": {"lineage_id": "mixed"}},
+        {"step_id": "evaluate", "action": "arena", "dependencies": ["train"], "config": {}}]}
+    atomic_write_json(plan / "parameters.json", parse_job(payload))
+    atomic_write_json(plan / "resolved.json", {"workflow": raw})
+    seen = []
+
+    def train(**kwargs):
+        seen.append("train")
+        for _ in range(2):
+            status = workflow_control(payload, tmp_path, operation, None)
+            assert status["pending_operation"] == operation
+        return {"state": "COMPLETED"}
+
+    runner = WorkflowRunner(WorkflowSpec.from_dict(raw), root=base / "workflows/mixed",
+                            handlers={"continuous_training": train, "arena": lambda **kw: seen.append("arena")})
+    original = runner._persist
+
+    def fault(state, **kwargs):
+        if state["state"] == expected:
+            raise OSError("lost before receipt")
+        original(state, **kwargs)
+
+    with monkeypatch.context() as m:
+        m.setattr(runner, "_persist", fault)
+        with pytest.raises(OSError, match="lost before receipt"):
+            runner.run()
+    assert runner.run()["state"] == expected
+    assert seen == ["train"]
+    assert not workflow_control(payload, tmp_path, "status", None)["controller_active"]
+    assert runner.run()["state"] == "COMPLETED"
+    assert seen == ["train", "arena"]
+
+
+def test_invalid_arena_cannot_commit_a_standalone_series(tmp_path):
+    spec = WorkflowSpec.from_dict({"workflow_id": "series", "topology": "torus9", "steps": [
+        {"step_id": "first", "action": "arena", "config": {}},
+        {"step_id": "next", "action": "arena", "config": {}, "dependencies": ["first"]},
+    ]})
+    seen = []
+
+    def invalid(step, **kwargs):
+        seen.append(step.step_id)
+        return {"validity": "TECHNICAL"}
+
+    runner = WorkflowRunner(spec, root=tmp_path, handlers={"arena": invalid})
+    assert runner.run()["state"] == runner.run()["state"] == "STOPPED"
+    assert seen == ["first"]
+
+
+def test_failed_training_result_blocks_completion(tmp_path):
+    spec = WorkflowSpec.from_dict({"workflow_id": "unfinished", "topology": "torus9", "steps": [
+        {"step_id": "train", "action": "continuous_training", "config": {}}
+    ]})
+    runner = WorkflowRunner(spec, root=tmp_path, handlers={"continuous_training": lambda **kw: {"state": "FAILED"}})
+    with pytest.raises(WorkflowError, match="unfinished"):
+        runner.run()
+    assert json.loads(runner.state_path.read_text())["state"] == "FAILED"
+
+
+def test_experiment_result_can_include_frozen_contract(tmp_path):
+    from gocube_golden.artifact_graph import EffectiveConfig
+
+    spec = WorkflowSpec.from_dict({"workflow_id": "frozen", "topology": "torus9", "steps": [
+        {"step_id": "ab", "action": "experiment", "config": {}}
+    ]})
+    cfg = EffectiveConfig(topology="torus9", compatibility={"input_channels": 5}, training={"optimizer": "Adam"})
+    runner = WorkflowRunner(spec, root=tmp_path, handlers={"experiment": lambda **kw: cfg})
+    assert runner.run()["steps"]["ab"]["outputs"]["training"]["optimizer"] == "Adam"

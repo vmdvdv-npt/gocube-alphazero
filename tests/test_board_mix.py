@@ -206,7 +206,7 @@ def test_full_width_cuda_batches_share_adam(tmp_path, architecture):
                 assert torch.isfinite(grad).all() and bool(grad.any()) == (board != TORUS9)
 
 
-@pytest.mark.parametrize("size", ["13", "19"])
+@pytest.mark.parametrize("size", ["13", "16", "19"])
 def test_trace_reconstructs_last_point_and_pass(size):
     from dataclasses import replace
     from gocube_golden import torus9_monolith as core

@@ -29,7 +29,6 @@ RUN_OWNED_TUNABLES = (
 _ORIGINAL_PROFILE_LOADER = _contract.load_torus9_current_profile
 _ORIGINAL_PROFILE_VALIDATOR = _contract.validate_torus9_current_profile
 _PROFILE_LOADER_INSTALLED = False
-_RUN_SPEC_INSTALLED = False
 _TELEGRAM_INSTALLED = False
 _SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 
@@ -257,72 +256,6 @@ def install_selfplay_boundary(module: object) -> None:
     setattr(module, "_validate_current_scientific_boundary", validate_boundary)
 
 
-def _run_owned_tunables_from_spec(spec: object) -> dict[str, object]:
-    profile = getattr(getattr(spec, "orchestrator_spec"), "profile_payload")
-    payload = getattr(spec, "payload")
-    self_play = profile["self_play"]
-    training = profile["training"]
-    replay = profile["replay"]
-    arena = payload["arena"]
-    return {
-        "learning_rate": float(training["learning_rate"]),
-        "replay_generations": int(replay["generations"]),
-        "replay_cap": replay["cap"],
-        "replay_window": str(replay.get("window", "")),
-        "self_play_mcts_simulations": int(self_play["mcts_simulations"]),
-        "arena_every_generations": int(arena["every_generations"]),
-    }
-
-
-def install_run_spec_policy() -> None:
-    """Make Torus9 profile fingerprint descriptive for run-owned knobs.
-
-    The resolved full profile fingerprint is still persisted in the lineage.
-    A stale static ``expected_profile_fingerprint`` cannot reject a Torus9 run
-    merely because an operator changed one of the run-owned tuning values.
-    """
-    global _RUN_SPEC_INSTALLED
-    if _RUN_SPEC_INSTALLED:
-        return
-    from . import run_spec as module
-
-    original_resolve = module._resolve_profile
-    original_create = module.StrictProductionTrainingOrchestrator.create
-
-    def resolve_profile(repo_root: Path, payload: Mapping[str, object]):
-        profile_ref = str(payload.get("profile_path", "")).strip()
-        if profile_ref:
-            relative = Path(profile_ref)
-            candidate = (repo_root / relative).resolve() if not relative.is_absolute() else relative
-            try:
-                raw = json.loads(candidate.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                raw = None
-            if isinstance(raw, Mapping) and raw.get("profile_id") == _contract.TORUS9_CURRENT_PROFILE_ID:
-                if relative.is_absolute() or ".." in relative.parts or repo_root.resolve() not in candidate.parents:
-                    raise ValueError("profile_path must be repo-relative and remain inside repository root")
-                profile = load_torus9_run_profile(candidate)
-                return candidate, profile, str(profile["profile_fingerprint"])
-        return original_resolve(repo_root, payload)
-
-    def create(self: object, *, parent_checkpoint: Mapping[str, object] | None = None) -> None:
-        original_create(self, parent_checkpoint=parent_checkpoint)
-        strict_spec = getattr(self, "strict_run_spec")
-        orchestrator_spec = getattr(strict_spec, "orchestrator_spec")
-        # This policy is Torus9-specific.  The universal orchestrator must keep
-        # working unchanged for Cube and future adapters.
-        if getattr(orchestrator_spec, "topology", None) != "torus9":
-            return
-        manifest_path = getattr(self, "paths").manifest
-        manifest = module.read_json(manifest_path)
-        manifest["operator_tunables"] = _run_owned_tunables_from_spec(strict_spec)
-        module.atomic_write_json(manifest_path, manifest)
-
-    module._resolve_profile = resolve_profile
-    module.StrictProductionTrainingOrchestrator.create = create
-    _RUN_SPEC_INSTALLED = True
-
-
 def install_telegram_start_notification() -> None:
     global _TELEGRAM_INSTALLED
     if _TELEGRAM_INSTALLED:
@@ -369,7 +302,6 @@ __all__ = [
     "RUN_OWNED_TUNABLES",
     "RunOwnedTorus9SelfPlaySearchContract",
     "install_profile_loader",
-    "install_run_spec_policy",
     "install_selfplay_boundary",
     "install_telegram_start_notification",
     "load_torus9_run_profile",

@@ -15,7 +15,6 @@ from gocube_golden.orchestrator_v2.execution_permit import (
 )
 from gocube_golden.orchestrator_v2.operator_messages import format_arena_started, format_training_started
 from gocube_golden.orchestrator_v2.production_generation import ProductionTrainOne
-from gocube_golden.orchestrator_v2.run_spec import RunMode, RunSpecV2
 from gocube_golden.orchestrator_v2.topology_binding import get_topology_binding
 from gocube_golden.orchestrator_v2.version import mark_v2_process, require_v2_process
 from tools.arena import run_arena
@@ -138,15 +137,6 @@ def test_topology_binding_supports_torus_and_cube_profiles_without_golden_whitel
         "cube-v2|size=4|simulations=256|cpuct=2.0|fpu=-0.25|watchdog=777"
     )
     assert cube_binding.validate_arena_profile(independent_profile.profile_id, cube) == independent_profile.profile_id
-
-
-def test_universal_run_spec_covers_all_production_modes() -> None:
-    for mode in ("continuous", "arena", "evaluation", "experiment", "calibration"):
-        spec = RunSpecV2.from_dict({"schema": "gocube-orchestrator-v2-run-spec-v1", "mode": mode, mode: {"id": "x"}})
-        assert spec.mode is RunMode(mode)
-        assert spec.payload["id"] == "x"
-    with pytest.raises(ValueError, match="unsupported"):
-        RunSpecV2.from_dict({"mode": "bespoke-launcher"})
 
 
 def test_operator_start_messages_are_multiline_and_resolved() -> None:

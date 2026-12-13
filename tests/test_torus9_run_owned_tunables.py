@@ -15,7 +15,6 @@ from gocube_golden import (
     Torus9TrainingAdapter,
     load_torus9_current_profile,
 )
-from gocube_golden.run_spec import StrictRunSpec
 from gocube_golden.torus9_contract import (
     TORUS9_CURRENT_ARCHITECTURE_ID,
     TORUS9_CURRENT_PROFILE_ID,
@@ -245,21 +244,6 @@ def test_replay6_bootstrap_evicts_to_40k_instead_of_rejecting_source_total(
     assert replay.rows[0]["replay_row_id"] == "M42:2000"
     assert replay.rows[-1]["replay_row_id"] == "M47:6999"
     assert {int(row["source_generation"]) for row in replay.rows} == set(range(42, 48))
-
-
-def test_torus9_run_spec_ignores_stale_expected_profile_fingerprint(tmp_path: Path) -> None:
-    repo_root = Path(__file__).resolve().parents[1]
-    source = repo_root / "configs" / "gocube" / "torus9_plateau_exit_production_v1.json"
-    payload = json.loads(source.read_text(encoding="utf-8"))
-    payload["expected_profile_fingerprint"] = "sha256:" + "0" * 64
-    spec_path = tmp_path / "run-spec.json"
-    spec_path.write_text(json.dumps(payload), encoding="utf-8")
-
-    spec = StrictRunSpec.load(spec_path, repo_root=repo_root)
-    assert spec.orchestrator_spec.profile_payload["training"]["learning_rate"] == pytest.approx(0.0003)
-    assert spec.orchestrator_spec.profile_payload["replay"]["generations"] == 6
-    assert spec.orchestrator_spec.profile_payload["self_play"]["mcts_simulations"] == 128
-    assert spec.orchestrator_spec.arena_every_generations == 5
 
 
 def test_invalid_shapes_still_fail_without_golden_comparison() -> None:

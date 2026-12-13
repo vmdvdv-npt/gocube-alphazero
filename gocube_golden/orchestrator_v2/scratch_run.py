@@ -12,10 +12,9 @@ from .immutable_runtime import resolve_execution_commit
 from .operator_job import _arena_step
 from .pause import PausePaths, watch_pause
 from .production_generation import ProductionTrainOne
-from .run_spec import supervision_policy_for
 from .scratch_data import immutable_json
 from .scratch_training import notify
-from .supervisor import SupervisorV2
+from .supervisor import SupervisorV2, supervision_policy_for
 
 
 def lineage(plan, resolver, commit):
@@ -128,6 +127,17 @@ def run(plan, resolver, *, sink_factory, arena_action, worker=supervised):
 
     if state["state"] in ("COMPLETED", "STOPPED"):
         return result()
+    stop_path = root / "control/soft-stop.json"
+
+    def stop(step, index):
+        persist(state="SOFT_STOPPED", index=index, active_phase="stopped")
+        notify(sink, root, "RUN_STOPPED", f"stop:{index}", reason=f"Stopped after {step} updates")
+        return result()
+
+    if state["state"] == "SOFT_STOPPED":
+        resolver.checkpoint(state["checkpoint"])
+        stop_path.unlink(missing_ok=True)
+        persist(state="RUNNING")
     if state["state"] == "PAUSED":
         request = state["pause"]
         if not paths.resume.exists() or read_json(paths.resume)["id"] != request["id"]:
@@ -147,10 +157,8 @@ def run(plan, resolver, *, sink_factory, arena_action, worker=supervised):
                 kind = outcome["state"]
                 checkpoint = outcome["checkpoint"]
                 persist(active_generation=step, checkpoint=checkpoint)
-                if kind == "STOPPED" or (root / "control/soft-stop.json").exists():
-                    persist(state="STOPPED", active_phase="stopped")
-                    notify(sink, root, "RUN_STOPPED", "stop", reason=f"Stopped after {step} updates")
-                    return result()
+                if kind == "STOPPED":
+                    return stop(step, state["index"] + 1)
                 if kind == "PAUSED":
                     request = observed()
                     if not request:
@@ -159,6 +167,9 @@ def run(plan, resolver, *, sink_factory, arena_action, worker=supervised):
                     return result()
                 if kind not in ("ARENA", "COMPLETED"):
                     raise ValueError("unknown worker result")
+                if stop_path.exists() and "arena" in cfg:
+                    # Resume the same receipt before admitting the pending Arena.
+                    return stop(step, state["index"])
                 arenas = state["arenas"]
                 if "arena" in cfg:
                     if paths.request.exists():
@@ -178,6 +189,8 @@ def run(plan, resolver, *, sink_factory, arena_action, worker=supervised):
                     if paths.request.exists():
                         pause(read_json(paths.request), "arena completed", step, state["index"])
                         return result()
+                    if stop_path.exists():
+                        return stop(step, state["index"])
                     continue
                 report = {**outcome, "optimizer_steps": step, "processed_positions": step * cfg["batch_size"],
                           "best_checkpoint": checkpoint, "arenas": arenas}

@@ -285,7 +285,7 @@ def require_engine_execution(entrypoint: str, *, action: str, topology: str | No
     authority = active_authority()
     if authority is not None:
         if authority.mode not in {"continuous", "experiment", "workflow",
-                                  "performance-tuning", "komi-calibration", "test"}:
+                                  "performance-tuning", "test"}:
             raise RuntimeError(f"{entrypoint}: Orchestrator V2 authority does not authorize {action}")
         if topology is not None and authority.topology != topology:
             raise RuntimeError(f"{entrypoint}: Orchestrator V2 topology mismatch")

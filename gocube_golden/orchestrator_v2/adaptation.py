@@ -15,7 +15,6 @@ import gzip
 import json
 import os
 from pathlib import Path
-import signal
 import subprocess
 import threading
 import time
@@ -658,34 +657,13 @@ def retry_phase(root, destination, scale):
 
 
 def main():
-    p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('command', choices=['init', 'run', 'status', 'decide', 'retry'])
-    p.add_argument('--root', type=Path, required=True)
-    p.add_argument('--smoke', action='store_true')
-    p.add_argument('--action', choices=['continue', 'expand', 'stop'])
-    p.add_argument('--expected-report-sha')
-    p.add_argument('--retry-root', type=Path)
-    p.add_argument('--lr-scale', type=float, default=.5)
-    a = p.parse_args()
-    root = a.root.resolve()
-    if a.command == 'init':
-        print(json.dumps(init_run(root, smoke=a.smoke), indent=2))
-    elif a.command == 'status':
-        print(json.dumps({'state': read(root / 'state.json'),
-            'heartbeat': read(root / 'heartbeat.json') if (root / 'heartbeat.json').exists() else None}, indent=2))
-    elif a.command == 'decide':
-        write_decision(root, a.action, a.expected_report_sha)
-    elif a.command == 'retry':
-        if a.retry_root is None:
-            p.error('--retry-root is required')
-        retry_phase(root, a.retry_root.resolve(), a.lr_scale)
-    else:
-        with exclusive(root):
-            workflow = Workflow(root)
-            def terminate(*_):
-                raise KeyboardInterrupt('Supervisor stop requested')
-            signal.signal(signal.SIGTERM, terminate)
-            workflow.run()
+    parser = argparse.ArgumentParser(description="Inspect a historical adaptation run")
+    parser.add_argument("command", choices=["status"])
+    parser.add_argument("--root", type=Path, required=True)
+    root = parser.parse_args().root.resolve()
+    heartbeat = root / "heartbeat.json"
+    print(json.dumps({"state": read(root / "state.json"),
+                      "heartbeat": read(heartbeat) if heartbeat.is_file() else None}, indent=2))
 
 
 def run_workflow_phase(config, *, runs_root):

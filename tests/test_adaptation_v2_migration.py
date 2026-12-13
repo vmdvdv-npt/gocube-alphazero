@@ -46,8 +46,12 @@ def test_standard_workflow_owns_adaptation_authority(tmp_path, monkeypatch):
     monkeypatch.setattr(adaptation, 'run_workflow_phase', phase)
     spec = {'workflow_id': 'adaptation-test', 'topology': 'torus9', 'steps': [
         {'step_id': 'partial', 'action': 'adaptation_phase', 'config': {'target_stage': 2}}]}
-    production_entrypoint.run_workflow_from_config(spec, runs_root=tmp_path)
-    production_entrypoint.run_workflow_from_config(spec, runs_root=tmp_path)
+    with pytest.raises(RuntimeError, match="workflow controller"):
+        production_entrypoint.run_workflow_from_config(spec, runs_root=tmp_path)
+    assert not list(tmp_path.iterdir())
+    with _test_authority():
+        production_entrypoint.run_workflow_from_config(spec, runs_root=tmp_path)
+        production_entrypoint.run_workflow_from_config(spec, runs_root=tmp_path)
     assert calls == [{'target_stage': 2}]
 
 

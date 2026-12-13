@@ -186,7 +186,9 @@ def test_v5_offline_arena_selects_match_komi_only(fixture):
     plan = compiled(raw, resolver)
     assert plan["offline_scratch"]["arena"]["komi"] == 6.5
     assert not (resolver.runs_root / "torus9/active/scratch").exists()
-    for size, komi in [(16, 1.5), (19, 0.5), (9, 3)]:
+    cfg["arena"]["board_size"] = 16
+    assert compiled(raw, resolver)["offline_scratch"]["arena"]["board_size"] == 16
+    for size, komi in [(19, 0.5), (9, 3)]:
         cfg["arena"].update(board_size=size, komi=komi)
         with pytest.raises(ValueError, match="V5"):
             operator_job.parse_job(raw)
@@ -274,6 +276,9 @@ def test_workflow_safe_pause_resume_and_stop(fixture):
             if index == 0:
                 assert signal[0]
                 decisions = iter([None, "PAUSED"])
+            elif index == 2:
+                return train(plan, resolver, root, device="cpu", mark=lambda *x: None,
+                             control=lambda: None, sink=sink)
             else:
                 assert not signal[0] and index == 1
                 control = RegisteredTraining(raw, resolver.runs_root)
@@ -293,9 +298,11 @@ def test_workflow_safe_pause_resume_and_stop(fixture):
         control = RegisteredTraining(raw, resolver.runs_root)
         assert control.status()["state"] == "PAUSED"
         assert control.authorize_resume() is None
-        assert runner.run()["state"] == "STOPPED"
-    assert control.status()["state"] == "STOPPED"
-    assert read_json(paths.state)["active_generation"] == 2
+        assert runner.run()["state"] == "SOFT_STOPPED"
+        assert control.status()["state"] == "SOFT_STOPPED"
+        assert read_json(paths.state)["active_generation"] == 2
+        assert runner.run()["state"] == "COMPLETED"
+        assert read_json(paths.state)["active_generation"] == 4
 
 
 def test_supervised_pair_mixed_architecture_cpu(fixture, tmp_path, monkeypatch):
@@ -362,7 +369,7 @@ def test_scratch_to_ordinary_operator_and_named_adam(fixture, tmp_path):
     raw["offline_scratch"].update(blocks=12, hidden=128)
     plan = compiled(raw, resolver)
     root, result = cpu(plan, resolver, RecordingEventSink())
-    job = {"schema": operator_job.SCHEMA, "run_id": "online", "parent": "scratch/S0",
+    job = {"schema": operator_job.SCHEMA, "profile": "historical-v1", "run_id": "online", "parent": "scratch/S0",
            "training": {"iterations": 1, "learning_rate": .00002}}
     with pytest.raises(ValueError, match="trained scratch"):
         compiled(job, resolver)
@@ -483,10 +490,10 @@ def test_size_conditioning_from_registered_random_initialization(fixture):
     plan = compiled(raw, resolver)
     assert plan["offline_scratch"]["architecture_id"] == SIZE_ARCHITECTURE_ID
     root, result = cpu(plan, resolver, RecordingEventSink())
-    job = {"schema": operator_job.SCHEMA, "run_id": "mix", "parent": "scratch/S0"}
+    job = {"schema": operator_job.SCHEMA, "profile": "historical-v1", "run_id": "mix", "parent": "scratch/S0"}
     with pytest.raises(ValueError, match="trained scratch"):
         compiled(job, resolver)
-    job["self_play"] = {"board_mix": {"9": 1, "13": 1, "19": 1}}
+    job["self_play"] = {"board_mix": {"9": 1, "13": 1, "16": 1, "19": 1}}
     for label in ("S0", result["checkpoint"]["checkpoint_id"]):
         effective = compiled(dict(job, parent="scratch/" + label), resolver)["effective_config"]
         assert effective["compatibility"]["architecture_id"] == SIZE_ARCHITECTURE_ID
@@ -628,6 +635,6 @@ def test_completed_scratch_continuation(fixture):
     assert result["optimizer_steps"] == 4
     assert result["continuation_parent"] == parent
     assert execute()["state"] == "COMPLETED"
-    online = {"schema": operator_job.SCHEMA, "run_id": "original-best",
+    online = {"schema": operator_job.SCHEMA, "profile": "historical-v1", "run_id": "original-best",
               "parent": "scratch/best-validation", "self_play": {"board_mix": {"13": 1, "19": 1}}}
     assert compiled(online, resolver)["parent_checkpoint"] == parent

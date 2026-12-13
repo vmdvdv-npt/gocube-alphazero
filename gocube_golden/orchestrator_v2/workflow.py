@@ -8,9 +8,9 @@ owned by their existing action runners.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, ExitStack, nullcontext
 from contextvars import ContextVar
-from dataclasses import asdict, dataclass, field, is_dataclass
+from dataclasses import dataclass, field, fields, is_dataclass
 from datetime import datetime, timezone
 import fcntl
 import inspect
@@ -30,7 +30,7 @@ from ..provenance import sha256_fingerprint
 WORKFLOW_SCHEMA = "gocube-orchestrator-v2-workflow-v1"
 WORKFLOW_STATE_SCHEMA = "gocube-orchestrator-v2-workflow-state-v1"
 WORKFLOW_ACTIONS = frozenset(
-    {"arena", "calibration", "continuous_training", "experiment", "policy_target_mixture", "adaptation_phase", "learning_curve", "select", "stop"}
+    {"arena", "calibration", "continuous_training", "experiment", "adaptation_phase", "learning_curve", "select", "stop"}
 )
 WORKFLOW_STATUSES = frozenset({"PENDING", "RUNNING", "COMPLETED", "FAILED", "SKIPPED", "PAUSED", "SOFT_STOPPED"})
 WORKFLOW_STATES = frozenset({"RUNNING", "COMPLETED", "FAILED", "STOPPED", "PAUSED", "SOFT_STOPPED"})
@@ -126,6 +126,13 @@ def _mapping(value: object, label: str) -> Mapping[str, object]:
     return value
 
 
+ARENA_SEARCH_FIELDS = frozenset({
+    "simulations", "mcts_simulations", "cpuct", "fpu", "watchdog",
+    "technical_move_limit", "komi", "root_noise", "temperature",
+    "fast_search", "resign", "deterministic_tie_break", "tree_reuse",
+})
+
+
 def _validate_fixed_search_options(value: Mapping[str, object], label: str) -> None:
     """Reject Arena options which the engine cannot vary."""
     if type(value.get("tree_reuse", False)) is not bool:
@@ -175,9 +182,7 @@ def _preflight_action_config(action: str, config: Mapping[str, object]) -> None:
         "inference_wait_ms", "contexts", "device", "strict_production",
         "strict_performance", "monitoring_acceptance", "min_mean_inference_batch_rows",
         "min_effective_cpu_cores", "early_gate_enabled", "early_gate_min_forwards",
-        "early_gate_min_wall_sec", "simulations", "mcts_simulations", "cpuct",
-        "fpu", "watchdog", "technical_move_limit", "komi", "root_noise",
-        "temperature", "fast_search", "resign", "deterministic_tie_break", "tree_reuse",
+        "early_gate_min_wall_sec", *ARENA_SEARCH_FIELDS,
         "search", "evaluation",
     }
     unknown = set(raw_arena) - allowed
@@ -202,12 +207,7 @@ def _preflight_action_config(action: str, config: Mapping[str, object]) -> None:
     nested = raw_arena.get("search", raw_arena.get("evaluation"))
     if nested is not None:
         nested_mapping = _mapping(nested, "workflow arena search")
-        search_allowed = {
-            "simulations", "mcts_simulations", "cpuct", "fpu", "watchdog",
-            "technical_move_limit", "komi", "root_noise", "temperature",
-            "fast_search", "resign", "deterministic_tie_break", "tree_reuse",
-        }
-        unknown = set(nested_mapping) - search_allowed
+        unknown = set(nested_mapping) - ARENA_SEARCH_FIELDS
         if unknown:
             raise ValueError(
                 "workflow Arena search contains unsupported fields: "
@@ -434,7 +434,7 @@ def _jsonable(value: object) -> object:
     if isinstance(value, (list, tuple, set)):
         return [_jsonable(item) for item in value]
     if is_dataclass(value):
-        return _jsonable(asdict(value))
+        return {f.name: _jsonable(getattr(value, f.name)) for f in fields(value)}
     if hasattr(value, "to_dict") and callable(getattr(value, "to_dict")):
         return _jsonable(getattr(value, "to_dict")())
     if hasattr(value, "__dict__"):
@@ -461,7 +461,7 @@ def _path_value(value: object, path: str) -> object:
 
 @contextmanager
 def arena_boundary_lock(root: Path):
-    """Serialize stop requests with admission of the next arena only."""
+    """Serialize operator requests with admission of the next operation."""
     with (root / "runtime" / "arena-boundary.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         yield
@@ -477,7 +477,25 @@ def pending_arena_stop(root: Path, state: Mapping[str, object]):
     return None if request == state.get("consumed_arena_stop") else request
 
 
-class _ArenaStopped(BaseException):
+def pending_control(root, state):
+    try:
+        request = json.loads((root / "runtime/control.json").read_text())
+    except FileNotFoundError:
+        return None
+    if (not isinstance(request, dict) or request.get("spec_fingerprint") != state["spec_fingerprint"]
+            or request.get("operation") not in ("pause", "stop") or not request.get("id")):
+        raise WorkflowError("Invalid workflow control request")
+    return None if request == state.get("consumed_control") else request
+
+
+def operation_boundary():
+    """Called only between committed units, never while a child may be live."""
+    boundary = current_arena_boundary()
+    if boundary is not None:
+        boundary.check_control()
+
+
+class _WorkflowStopped(BaseException):
     """Cooperative cancellation, never a failed training or experiment action."""
 
 
@@ -492,8 +510,26 @@ class ArenaBoundary:
         self.state = state
         self.step = step
 
+    def check_control(self):
+        with arena_boundary_lock(self.runner.root):
+            self.check_control_locked()
+
+    def check_control_locked(self):
+        request = pending_control(self.runner.root, self.state)
+        if request is None:
+            return
+        status = "PAUSED" if request["operation"] == "pause" else "SOFT_STOPPED"
+        self.state.update(state=status, consumed_control=request, boundary_control=True)
+        record = self.state["steps"][self.step.step_id]
+        if record["status"] == "RUNNING":
+            record["status"] = status
+        self.runner._persist(self.state, strict=True)
+        raise _WorkflowStopped()
+
     def begin(self, name, *, last=False):
         with arena_boundary_lock(self.runner.root):
+            if not self.state.get("active_arena"):
+                self.check_control_locked()
             active = {"name": name, "step": self.step.step_id, "last": last}
             pending = pending_arena_stop(self.runner.root, self.state)
             if pending and pending["match"] != active:
@@ -520,7 +556,11 @@ class ArenaBoundary:
                     owner["status"] = "SOFT_STOPPED"
             self.runner._persist(self.state, strict=True)
             if self.state["state"] == "SOFT_STOPPED":
-                raise _ArenaStopped()
+                raise _WorkflowStopped()
+        if not valid:
+            raise WorkflowDecisionRequired("embedded Arena has no valid scientific result")
+        if not match["last"]:
+            self.check_control()
 
 
 @contextmanager
@@ -556,21 +596,32 @@ class WorkflowRunner:
     @contextmanager
     def _exclusive_lock(self, *, controller: bool = True):
         self.root.mkdir(parents=True, exist_ok=True)
-        handle = self.lock_path.open("a+", encoding="utf-8")
-        try:
-            try:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError as exc:
-                raise WorkflowError(
-                    f"workflow {self.spec.workflow_id!r} is already managed by another coordinator"
-                ) from exc
+        # A scratch continuation or experiment arm may own a lineage whose
+        # name differs from its workflow. Acquire every output before READY.
+        owners = set()
+        for step in self.spec.steps:
+            if step.action == "continuous_training":
+                owners.add(step.config.get("lineage_id"))
+            elif step.action == "experiment":
+                for arm in step.config.get("arms", ()):
+                    if isinstance(arm, Mapping):
+                        owners.add(arm.get("lineage_id"))
+        with ExitStack() as locks:
+            def acquire(path):
+                handle = locks.enter_context(path.open("a+"))
+                try:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError as exc:
+                    raise WorkflowError(f"{path.name} is already managed by another coordinator") from exc
+
+            acquire(self.lock_path)
+            if owners - {None}:
+                directory = self.root.parent / ".lineage-locks"
+                directory.mkdir(exist_ok=True)
+                for name in sorted(owners - {None}):
+                    acquire(directory / (_component(name, "lineage") + ".lock"))
             with WorkflowControllerLease(self.root, self.spec.workflow_id) if controller else nullcontext():
                 yield
-        finally:
-            try:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-            finally:
-                handle.close()
 
     def _initial_state(self) -> dict[str, object]:
         now = _now()
@@ -623,6 +674,8 @@ class WorkflowRunner:
                 raise WorkflowError(f"workflow state is missing step {step.step_id}")
             if str(record.get("status")) not in WORKFLOW_STATUSES:
                 raise WorkflowError(f"workflow step {step.step_id} has an invalid status")
+            if state["state"] == "COMPLETED" and record["status"] not in {"COMPLETED", "SKIPPED"}:
+                raise WorkflowError("completed workflow has unfinished steps")
         return dict(state)
 
     def _persist(self, state: dict[str, object], *, strict: bool = False) -> None:
@@ -797,14 +850,19 @@ class WorkflowRunner:
     def run(self, *, on_acquired=None) -> Mapping[str, object]:
         with self._exclusive_lock():
             state = self._load_or_create()
-            if on_acquired is not None:
-                on_acquired()
             if state.get("state") in {"STOPPED", "COMPLETED"}:
+                if on_acquired is not None:
+                    on_acquired()
                 return state
             if state.get("state") == "FAILED":
                 raise WorkflowError(str(state.get("failure", "workflow is durably failed")))
             state["state"] = "RUNNING"
             state["arena_stop_protocol"] = 2
+            state["control_protocol"] = 1
+            state.pop("boundary_control", None)
+            self._persist(state, strict=True)
+            if on_acquired is not None:
+                on_acquired()
             steps = self.spec.steps
             # A selection is part of committing the preceding match.
             boundaries = {}
@@ -849,27 +907,35 @@ class WorkflowRunner:
                             f"workflow step {step.step_id} config must resolve to an object"
                         )
                     boundary = ArenaBoundary(self, state, step)
-                    record["status"] = "RUNNING"
-                    record["attempts"] = int(record.get("attempts", 0)) + 1
-                    record["resolved_config"] = _jsonable(resolved_config)
-                    started_at = _now()
-                    record["started_at"] = started_at
-                    timestamps = record.setdefault("timestamps", {})
-                    if isinstance(timestamps, dict):
-                        timestamps["started_at"] = started_at
-                    events = state.setdefault("events", [])
-                    if isinstance(events, list):
-                        events.append(
-                            {
-                                "at": started_at,
-                                "step_id": step.step_id,
-                                "action": step.action,
-                                "attempt": record["attempts"],
-                                "status": "RUNNING",
-                                "config": _jsonable(resolved_config),
-                            }
-                        )
-                    self._persist(state)
+                    # Do not acknowledge pause while a recovering action
+                    # may own a child, or split a match from its selection.
+                    with arena_boundary_lock(self.root):
+                        if status != "RUNNING" and not (step.action == "select" and state.get("active_arena")):
+                            try:
+                                boundary.check_control_locked()
+                            except _WorkflowStopped:
+                                return state
+                        record["status"] = "RUNNING"
+                        record["attempts"] = int(record.get("attempts", 0)) + 1
+                        record["resolved_config"] = _jsonable(resolved_config)
+                        started_at = _now()
+                        record["started_at"] = started_at
+                        timestamps = record.setdefault("timestamps", {})
+                        if isinstance(timestamps, dict):
+                            timestamps["started_at"] = started_at
+                        events = state.setdefault("events", [])
+                        if isinstance(events, list):
+                            events.append(
+                                {
+                                    "at": started_at,
+                                    "step_id": step.step_id,
+                                    "action": step.action,
+                                    "attempt": record["attempts"],
+                                    "status": "RUNNING",
+                                    "config": _jsonable(resolved_config),
+                                }
+                            )
+                        self._persist(state, strict=True)
                     try:
                         if step.action == "arena":
                             boundary.begin(step.step_id, last=boundaries[step.step_id] == steps[-1].step_id)
@@ -905,10 +971,16 @@ class WorkflowRunner:
                                 else:
                                     result = handler(dict(resolved_config))
                         record["outputs"] = _jsonable(result)
+                        if isinstance(result, Mapping):
+                            if step.action == "arena" and result.get("validity", "VALID") != "VALID":
+                                raise WorkflowDecisionRequired("Arena has no valid scientific result")
+                            if step.action == "continuous_training" and result.get("state", "COMPLETED") not in {
+                                    "COMPLETED", "PAUSED", "SOFT_STOPPED", "STOPPED"}:
+                                raise WorkflowError("training returned an unfinished or failed state")
                         if (step.action == "continuous_training" and isinstance(result, Mapping)
                                 and result.get("state") in ("PAUSED", "SOFT_STOPPED")):
                             record["status"] = state["state"] = result["state"]
-                            self._persist(state)
+                            self._persist(state, strict=True)
                             return state
                         record["status"] = "COMPLETED"
                         completed_at = _now()
@@ -926,23 +998,22 @@ class WorkflowRunner:
                                     "action": step.action,
                                     "attempt": record["attempts"],
                                     "status": "COMPLETED",
-                                    "result": _jsonable(result),
+                                    "result": record["outputs"],
                                 }
                             )
+                        if step.action == "stop" or (
+                                step.action == "continuous_training" and isinstance(result, Mapping)
+                                and result.get("state") == "STOPPED"):
+                            state.update(state="STOPPED", stopped_at=_now(),
+                                         stop_reason=str(result.get("reason", "workflow stop")))
+                            self._persist(state, strict=True)
+                            return state
                         if step.step_id in boundaries.values():
                             boundary.finish()
                         else:
-                            self._persist(state)
+                            self._persist(state, strict=True)
                         progressed = True
-                        if step.action == "stop" or (
-                                step.action == "continuous_training" and "offline_scratch" in step.config
-                                and isinstance(result, Mapping) and result.get("state") == "STOPPED"):
-                            state["state"] = "STOPPED"
-                            state["stop_reason"] = str(result.get("reason", "workflow stop"))  # type: ignore[union-attr]
-                            state["stopped_at"] = _now()
-                            self._persist(state)
-                            return state
-                    except _ArenaStopped:
+                    except _WorkflowStopped:
                         return state
                     except (KeyboardInterrupt, SystemExit):
                         raise
@@ -1008,16 +1079,21 @@ class WorkflowRunner:
                 if not unresolved:
                     if any(
                         str(steps_state[step.step_id].get("status")) == "SKIPPED"
-                        and step.action in {"select", "continuous_training", "experiment", "learning_curve", "policy_target_mixture"}
+                        and step.action in {"select", "continuous_training", "experiment", "learning_curve"}
                         for step in self.spec.steps
                     ):
                         state["state"] = "FAILED"
                         state["failure"] = "workflow skipped a required decision or action"
                         self._persist(state)
                         raise WorkflowError(str(state["failure"]))
-                    state["state"] = "COMPLETED"
-                    state["completed_at"] = state.get("completed_at", _now())
-                    self._persist(state)
+                    # No next operation. Completion supersedes a late request.
+                    with arena_boundary_lock(self.root):
+                        request = pending_control(self.root, state)
+                        if request:
+                            state["consumed_control"] = request
+                        state["state"] = "COMPLETED"
+                        state["completed_at"] = state.get("completed_at", _now())
+                        self._persist(state, strict=True)
                     return state
                 if not progressed:
                     raise WorkflowError(

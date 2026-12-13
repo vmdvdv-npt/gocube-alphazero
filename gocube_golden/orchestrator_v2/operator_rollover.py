@@ -7,7 +7,7 @@ from pathlib import Path
 
 from ..artifact_graph import validate_generation_commit
 from ..process_supervision import atomic_write_json, atomic_write_text
-from ..provenance import canonical_json, capture_code_identity
+from ..provenance import canonical_json, capture_code_identity, sha256_fingerprint
 from .contracts import CheckpointRef, EffectiveConfig
 from .pause import PausePaths, sync_directory
 from .torus9_production import _advance_lineage_code_pin, _durable_execution_commit
@@ -88,7 +88,8 @@ def _rollover_locked(workflow, step, lineage, plan, code, from_commit, check_onl
     manifest_path = lineage / "manifest.json"
     manifest = _read(manifest_path)
     pin_path = plan / "execution-commit.json"
-    job_pin = _read(pin_path)["commit"]
+    pin = _read(pin_path)
+    job_pin = pin["commit"]
     lineage_pin = _durable_execution_commit(manifest)
     journal_path = plan / "execution-rollover.json"
     try:
@@ -140,7 +141,11 @@ def _rollover_locked(workflow, step, lineage, plan, code, from_commit, check_onl
         atomic_write_json(journal_path, {**report, "state": "PREPARED"}, strict=True)
     # Pin the controller before touching the lineage. Until the new
     # controller can verify the journal, the old workflow remains terminal.
-    atomic_write_text(pin_path, canonical_json({"commit": target}) + "\n", strict=True)
+    pin["commit"] = target
+    if "registration_sha256" in pin:
+        pin["registration_sha256"] = sha256_fingerprint([
+            target, pin["submission_sha256"], _read(plan / "parameters.json"), _read(plan / "resolved.json")])
+    atomic_write_text(pin_path, canonical_json(pin) + "\n", strict=True)
     updated = _advance_lineage_code_pin(manifest, git_commit=target, git_tree=code.git_tree_sha,
                                        working_tree_clean=code.working_tree_clean, allow_code_rollover=True)
     updated["execution_rollover"] = "yes"

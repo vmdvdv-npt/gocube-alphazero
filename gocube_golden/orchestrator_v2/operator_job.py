@@ -19,7 +19,7 @@ from tools.arena_profiles import LARGE_TORI, arena_move_limit
 from .. import golden2, multi_value
 from ..artifact_graph import CheckpointNode, EffectiveConfig
 from ..artifact_resolver import ArtifactResolver
-from ..provenance import file_sha256
+from ..provenance import file_sha256, sha256_fingerprint
 from ..torus9_pcr import resolve_search_mode
 from ..torus9_m137_5ch import (
     RULES_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_IDS,
@@ -262,7 +262,99 @@ def _arena_runs(value, *, defaults):
     return normalized
 
 
+def registration_root(value, runs_root):
+    if not isinstance(value, Mapping) or value.get("schema") != SCHEMA or value.get("topology", "torus9") != "torus9":
+        raise ValueError("expected a Torus9 operator job")
+    return Path(runs_root).resolve() / "torus9/orchestration/jobs" / _name(value.get("run_id"), "run_id")
+
+
+def registered_parameters(value, runs_root):
+    """Match the original submission or its saved expansion before applying any defaults."""
+    plan = registration_root(value, runs_root)
+    pin = plan / "execution-commit.json"
+    if pin.is_file():
+        identity = json.loads(pin.read_text())
+        saved = json.loads((plan / "parameters.json").read_text())
+        if "registration_sha256" in identity or "submission_sha256" in identity:
+            resolved = json.loads((plan / "resolved.json").read_text())
+            digest = sha256_fingerprint([identity["commit"], identity["submission_sha256"], saved, resolved])
+            if digest != identity["registration_sha256"]:
+                raise ValueError("registered plan or execution pin changed")
+            if sha256_fingerprint(value) not in (identity["submission_sha256"], sha256_fingerprint(saved)):
+                raise ValueError("different parameters from registered job")
+            return saved
+        if sha256_fingerprint(value) == sha256_fingerprint(saved):
+            return saved
+    return parse_job(value)
+
+
+def new_parameters(value, runs_root):
+    """Production admission. Keep legacy normalization separate for old registrations."""
+    raw = dict(value)
+    profile = raw.pop("profile", None)
+    if profile == "parent":
+        for key in ("arena", "execution", "self_play"):
+            if key in raw and not isinstance(raw[key], Mapping):
+                raise ValueError(f"{key} must be an object")
+        if not isinstance(raw.get("training"), Mapping) or "iterations" not in raw["training"]:
+            raise ValueError("parent profile requires explicit training.iterations")
+        selector = _selector(raw.get("parent"), "parent")
+        parent = resolve_parent(selector, resolver=ArtifactResolver(runs_root))
+        cfg = parent.effective_config.config.to_dict()
+        if cfg["extensions"].get("training_driver") != DRIVER:
+            raise ValueError("parent profile requires an ordinary training checkpoint")
+        play, train, arena = cfg["self_play"], cfg["training"], cfg["arena"]
+        inherited = {"games_per_iteration": play.get("games_per_iteration"),
+                     "mcts_simulations": play.get("mcts_simulations"),
+                     "updates_per_iteration": train.get("optimizer_steps_per_iteration"),
+                     "replay_generations": cfg["replay"].get("generations"),
+                     **{k: train.get(k) for k in ("learning_rate", "batch_size", "gradient_clip")}}
+        raw["training"] = {**inherited, **raw["training"]}
+        raw["arena"] = {"games": arena.get("games"), "mcts_simulations": arena.get("simulations"),
+                        "every_iterations": arena.get("every_generations"),
+                        **{k: arena[k] for k in ("tree_reuse", "board_size", "compare_to_parent") if k in arena},
+                        **raw.get("arena", {})}
+        raw["execution"] = {**{k: cfg["execution"][k] for k in EXECUTION_DEFAULTS}, **raw.get("execution", {})}
+        settings = {k: play[k] for k in ("rules", "board_mix", "search_backend", "komi", "tree_reuse") if k in play}
+        if "search_mode" not in raw.get("self_play", {}):
+            settings.update({k: play[k] for k in ("search_mode", "pcr") if k in play})
+        raw["self_play"] = {**settings, **raw.get("self_play", {})}
+    elif profile not in (None, "historical-v1"):
+        raise ValueError("profile must be parent or historical-v1")
+    job = parse_job(raw)
+    if "training" in job and job["training"]["iterations"] is None and job["arenas"]:
+        raise ValueError("unbounded training cannot reach subsequent arenas")
+    if profile is None and "training" in job:
+        training_keys = raw.get("training", {}).keys()
+        arena_keys = raw.get("arena", {}).keys()
+        match_fields = {"games", "mcts_simulations"}
+        if job["training"]["iterations"] != 0:
+            missing = set(TRAINING_DEFAULTS) - training_keys
+            missing.update(set(ARENA_DEFAULTS) - arena_keys)
+            if missing:
+                raise ValueError("choose a profile or specify " + ", ".join(sorted(missing)))
+        for test in raw.get("ab_tests", []):
+            # A/B cadence equals the arm budget. Offline arms never play games.
+            required = set(TRAINING_DEFAULTS) - {"iterations"}
+            if test.get("offline_replay"):
+                required -= {"games_per_iteration", "mcts_simulations"}
+            arms = test.get("arms") or {k: test[k] for k in ("A", "B")}
+            for name, arm in arms.items():
+                missing = required - training_keys - arm.keys()
+                if missing:
+                    raise ValueError(f"arm {name} needs a profile or " + ", ".join(sorted(missing)))
+            if not match_fields <= (arena_keys | test.get("arena", {}).keys()):
+                raise ValueError("specify A/B Arena games and mcts_simulations or choose a profile")
+        for match in raw.get("arenas") or []:
+            if not match_fields <= (match.keys() | arena_keys):
+                raise ValueError("specify Arena games and mcts_simulations or choose a profile")
+    return job
+
+
 def parse_job(value):
+    if isinstance(value, Mapping) and value.get("profile") == "historical-v1":
+        value = dict(value)
+        del value["profile"]
     if not isinstance(value, Mapping) or "override_reason" not in value:
         return _parse_job(value)
     raw = dict(value)
@@ -311,7 +403,6 @@ def _parse_job(value):
         {
             "schema", "run_id", "topology", "parent", "training", "arena",
             "execution", "ab_tests", "arenas", "self_play", "winner_selection", "offline_scratch", "replay_budget", "final_arena",
-            "policy_target_mix",
             "learning_curve", "arena_series",
         },
         "job",
@@ -322,7 +413,7 @@ def _parse_job(value):
     if raw.get("topology", "torus9") != "torus9":
         raise ValueError(
             "The simple operator job currently supports Torus9 5CH; "
-            "other topologies use the existing V2 run-spec"
+            "other topologies have no public job compiler"
         )
 
     if "arena_series" in raw:
@@ -333,7 +424,7 @@ def _parse_job(value):
         return normalize(raw)
     if "learning_curve" in raw:
         from .learning_curve import parse_parameters
-        forbidden = set(raw) & {"policy_target_mix", "replay_budget", "final_arena", "training", "arena", "execution", "ab_tests", "arenas", "self_play", "winner_selection"}
+        forbidden = set(raw) & {"replay_budget", "final_arena", "training", "arena", "execution", "ab_tests", "arenas", "self_play", "winner_selection"}
         if forbidden:
             raise ValueError("learning_curve is an exclusive diagnostic mode; remove " + ", ".join(sorted(forbidden)))
         return {"schema": SCHEMA, "run_id": raw["run_id"], "topology": "torus9",
@@ -383,7 +474,7 @@ def _parse_job(value):
         else TRAINING_DEFAULTS
     )
     training = _training(raw.get("training", {}), defaults=training_defaults)
-    if "replay_sampling" in training:
+    if training.get("replay_sampling", {}).get("mode") == "policy_surprise":
         raise ValueError("replay_sampling must be an offline arm setting")
     if any(item.get("small_diagnostic") for item in arenas) and (
         training["iterations"] != 0 or raw.get("ab_tests") or winner_selection is not None
@@ -396,8 +487,9 @@ def _parse_job(value):
         **EXECUTION_DEFAULTS,
         **_object(raw.get("execution", {}), EXECUTION_DEFAULTS, "execution"),
     }
-    if execution != EXECUTION_DEFAULTS:
-        raise ValueError("Production Torus9 job requires device=cuda and workers=16")
+    _integer(execution["workers"], "execution.workers")
+    if execution["device"] != "cuda":
+        raise ValueError("Production Torus9 job requires device=cuda")
 
     tests = raw.get("ab_tests", [])
     if not isinstance(tests, list):
@@ -448,7 +540,7 @@ def _parse_job(value):
         }
         for arm in arms.values():
             arm.pop("iterations")
-            if "replay_sampling" in arm and offline is None:
+            if arm.get("replay_sampling", {}).get("mode") == "policy_surprise" and offline is None:
                 raise ValueError("replay_sampling is supported only for offline experiments")
         test_arena = _object(
             item.get("arena", {}),
@@ -506,13 +598,7 @@ def _parse_job(value):
             raise ValueError("self_play.rules requires ordinary online training with an explicit parent")
         if training["games_per_iteration"] < (4 if self_play["rules"] == "mixed" else 2):
             raise ValueError("Need fresh training and validation games for each rules profile")
-    policy_mix = None
-    if raw.get("policy_target_mix") is not None:
-        from .policy_target_mixture import validate_operator_payload
-        policy_mix = validate_operator_payload(raw["policy_target_mix"], training=training)
-        if training_requested or normalized_tests or arenas or winner_selection is not None:
-            raise ValueError("policy_target_mix is a standalone diagnostic job")
-    needs_parent = training_requested or bool(normalized_tests) or policy_mix is not None
+    needs_parent = training_requested or bool(normalized_tests)
     if needs_parent and winner_selection is None:
         parent = _selector(parent, "parent")
     elif parent is not None:
@@ -520,7 +606,7 @@ def _parse_job(value):
 
     if any("external_player" in item for item in arenas) and (training_requested or normalized_tests or winner_selection):
         raise ValueError("External player requires an Arena-only operator job")
-    if not training_requested and not normalized_tests and not arenas and policy_mix is None:
+    if not training_requested and not normalized_tests and not arenas:
         raise ValueError(
             "Job has no work: specify training iterations, A/B tests, or arenas"
         )
@@ -558,7 +644,6 @@ def _parse_job(value):
         "execution": execution,
         "ab_tests": normalized_tests,
         "arenas": arenas,
-        **({"policy_target_mix": policy_mix} if policy_mix is not None else {}),
     }
 
 
@@ -647,7 +732,6 @@ def _base_config(parent, *, historical_replay=True, board_sizes=None, komi=None)
         # Offline replay is an experiment input, never an inherited training mode.
         for key in ("scratch_parent", "offline_ab_replay", "policy_surprise_spec", "policy_surprise_cache", "replay_budget"):
             config["extensions"].pop(key, None)
-        config["replay"].pop("sampling", None)
         return config
     root = parent.owner_root
     metadata_path = parent.path.with_suffix(".metadata.json")
@@ -753,12 +837,12 @@ def _adaptation_replay(root, meta):
 
 def _effective(base, training, arena, self_play=None, offline=None):
     cfg = copy.deepcopy(base)
-    # A new job defaults to fixed even when its parent used PCR.
-    cfg['self_play'].pop('pcr', None)
-    cfg['self_play'].pop('search_mode', None)
-    cfg['self_play'].pop('search_backend', None)
-    # Reuse always requires explicit opt-in for the new job.
-    cfg['self_play'].pop('tree_reuse', None)
+    if (self_play or {}).get("search_mode") == "fixed":
+        cfg["self_play"].pop("pcr", None)
+    if "search_backend" in cfg["self_play"] and "search_backend" not in (self_play or {}):
+        from .. import gns
+        if cfg["self_play"]["search_backend"] != gns.PYTHON:
+            raise ValueError("explicitly select self_play.search_backend for a native parent")
     if self_play is not None:
         settings = copy.deepcopy(self_play)
         if 'master_seed' in settings:
@@ -776,13 +860,13 @@ def _effective(base, training, arena, self_play=None, offline=None):
         optimizer_steps_per_iteration=training["updates_per_iteration"],
         gradient_clip=training["gradient_clip"],
     )
-    cfg["replay"].pop("sampling", None)
     if "replay_sampling" in training:
         cfg["replay"]["sampling"] = training["replay_sampling"]
-    cfg["replay"].update(generations=training["replay_generations"], cap=None)
-    cfg["execution"].update(EXECUTION_DEFAULTS)
+    cfg["replay"]["generations"] = training["replay_generations"]
+    for key, default in EXECUTION_DEFAULTS.items():
+        cfg["execution"].setdefault(key, default)
     cfg["arena"] = {
-        "komi": 1.5,
+        "komi": cfg["self_play"]["komi"],
         "games": arena["games"],
         "simulations": arena["mcts_simulations"],
         "every_generations": arena["every_iterations"],
@@ -794,6 +878,7 @@ def _effective(base, training, arena, self_play=None, offline=None):
         "diagnostic_only": True,
         "gating": False,
         **({"tree_reuse": arena["tree_reuse"]} if "tree_reuse" in arena else {}),
+        **({"compare_to_parent": True} if arena.get("compare_to_parent") else {}),
     }
     if "scratch_parent" in cfg["extensions"] and (offline is not None or training["games_per_iteration"] < 2):
         raise ValueError("Starting from scratch requires at least two fresh self-play games")
@@ -823,6 +908,9 @@ def _effective(base, training, arena, self_play=None, offline=None):
             raise ValueError("board_mix requires an explicit mix and online 5CH scratch parent")
         mix = BoardMix.parse(self_play["board_mix"], training["games_per_iteration"], training["updates_per_iteration"],
                              referee=local_referee)
+        if cfg["compatibility"]["architecture_id"] == MLV_ARCHITECTURE_ID:
+            for size in mix.games:
+                multi_value.check_condition(int(size), board.komi)
         if "board_mix" in base["self_play"] and set(base["self_play"]["board_mix"]) != set(mix.games):
             raise ValueError("Changing the set of board_mix sizes requires a fresh scratch parent")
         if "board_mix" not in base["self_play"] and "scratch_parent" not in cfg["extensions"]:
@@ -952,6 +1040,18 @@ def compile_job(value, *, runs_root=None, resolver=None, execution_commit=None):
 
 
 def _compile_workflow(job, resolver, execution_commit):
+    def configured_parent(node, **options):
+        base = _base_config(node, **options)
+        base["execution"].update(job["execution"])
+        if (base["replay"].get("sampling") or {}).get("mode") == "policy_surprise":
+            # The cache belongs to the old immutable window. A new window
+            # needs its own evidence for every inheriting offline arm.
+            for test in job["ab_tests"]:
+                if "offline_replay" in test:
+                    for arm in test.get("arms", {k: test[k] for k in ("A", "B") if k in test}).values():
+                        arm.setdefault("replay_sampling", base["replay"]["sampling"])
+        return base
+
     if "offline_scratch" in job:
         from .scratch_job import compile_scratch
         workflow = {"workflow_id": job["run_id"], "topology": "torus9",
@@ -972,35 +1072,6 @@ def _compile_workflow(job, resolver, execution_commit):
 
     parent = None
     base = None
-    if job.get("policy_target_mix") is not None:
-        from .policy_target_mixture import resolve_source_window
-        parent = resolve_parent(job["parent"], resolver=resolver)
-        base = _base_config(parent)
-        offline = [resolve_source_window(job["policy_target_mix"]["offline_replay"][0], resolver=resolver)]
-        effective = _offline_effective(
-            base, job["training"], job["arena"], offline, job.get("self_play")
-        )
-        from .policy_target_mixture import check_artifacts
-        checked = check_artifacts(
-            job["policy_target_mix"], offline=offline,
-            parent_path=parent.path, training_seed=int(effective["execution"]["training_master_seed"]),
-        )
-        steps.append({
-            "step_id": "policy-target-mixture",
-            "action": "policy_target_mixture",
-            "config": {
-                "run_id": job["run_id"], "parent": parent.ref.to_dict(),
-                "parent_path": str(parent.path), "offline_replay": offline,
-                "effective_config": effective, "policy_target_mix": job["policy_target_mix"],
-                "preflight": checked,
-            },
-        })
-        result = {
-            "schema": "gocube-orchestrator-v2-run-spec-v1", "mode": "workflow",
-            "workflow": {"workflow_id": job["run_id"], "topology": "torus9", "steps": steps},
-        }
-        WorkflowSpec.from_dict(result["workflow"])
-        return result
     mixed_boards = "board_mix" in job.get("self_play", {})
     selection = job.get("winner_selection")
     if selection is not None:
@@ -1015,7 +1086,7 @@ def _compile_workflow(job, resolver, execution_commit):
         steps.append(step)
         choices = {}
         for role, node in candidates.items():
-            effective = _effective(_base_config(node, historical_replay=False),
+            effective = _effective(configured_parent(node, historical_replay=False),
                                    job["training"], job["arena"], job.get("self_play"))
             choices[role] = {"checkpoint": node.ref.to_dict(), "effective_config": effective}
             ContinuousTrainingConfig(
@@ -1023,8 +1094,11 @@ def _compile_workflow(job, resolver, execution_commit):
                 effective_config=effective, generations=job["training"]["iterations"],
                 arena_cadence=job["arena"]["every_iterations"],
                 arena_config=_arena_execution(job["arena"]),
-                arena_profile=_arena_profile(job["arena"]),
+                arena_profile=_arena_profile(dict(job["arena"], komi=effective["self_play"]["komi"])),
             )
+        komis = {choice["effective_config"]["self_play"]["komi"] for choice in choices.values()}
+        if len(komis) != 1:
+            raise ValueError("winner_selection requires a common training komi")
         steps.append({"step_id": "winner", "action": "select",
                       "dependencies": [step["step_id"]], "config": {
                           "rule": "arena-winner",
@@ -1045,10 +1119,10 @@ def _compile_workflow(job, resolver, execution_commit):
                 parent = resolve_parent(job["parent"], resolver=resolver)
             need_history = any("offline_replay" in test for test in job["ab_tests"])
             if mixed_boards:
-                base = _base_config(parent, historical_replay=False, board_sizes=job["self_play"]["board_mix"],
+                base = configured_parent(parent, historical_replay=False, board_sizes=job["self_play"]["board_mix"],
                                     komi=job["self_play"].get("komi"))
             else:
-                base = _base_config(parent, historical_replay=need_history)
+                base = configured_parent(parent, historical_replay=need_history)
             if base["compatibility"].get("input_channels") not in (5, TORUS9_RULES.input_channels):
                 raise ValueError("Simple jobs cannot launch retired 6-channel training")
             if training_requested:
@@ -1064,7 +1138,7 @@ def _compile_workflow(job, resolver, execution_commit):
                 "arena_reference_gap": arena["every_iterations"],
                 "arena_reference_parent": arena.get("compare_to_parent", False),
                 "arena_config": _arena_execution(arena),
-                "arena_profile": _arena_profile(dict(arena, komi=main_config.get("self_play", {}).get("komi", 1.5)),
+                "arena_profile": _arena_profile(dict(arena, komi=next(iter(komis)) if selection else main_config["self_play"]["komi"]),
                                                 rules=job.get("self_play", {}).get("rules") or job.get("self_play", {}).get("referee")),
                 "arena_master_seed": ARENA_RUN_MASTER_SEED,
                 "arena_workload": {
@@ -1127,7 +1201,7 @@ def _compile_workflow(job, resolver, execution_commit):
                 ],
                 "arena": {
                     "config": _arena_execution(test_arena),
-                    "profile": _arena_profile(test_arena),
+                    "profile": _arena_profile(dict(test_arena, komi=job.get("self_play", {}).get("komi", base["self_play"]["komi"]))),
                     "master_seed": test_arena.get("master_seed", ARENA_RUN_MASTER_SEED),
                     "winner_rule": "candidate_if_wins_gt_losses_else_reference",
                 },

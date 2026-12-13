@@ -163,6 +163,54 @@ class SupervisorPolicy:
         return self.progress_timeout_seconds
 
 
+def _validate_supervision_payload(value: object, label: str = "supervision") -> None:
+
+    if value is None:
+        return
+    if not isinstance(value, Mapping):
+        raise ValueError(f"{label} must be an object")
+    policy_keys = SupervisorPolicy.FIELD_NAMES
+    for key, item in value.items():
+        if key in {"default", "common", "generation", "arena", "evaluation", "calibration", "workflow"}:
+            SupervisorPolicy.from_dict(item, label=f"{label}.{key}")
+        elif key in policy_keys:
+            # A flat policy is a useful shorthand for one action's default.
+            continue
+        else:
+            raise ValueError(f"{label} contains unsupported field: {key}")
+    flat = {key: value[key] for key in value if key in policy_keys}
+    if flat:
+        SupervisorPolicy.from_dict(flat, label=label)
+
+
+def supervision_policy_for(
+    payload: Mapping[str, object], action: str
+):
+    """Resolve common + action-specific supervision policy for one run."""
+
+    raw = payload.get("supervision", {})
+    _validate_supervision_payload(raw)
+    if raw is None:
+        return SupervisorPolicy()
+    if not isinstance(raw, Mapping):
+        raise ValueError("supervision must be an object")
+    if (("default" in raw and "common" in raw)
+            or ("evaluation" in raw and "arena" in raw)
+            or ({"default", "common"} & raw.keys() and SupervisorPolicy.FIELD_NAMES & raw.keys())):
+        raise ValueError("conflicting supervision defaults or aliases")
+    flat = {key: raw[key] for key in raw if key in SupervisorPolicy.FIELD_NAMES}
+    common_raw = raw.get("default", raw.get("common", flat))
+    common = SupervisorPolicy.from_dict(common_raw, label="supervision.default")
+    action_raw = raw.get(action)
+    if action_raw is None and action == "arena":
+        action_raw = raw.get("evaluation")
+    return SupervisorPolicy.from_dict(
+        action_raw,
+        base=common,
+        label=f"supervision.{action}",
+    )
+
+
 @dataclass(frozen=True)
 class ActiveChild:
     """The minimum durable identity needed to reattach safely."""
@@ -1117,4 +1165,5 @@ __all__ = [
     "SupervisionResult",
     "TechnicalFailure",
     "supervise",
+    "supervision_policy_for",
 ]

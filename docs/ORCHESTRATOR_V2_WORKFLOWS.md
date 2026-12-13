@@ -1,53 +1,30 @@
 # Orchestrator V2 workflows
 
-Orchestrator V2 accepts one JSON scenario file and persists its state under
-`runs/<topology>/orchestration/workflows/<workflow_id>/`.  Run or resume a
-scenario with:
+Use the [launch guide](orchestrator-v2/ORCHESTRATOR_V2_LAUNCH_GUIDE.md) at the
+executing revision. The operator submits one `gocube-operator-job-v1` file.
+The compiler builds a sequential workflow and validates references before
+handing the registered plan to a pinned controller.
 
 ```bash
-.venv/bin/python -m gocube_golden.orchestrator_v2.production_entrypoint \
-  run configs/gocube/orchestrator_v2_examples/komi_select_training.json \
-  --runs-root runs
+V2=gocube_golden.orchestrator_v2.production_entrypoint
+JOB=configs/operator/torus9-five-iterations.json
+.venv/bin/python -m "$V2" job "$JOB" --runs-root /absolute/path/runs --check
+# After reviewing the resolved plan and receiving launch authorization
+.venv/bin/python -m "$V2" job "$JOB" --runs-root /absolute/path/runs
+.venv/bin/python -m "$V2" status "$JOB" --runs-root /absolute/path/runs
 ```
 
-Rerunning the same command resumes `RUNNING` actions, reattaches through the
-existing action supervisor, and never repeats a `COMPLETED` action.  Inspect
-`state.json` for `steps`, `resolved_config`, `attempts`, `events`, `outputs`,
-and `stop_reason`.  A workflow `stop` action durably records `STOPPED`; later
-steps remain pending and another invocation cannot bypass that stop.
+Use registered checkpoint selectors in a new parameter file for your own job.
+The [parent profile](../configs/operator/parent-profile-example.json) inherits
+an ordinary checkpoint's budgets. [Komi comparisons](../configs/operator/komi-series-example.json)
+use the same Arena operation for each match. Set `select_winner` and refer to
+`previous_winner` for a ladder. See the [operator reference](orchestrator-v2/operator-job.md)
+for scratch, offline replay, mixed boards and A/B.
 
-The examples use placeholder checkpoint references and are templates, not
-production commands. Replace every `PLACEHOLDER` value with an artifact from
-the intended run storage before execution.
-
-The four supported compositions are:
-
-- `arena_only.json`: an evaluation with search and execution settings owned by
-  this Arena run.
-- `continuous_with_arena.json`: resumable training with periodic Arena.
-- `komi_select_training.json`: calibration results → valid-result selection →
-  the selected komi applied to the next effective training config.
-- `ab_select_continue.json`: two training arms → Arena comparison → selection
-  → continuation from the selected checkpoint and effective config.
-
-References use `${step.outputs.field}`.  List results can be addressed with
-`${step.outputs.1.metrics.bias}`.  Selection refuses an explicitly invalid
-result and requires the selected metric to be present and finite. Arena
-results expose a JSON-only checkpoint/effective-config/metrics contract;
-model and replay contents are never copied into workflow state. Arena
-parameters that the current engine cannot vary (noise, temperature, fast
-search, resign and non-deterministic ties) must be supplied with their fixed
-supported values or are rejected before work starts.
-
-A technical child failure is recovered by the action's Supervisor V2 budget.
-Workflow retries are a separate, opt-in budget for a new action invocation;
-they do not acknowledge `supervisor-stop.json` automatically.  Configuration,
-compatibility, data-integrity and ownership errors stop the workflow and need
-operator review.  `KeyboardInterrupt` and `SystemExit` are propagated as
-operator actions, not converted into retries.
-
-The ordinary Arena path records low CPU/GPU utilization, batching, lane and
-active-context observations as diagnostics.  Use the explicit
-`strict_performance: true` Arena setting only when those performance targets
-are intended to be hard gates; scientific validity, technical outcomes,
-checkpoint compatibility and process ownership remain enforced normally.
+The registration is under `runs/<topology>/orchestration/jobs/<run_id>/`.
+Workflow steps, resolved configs, attempts, outputs and stop reasons are in
+`orchestration/workflows/<run_id>/state.json` under the same topology.
+Use `pause` or `stop` with the same arguments as `status`. Check the durable
+state and controller lock before `resume`. For an interrupted controller
+repeat the checked job with the same ID. Completed actions retain their
+outputs. A durable failure or terminal stop requires investigation.

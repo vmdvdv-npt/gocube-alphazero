@@ -7,7 +7,7 @@ import pytest
 from gocube_golden import torus9_monolith as core, torus9_selfplay as sp
 from gocube_golden.artifact_graph import EffectiveConfig
 from gocube_golden.orchestrator_v2 import operator_job as job, production_entrypoint as entry
-from gocube_golden.orchestrator_v2.run_spec import _validate_arena_config_payload
+from gocube_golden.orchestrator_v2.workflow import _preflight_action_config
 from gocube_golden.orchestrator_v2.topology_binding import get_topology_binding
 from gocube_golden.provenance import CodeIdentity
 from gocube_golden.search import Evaluation, SearchEvaluationRequest, SequentialPUCTSession
@@ -37,13 +37,13 @@ def test_operator_compilation_wires_selfplay_and_arena_to_every_training_arm(par
     assert get_profile(steps[1]['config']['arena']['profile']).tree_reuse is reuse
 
 
-def test_new_job_requires_explicit_opt_in_even_if_parent_enabled_reuse(parent):
+def test_selfplay_inherits_reuse_independently_of_arena(parent):
     inherited = parent.effective_config.config.to_dict()
     inherited['self_play']['tree_reuse'] = True
     parent.effective_config.config = EffectiveConfig.from_dict(inherited)
     compiled = job.compile_job(parameters(), resolver=SimpleNamespace())
     cfg = compiled['workflow']['steps'][0]['config']['effective_config']
-    assert cfg['self_play'].get('tree_reuse', False) is False
+    assert cfg['self_play']['tree_reuse'] is True
     assert cfg['arena'].get('tree_reuse', False) is False
     assert parent.effective_config.config.self_play['tree_reuse'] is True
 
@@ -77,7 +77,7 @@ def test_operator_rejects_non_boolean_switch_before_resolving_any_artifact(monke
 @pytest.mark.parametrize('reuse', [False, True])
 def test_v2_arena_search_config_reaches_torus_profile_and_callbacks(monkeypatch, reuse):
     search = {'tree_reuse': reuse, 'simulations': 8}
-    _validate_arena_config_payload({'search': search})
+    _preflight_action_config('arena', {'arena_config': {'search': search}})
     profile_id = entry._torus_profile_with_search('torus9|komi=1.5|5ch', search)
     profile = get_profile(profile_id)
     seen = []
