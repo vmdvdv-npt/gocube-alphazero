@@ -327,6 +327,9 @@ def run_generation_worker(request_path: str | Path, result_path: str | Path) -> 
         lineage_id=output.lineage_id,
         owner_status="ACTIVE",
     )
+    if output.topology == "torus9":
+        from .game_policy import validate_online_game
+        validate_online_game(config.config)
     declared_scientific = payload.get("scientific_contract_fingerprint")
     if declared_scientific is not None:
         if not isinstance(declared_scientific, str) or declared_scientific != scientific_contract_fingerprint_for(config):

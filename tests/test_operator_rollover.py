@@ -15,7 +15,7 @@ from test_orchestrator_operator_job import parent
 def legacy(parent, tmp_path, monkeypatch):
     raw = {"schema": operator_job.SCHEMA, "run_id": "legacy-run", "parent": "source/update-2400",
            "training": {"iterations": None}, "self_play": {"tree_reuse": True}}
-    validated = {"parameters": operator_job.parse_job(raw), "resolved": operator_job.compile_job(raw, default_daoqi=False)}
+    validated = {"parameters": operator_job.parse_job(raw), "resolved": operator_job.compile_job(raw)}
     spec = WorkflowSpec.from_dict(validated["resolved"]["workflow"])
     config = EffectiveConfig.from_dict(spec.steps[0].config["effective_config"])
     base = tmp_path / "torus9"

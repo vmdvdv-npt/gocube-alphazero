@@ -76,17 +76,19 @@ def test_public_commands_pause_at_arena_boundary_and_resume_same_workflow(
         registration = workflow.parent.parent / "jobs" / runner.config.lineage_id
         registration.mkdir(parents=True)
         for name, value in (
-            ("parameters.json", operator_job.parse_job(params, legacy_referee=True)),
-            ("resolved.json", operator_job.compile_job(params, runs_root=resolver.runs_root, default_daoqi=False)),
+            ("parameters.json", operator_job.parse_job(params)),
+            ("resolved.json", {"workflow": {}, "referee_default": "daoqi"}),
             ("execution-commit.json", {"commit": "test"}),
         ):
             (registration / name).write_text(canonical_json(value) + "\n")
+        with pytest.raises(ValueError, match="LEGACY REFEREE BLOCKED"):
+            entry.main(["job", *args, "--check"])
+        assert not launched
+        return
     assert entry.main(["job", *args, "--check"]) == 0
     checked = json.loads(capsys.readouterr().out)
     referee = checked["resolved"]["workflow"]["steps"][0]["config"]["effective_config"]["self_play"].get("referee")
-    assert (referee is None) == legacy
-    if not legacy:
-        assert referee["name"] == "Дао-ци (Daoqi)"
+    assert referee["id"] == "golden-2"
     assert entry.main(["job", *args]) == 0
     assert len(launched) == 1
 

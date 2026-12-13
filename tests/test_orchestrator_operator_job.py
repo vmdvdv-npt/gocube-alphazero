@@ -565,20 +565,15 @@ def test_replay_budget_and_ordinary_final_arena_profiles(parent, monkeypatch):
 
     configs = Path(__file__).resolve().parents[1] / "configs/operator"
     budget = json.loads((configs / "az29-fresh-replay-budget-20261012-v1.json").read_text())
-    plan = job.compile_job(budget, resolver=SimpleNamespace())
-    train, first, last = plan["workflow"]["steps"]
-    assert "referee" not in train["config"]["effective_config"]["self_play"]
-    assert "referee=daoqi" not in train["config"]["arena_profile"]
-    for step, update in zip((first, last), (2560, 5120)):
-        assert "referee=daoqi" not in step["config"]["profile"]
-        assert step["config"]["candidate_checkpoint"] == {"$ref": f"training.outputs.snapshots.u{update}"}
+    with pytest.raises(ValueError, match="replay_budget.*GOLDEN"):
+        job.compile_job(budget, resolver=SimpleNamespace())
 
     monkeypatch.setattr(job, "resolve_checkpoint", lambda *args, **kwargs: parent)
     ordinary = json.loads((configs / "az30-online-two-generations-20261013-v1.json").read_text())
     compiled = job.compile_job(ordinary, resolver=SimpleNamespace(), execution_commit="a" * 40)
     train, final = compiled["workflow"]["steps"]
     assert "replay_budget" not in train["config"]["effective_config"]["extensions"]
-    assert "referee=daoqi" in final["config"]["profile"]
+    assert "referee=golden-2" in final["config"]["profile"]
     assert final["config"]["execution_code_commit"] == "a" * 40
 
 
@@ -603,3 +598,13 @@ def test_golden2_propagates_to_periodic_and_final_arena(parent):
     raw["self_play"]["rules"] = "mixed"
     with pytest.raises(ValueError, match="self_play.referee"):
         job.parse_job(raw)
+
+
+def test_implicit_online_defaults_are_the_same_for_all_arms(parent):
+    steps = job.compile_job(parameters(), resolver=SimpleNamespace())["workflow"]["steps"]
+    train, experiment = (s["config"] for s in steps)
+    for config in [train["effective_config"], *(arm["config"] for arm in experiment["arms"])]:
+        assert config["self_play"]["referee"]["id"] == "golden-2"
+        assert config["arena"]["referee"] == config["self_play"]["referee"]
+    for profile in (train["arena_profile"], experiment["arena"]["profile"]):
+        assert "|referee=golden-2" in profile

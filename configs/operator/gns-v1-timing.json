@@ -1,6 +1,7 @@
 {
   "schema": "gocube-operator-job-v1",
-  "run_id": "gns-v1-s114000-timing-20261213",
+  "run_id": "gns-v1-s114000-timing-20261213-golden2",
+  "override_reason": "Compare experimental GNS v1 with the Python MCTS baseline at equal simulations on S114000",
   "topology": "torus9",
   "arenas": [
     {
@@ -10,7 +11,7 @@
       "games": 16,
       "mcts_simulations": 16,
       "master_seed": 2026121301,
-      "referee": "golden",
+      "referee": "golden-2",
       "tree_reuse": true,
       "search_backends": {
         "candidate": "daoqi-native-v1",
@@ -32,7 +33,7 @@
       "games": 16,
       "mcts_simulations": 16,
       "master_seed": 2026121301,
-      "referee": "golden",
+      "referee": "golden-2",
       "tree_reuse": true,
       "search_backends": {
         "candidate": "daoqi-native-v1",
@@ -54,7 +55,7 @@
       "games": 16,
       "mcts_simulations": 16,
       "master_seed": 2026121301,
-      "referee": "golden",
+      "referee": "golden-2",
       "tree_reuse": true,
       "search_backends": {
         "candidate": "daoqi-native-v1",
@@ -76,7 +77,7 @@
       "games": 16,
       "mcts_simulations": 16,
       "master_seed": 2026121301,
-      "referee": "golden",
+      "referee": "golden-2",
       "tree_reuse": true,
       "search_backends": {
         "candidate": "daoqi-native-v1",

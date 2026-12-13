@@ -32,7 +32,7 @@
     "validate_every": 2000, "save_every": 5000,
     "arena": {
       "reference": "az33-m289-continuous-20261207-v1/M313",
-      "games": 768, "mcts_simulations": 64, "referee": "golden",
+      "games": 768, "mcts_simulations": 64, "referee": "golden-2",
       "master_seed": 2026121204, "tree_reuse": true
     }
   }

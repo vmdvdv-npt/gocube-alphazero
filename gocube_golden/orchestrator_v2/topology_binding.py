@@ -69,23 +69,31 @@ def _torus_profile_id(config: EffectiveConfig) -> str:
         shape = compatibility.get("observation_shape")
         if isinstance(shape, (list, tuple)) and shape:
             channels = shape[0]
-    profile = (
-        f"torus{size}|komi={profile_komi(komi)}|simulations={simulations}"
-        f"|cpuct={cpuct:g}|fpu={fpu:g}|watchdog={watchdog}"
-    )
-    if channels == 5:
-        profile += "|5ch"
-    reuse = arena.get("tree_reuse", False)
+    referee = arena.get("referee")
+    rules = config.self_play["rules"] if channels == 12 else "golden-2"
+    if channels == 5 and isinstance(referee, Mapping):
+        rules = referee.get("id", rules)
+    return torus_profile(size=size, komi=komi, simulations=simulations, cpuct=cpuct, fpu=fpu,
+                         watchdog=watchdog, five_channel=channels == 5,
+                         reuse=arena.get("tree_reuse", False), referee=rules if channels in (5, 12) else None)
+
+
+def torus_profile(*, size, komi, simulations, five_channel, referee, reuse=False,
+                  cpuct=1.25, fpu=0.0, watchdog=None, wdl_only=False, backends=None):
+    """Serialize one Torus Arena contract, including the referee used for search."""
     if type(reuse) is not bool:
         raise ValueError("arena.tree_reuse must be a boolean")
-    if reuse:
-        profile += "|tree_reuse=true"
-    referee = arena.get("referee")
-    if channels == 12:
-        profile += "|referee=" + config.self_play["rules"]
-    elif channels == 5 and isinstance(referee, Mapping) and referee.get("id") == "golden-2":
-        profile += "|referee=golden-2"
-    return profile
+    if watchdog is None:
+        watchdog = arena_move_limit(size)
+    return (
+        f"torus{size}|komi={profile_komi(komi)}|simulations={simulations}"
+        f"|cpuct={cpuct:g}|fpu={fpu:g}|watchdog={watchdog}"
+        + ("|5ch" if five_channel else "")
+        + ("|tree_reuse=true" if reuse else "")
+        + (f"|referee={referee}" if referee and referee != "golden" else "")
+        + ("|utility=wdl" if wdl_only else "")
+        + ("|backends=" + ",".join(backends[role] for role in ("candidate", "reference")) if backends else "")
+    )
 
 
 @dataclass(frozen=True)

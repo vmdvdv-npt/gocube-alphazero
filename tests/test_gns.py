@@ -135,7 +135,7 @@ def test_profile_and_operator():
     pair = {"candidate": gns.BACKEND, "reference": gns.PYTHON}
     raw = dict(schema="gocube-operator-job-v1", run_id="gns-test", topology="torus9",
                arenas=[dict(id="a", candidate="test/M1", reference="test/M1",
-                            search_backends=pair, referee="golden")])
+                            search_backends=pair, referee="golden-2")])
     assert parse_job(raw)["arenas"][0]["search_backends"] == pair
     for n in (9, 13, 16, 19):
         profile = get_profile(f"torus{n}|komi=1.5|5ch|backends=daoqi-native-v1,golden-python")
@@ -207,3 +207,32 @@ def test_selfplay_pause_at_move_with_noise():
     step(game)
     step(copy)
     assert game.positions == copy.positions and len(game.trace) == 2
+
+
+@pytest.mark.parametrize("name", ["gns-v1-s114000", "gns-v1-timing"])
+def test_registered_match_templates_use_the_common_golden2_pipeline(name, monkeypatch, tmp_path):
+    import json
+    from pathlib import Path
+    from gocube_golden.orchestrator_v2 import operator_job
+    from gocube_golden.orchestrator_v2.production_entrypoint import _torus_profile_with_search
+    from test_orchestrator_operator_arena_job import _node
+
+    raw = json.loads(Path("configs/operator", name + ".json").read_text())
+    node = _node("synthetic", "S1", 1, "a")
+    monkeypatch.setattr(operator_job, "resolve_checkpoint", lambda *args, **kwargs: node)
+    plan = operator_job.compile_job(raw, runs_root=tmp_path, execution_commit="a" * 40)
+    assert plan["execution_policy"]["experimental_gns"]
+    assert len(plan["workflow"]["steps"]) == len(raw["arenas"])
+    for step, item in zip(plan["workflow"]["steps"], raw["arenas"]):
+        assert step["action"] == "arena"
+        config = step["config"]
+        profile = get_profile(_torus_profile_with_search(config["profile"], {}))
+        assert profile.referee == "golden-2"
+        assert profile.search_backends == item["search_backends"]
+        assert config["arena_config"]["workers"] == item["execution"]["workers"]
+    del raw["override_reason"]
+    with pytest.raises(ValueError, match="override_reason"):
+        operator_job.compile_job(raw, runs_root=tmp_path)
+    raw["arenas"][0]["referee"] = "golden"
+    with pytest.raises(ValueError, match="GOLDEN"):
+        parse_job(raw)
