@@ -127,7 +127,6 @@ def normalize(raw):
         every = item.pop("every_steps", None)
         arena, = _arena_runs([dict(item, id="final", candidate="scratch/best")], defaults=ARENA_DEFAULTS)
         del arena["candidate"], arena["id"]
-        arena.setdefault("referee", "golden")
         if cfg.get("architecture_id") == MLV_ARCHITECTURE_ID:
             check_condition(arena.get("board_size", 9), arena.get("komi", 1.5))
             if arena["referee"] in MODES:

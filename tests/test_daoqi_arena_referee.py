@@ -245,7 +245,7 @@ def test_supervised_arena_cpu_uses_selected_referee(tmp_path, monkeypatch):
     startset = StartsetRef("b9", ArtifactRef("start.json", file_sha256(startset_path)), fingerprint)
     runner = ArenaRunner(runs_root=tmp_path / "runs")
     outcomes = []
-    profiles = [("5ch", 76.5, 2), ("5ch|referee=daoqi", 79.5, 2), ("referee=japanese", 2.5, 6)]
+    profiles = [("5ch|referee=golden-2", 79.5, 2), ("5ch|referee=daoqi", 79.5, 2), ("referee=japanese", 2.5, 6)]
     with _test_authority(code_identity=commit):
         for suffix, margin, passes in profiles:
             request = ArenaRunRequest(
@@ -264,11 +264,12 @@ def test_supervised_arena_cpu_uses_selected_referee(tmp_path, monkeypatch):
             for row in records:
                 assert [step["action"] for step in row["action_trace"]] == [PASS] * passes
                 assert row["margin_black"] == margin
-                assert ("referee" in row) == ("referee=" in suffix)
-    golden, daoqi, japanese = outcomes
+                assert row["referee"] == result.summary["referee"]
+    golden2, daoqi, japanese = outcomes
+    assert golden2.summary["referee"]["id"] == "golden-2"
     assert japanese.summary["by_rules"]["japanese"]["W/L/D"] == [1, 1, 0]
     assert japanese.evaluation_id != daoqi.evaluation_id
-    assert golden.evaluation_id != daoqi.evaluation_id
+    assert golden2.evaluation_id != daoqi.evaluation_id
     manifest = json.loads((daoqi.output_dir / "manifest.json").read_text())
     assert manifest["referee"] == daoqi.summary["referee"]
     assert manifest["referee"]["name"] == "Дао-ци (Daoqi)"

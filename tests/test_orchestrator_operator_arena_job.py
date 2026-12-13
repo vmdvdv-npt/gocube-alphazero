@@ -208,29 +208,32 @@ def test_cross_lineage_arena_keeps_checkpoint_references_not_copies(monkeypatch)
     assert "output_dir" not in config
 
 
-def test_new_standalone_arenas_default_to_pinned_daoqi_and_explicit_golden_is_preserved(monkeypatch):
+def test_new_standalone_arenas_default_to_golden2_and_reject_legacy_golden(monkeypatch):
     from gocube_golden.orchestrator_v2.production_entrypoint import _torus_profile_with_search
     from tools.arena_profiles import get_profile
 
     raw = _ladder()
     raw["arenas"][0]["referee"] = "daoqi"
     raw["arenas"][2]["referee"] = "golden"
+    with pytest.raises(ValueError, match="GOLDEN"):
+        job.parse_job(raw)
+    del raw["arenas"][2]["referee"]
     normalized = job.parse_job(raw)
     assert job.parse_job(normalized) == normalized
     monkeypatch.setattr(job, "resolve_checkpoint",
                         lambda selector, **_: _node("lineage", selector.split("/")[1], 206, "a"))
     monkeypatch.setattr(job, "resolve_execution_commit", lambda *_: "a" * 40)
+    with pytest.raises(ValueError, match="override_reason"):
+        job.compile_job(raw, resolver=SimpleNamespace())
+    raw["override_reason"] = "Compare scoring with the Daoqi oracle"
     first, second, third = job.compile_job(raw, resolver=SimpleNamespace())["workflow"]["steps"]
     assert first["config"]["execution_code_commit"] == "a" * 40
     profile = _torus_profile_with_search(first["config"]["profile"], {})
     assert get_profile(profile).referee == "daoqi"
     assert get_profile(profile).komi == 1.5
-    assert get_profile(second["config"]["profile"]).referee == "daoqi"
+    assert get_profile(second["config"]["profile"]).referee == "golden-2"
     assert second["config"]["execution_code_commit"] == "a" * 40
-    assert get_profile(third["config"]["profile"]).referee == "golden"
-    assert "execution_code_commit" not in third["config"]
-    legacy = job.compile_job(raw, resolver=SimpleNamespace(), default_daoqi=False)["workflow"]["steps"]
-    assert get_profile(legacy[1]["config"]["profile"]).referee == "golden"
+    assert get_profile(third["config"]["profile"]).referee == "golden-2"
 
 
 def test_small_arena_is_explicit_and_cannot_train(monkeypatch):
@@ -266,5 +269,28 @@ def test_rule_utility_control_is_explicit_and_round_trips():
     assert job.parse_job(normalized) == normalized
     step = job._arena_step(normalized, normalized["arenas"][0],
                            _node("one", "M1", 1, "a"), _node("two", "M2", 2, "b"),
-                           None, daoqi=True, execution_commit="c" * 40)
+                           None, execution_commit="c" * 40)
     assert step["config"]["profile"].endswith("|referee=mixed|utility=wdl")
+
+
+def test_policy_blocks_legacy_referee_even_with_a_reason_and_rejects_search_drift(monkeypatch):
+    from gocube_golden import arena_contract
+    from gocube_golden.orchestrator_v2.game_policy import validate_online_game
+
+    raw = _ladder()
+    raw["override_reason"] = "Regression comparison"
+    raw["arenas"][0]["referee"] = "golden"
+    with pytest.raises(ValueError, match="GOLDEN"):
+        job.compile_job(raw)
+    with pytest.raises(ValueError, match="GOLDEN"):
+        validate_online_game(SimpleNamespace(extensions={}, self_play={}))
+    monkeypatch.setattr(arena_contract, "SEARCH_IMPLEMENTATION_ID", "unreviewed")
+    with pytest.raises(ValueError, match="Unreviewed search"):
+        job.compile_job(_ladder())
+
+
+def test_winner_reference_requires_an_adjacent_selection():
+    raw = _ladder()
+    raw["arenas"][1]["reference"] = "previous_winner"
+    with pytest.raises(ValueError, match="select_winner"):
+        job.parse_job(raw)

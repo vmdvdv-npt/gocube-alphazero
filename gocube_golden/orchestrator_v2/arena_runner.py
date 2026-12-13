@@ -156,6 +156,7 @@ class ArenaRunner(_core.ArenaRunner):
                 "candidate_lineage": request.candidate.lineage_id,
                 "reference_lineage": request.reference_lineage,
                 "profile": request.profile,
+                "referee": getattr(profile, "referee", "Golden GoCube"),
                 "komi": komi,
                 "games": int(request.config.games),
                 "simulations": simulations,
@@ -239,9 +240,19 @@ class ArenaRunner(_core.ArenaRunner):
             finally:
                 _core.evaluation_dir = original
 
+        from .workflow import current_arena_boundary
+        boundary = current_arena_boundary()
+        if boundary is not None:
+            boundary.begin(self._evaluation_id(request))
         permit = nullcontext()
         if self.engine is _core.production_arena:
             require_v2_process("gocube_golden.orchestrator_v2.ArenaRunnerV2")
+            if request.candidate.topology == "torus9":
+                from .game_policy import require_current_referee, require_mcts
+                require_mcts()
+                require_current_referee(getattr(get_profile(request.profile), "referee", None))
+                if isinstance(request.reference, DaoqiPlayer):
+                    raise ValueError("External Daoqi performs a legacy GOLDEN rescore. Execution blocked.")
             evaluation_id = self._evaluation_id(request)
             code_identity = request.execution_code_commit or execution_commit_from_lineage(request.candidate.owner_root)
             self._notify_start(request, evaluation_id)
@@ -282,6 +293,10 @@ class ArenaRunner(_core.ArenaRunner):
                 pass
             raise
         self._notify_completed(request, result)
+        if boundary is not None:
+            # The immutable evaluation is committed. On resume the owning action
+            # reconciles it through load_reusable_evaluation before more work.
+            boundary.finish(valid=result.validity == "VALID")
         return result
 
 

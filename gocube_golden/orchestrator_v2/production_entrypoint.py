@@ -44,7 +44,7 @@ from .komi_calibration import KomiCalibrationConfig
 from ..scenarios.komi.runner import ProductionKomiCalibrationRunnerV2
 from .run_spec import RunMode, RunSpecV2, supervision_policy_for
 from .supervisor import SupervisorPolicy
-from .topology_binding import TORUS_ARENA, evaluation_topology, get_topology_binding
+from .topology_binding import TORUS_ARENA, evaluation_topology, get_topology_binding, torus_profile
 from .version import mark_v2_process
 from .workflow import WorkflowRunner, WorkflowSpec
 from .torus9_production import Torus9ProductionLineage
@@ -364,20 +364,13 @@ def _torus_profile_with_search(profile: str, search: Mapping[str, object]) -> st
             search.get("technical_move_limit", getattr(parsed, "watchdog", 500)),
         )
     )
-    channel_suffix = "|5ch" if getattr(parsed, "observation_shape", (6,))[0] == 5 else ""
-    reuse = search.get("tree_reuse", getattr(parsed, "tree_reuse", False))
-    if type(reuse) is not bool:
-        raise ValueError("Arena search.tree_reuse must be a boolean")
-    reuse_suffix = "|tree_reuse=true" if reuse else ""
-    referee_suffix = f"|referee={parsed.referee}" if parsed.referee != "golden" else ""
-    if getattr(parsed, "wdl_only", False):
-        referee_suffix += "|utility=wdl"
-    if getattr(parsed, "search_backends", None):
-        referee_suffix += "|backends=" + ",".join(parsed.search_backends.values())
-    name = parsed.board.name if hasattr(parsed, "board") else "torus9"
-    return (
-        f"{name}|komi={komi:g}|simulations={simulations}"
-        f"|cpuct={cpuct:g}|fpu={fpu:g}|watchdog={watchdog}{channel_suffix}{reuse_suffix}{referee_suffix}"
+    return torus_profile(
+        size=parsed.board.width if hasattr(parsed, "board") else 9, komi=komi,
+        simulations=simulations, cpuct=cpuct, fpu=fpu, watchdog=watchdog,
+        five_channel=getattr(parsed, "observation_shape", (6,))[0] == 5,
+        reuse=search.get("tree_reuse", getattr(parsed, "tree_reuse", False)),
+        referee=parsed.referee, wdl_only=getattr(parsed, "wdl_only", False),
+        backends=getattr(parsed, "search_backends", None),
     )
 
 
@@ -1297,22 +1290,26 @@ def launch_operator_job(payload: Mapping[str, object], *, runs_root: str | Path 
     pin_path = plan_root / "execution-commit.json"
     saved_plan = plan_root / "resolved.json"
     registered = load_v2_config(saved_plan) if saved_plan.is_file() else None
-    if registered is not None and "referee_default" in registered and registered["referee_default"] != "daoqi":
-        raise ValueError("Unsupported referee contract in the registered job")
-    default_daoqi = registered is None or registered.get("referee_default") == "daoqi"
-    if not default_daoqi:
-        normalized = parse_job(payload, legacy_referee=True)
+    if registered is not None and "training" in normalized and registered.get("referee_default") != "golden-2":
+        raise ValueError("LEGACY REFEREE BLOCKED. Старый план может запустить GOLDEN. Требуется отдельное разрешение оператора.")
     pin = str(load_v2_config(pin_path)["commit"]) if pin_path.is_file() else None
-    resolved = compile_job(payload, runs_root=root, default_daoqi=default_daoqi, execution_commit=pin)
+    resolved = compile_job(payload, runs_root=root, execution_commit=pin)
+    policy = resolved["execution_policy"]
+    if policy["experimental_gns"]:
+        print("ЭКСПЕРИМЕНТАЛЬНЫЙ GNS: " + json.dumps(policy, ensure_ascii=False), file=sys.stderr)
+    if policy["referee_overrides"]:
+        print("ОТКЛОНЕНИЕ ОТ GOLDEN-2: " + json.dumps(policy, ensure_ascii=False), file=sys.stderr)
     configured = load_config() is not None
     if check_only:
         return {"state": "VALIDATED", "operator_guide": guide, "telegram_configured": configured,
-                "parameters": normalized, "resolved": resolved}
+                "parameters": normalized, "resolved": resolved, "execution_policy": policy}
     owner = normalized["run_id"]
     if "continue_sha256" in normalized.get("offline_scratch", {}):
         owner = resolved["workflow"]["steps"][0]["config"]["lineage_id"]
     pause_paths = PausePaths(root / normalized["topology"] / ACTIVE / owner)
-    recovering_training = ("arena_series" not in normalized and pin_path.is_file()
+    from .operator_pause import arena_control_active
+    arena_workflow = arena_control_active(payload, root) or any(step["action"] == "arena" for step in resolved["workflow"]["steps"])
+    recovering_training = (not arena_workflow and pin_path.is_file()
                            and (resume_only or pause_paths.request.is_file()))
     if not configured and not recovering_training:
         raise ValueError("Telegram is not configured. Configure the standard telegram.env before launching; "
@@ -1340,11 +1337,11 @@ def launch_operator_job(payload: Mapping[str, object], *, runs_root: str | Path 
         new_registration = not pin_path.exists()
         if pin_path.exists():
             commit = str(load_v2_config(pin_path)["commit"])
-        if resume_only and "arena_series" in normalized:
-            from .operator_pause import arena_series_control
-            status = arena_series_control(payload, root)
+        if resume_only and arena_workflow:
+            from .operator_pause import arena_control
+            status = arena_control(payload, root)
             if status["controller_active"] or status["state"] != "SOFT_STOPPED":
-                raise ValueError("resume requires an idle SOFT_STOPPED arena series")
+                raise ValueError("resume requires an idle SOFT_STOPPED workflow")
         elif resume_only:
             from .operator_pause import RegisteredTraining
             existing = RegisteredTraining(payload, root).authorize_resume()
@@ -1645,6 +1642,7 @@ def main(argv: list[str] | None = None) -> int:
             command.add_argument("--startup-ready-fd", type=int, help=argparse.SUPPRESS)
         command.set_defaults(kind=name)
     args = parser.parse_args(argv)
+    from .operator_pause import arena_control_active
     if args.kind == "guide":
         print(read_guide())
         return 0
@@ -1699,22 +1697,19 @@ def main(argv: list[str] | None = None) -> int:
         if args.check:
             result = check_policy_target_pilot(payload)
         else:
-            _require_committed_job_code()
-            with _authority(mode="performance-tuning", topology="torus9", run_id="d270-policy-target-pilot"):
-                with _child_execution_permit(action_type="training", topology="torus9",
-                                             run_id="d270-policy-target-pilot", code_identity=_entrypoint_code_identity()):
-                    subprocess.run([sys.executable, "-m", "gocube_golden.offline_policy_target_pilot",
-                                    str(args.config.resolve())], check=True)
-            result = {"output": payload["output"]}
+            raise ValueError("D270 uses the legacy GOLDEN search adapter. Execution blocked.")
     elif args.kind == "b64-perf-audit":
         with _authority(mode="performance-tuning", topology="torus9", run_id="b64-perf-audit"):
             with _child_execution_permit(action_type="training", topology="torus9",
                                          run_id="b64-perf-audit", code_identity=_entrypoint_code_identity()):
                 subprocess.run([sys.executable, "-m", "gocube_golden.b64_perf_audit", str(args.config.resolve())], check=True)
         result = {"output": payload["output"]}
-    elif args.kind == "stop-after-arena" or (args.kind == "status" and "arena_series" in payload):
-        from .operator_pause import arena_series_control
-        result = arena_series_control(payload, args.runs_root, request_stop=args.kind == "stop-after-arena")
+    elif args.kind == "stop-after-arena" or (
+        args.kind in {"status", "stop"} and (arena_control_active(payload, args.runs_root) or any(
+            payload.get(k) for k in ("arenas", "winner_selection", "replay_budget", "final_arena", "ab_tests")))
+    ):
+        from .operator_pause import arena_control
+        result = arena_control(payload, args.runs_root, request_stop=args.kind != "status")
     elif args.kind in {"pause", "status", "stop"}:
         from .operator_pause import RegisteredTraining
         control = RegisteredTraining(payload, args.runs_root)
@@ -1752,38 +1747,24 @@ def main(argv: list[str] | None = None) -> int:
     elif args.kind == "job":
         result = launch_operator_job(payload, runs_root=args.runs_root, check_only=args.check,
                                      recover_runtime=args.recover_runtime)
-    elif args.kind == "run":
-        result = run_spec(payload, runs_root=args.runs_root)
-    elif args.kind == "continuous":
-        result = run_continuous_from_config(payload, runs_root=args.runs_root, allow_code_rollover=args.allow_code_rollover)
-    elif args.kind == "experiment":
-        result = run_experiment_from_config(payload, runs_root=args.runs_root, allow_code_rollover=args.allow_code_rollover)
-    elif args.kind == "performance-tuning":
-        result = run_performance_tuning_from_config(payload, runs_root=args.runs_root)
-    elif args.kind == "workflow":
-        if getattr(args, "controller", False):
-            startup_ready_fd = getattr(args, "startup_ready_fd", None)
-            try:
-                spec = _require_operator_workflow_controller(payload)
-                from .operator_rollover import require_completed_rollover
-                require_completed_rollover(Path(args.runs_root) / spec.topology / "orchestration" / "jobs" / spec.workflow_id)
-                if startup_ready_fd is None:
-                    raise RuntimeError(
-                        "workflow controller requires the internal startup handshake"
-                    )
-                result = run_workflow_from_config(
-                    payload, runs_root=args.runs_root,
-                    on_acquired=lambda: _send_controller_ready(startup_ready_fd, spec, _entrypoint_code_identity()),
+    elif args.kind == "workflow" and args.controller:
+        startup_ready_fd = getattr(args, "startup_ready_fd", None)
+        try:
+            spec = _require_operator_workflow_controller(payload)
+            from .operator_rollover import require_completed_rollover
+            require_completed_rollover(Path(args.runs_root) / spec.topology / "orchestration" / "jobs" / spec.workflow_id)
+            if startup_ready_fd is None:
+                raise RuntimeError(
+                    "workflow controller requires the internal startup handshake"
                 )
-            finally:
-                _close_startup_fd(startup_ready_fd)
-        else:
-            result = _launch_durable_workflow_controller(
-                args.config,
-                runs_root=args.runs_root,
+            result = run_workflow_from_config(
+                payload, runs_root=args.runs_root,
+                on_acquired=lambda: _send_controller_ready(startup_ready_fd, spec, _entrypoint_code_identity()),
             )
+        finally:
+            _close_startup_fd(startup_ready_fd)
     else:
-        result = run_komi_calibration_from_config(payload, runs_root=args.runs_root, allow_code_rollover=args.allow_code_rollover)
+        raise SystemExit("Unsupported production command. Use job with an operator JSON file.")
     if hasattr(result, "to_dict") and callable(getattr(result, "to_dict")):
         result = result.to_dict()
     if isinstance(result, Mapping):
