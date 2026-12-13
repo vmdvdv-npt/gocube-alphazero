@@ -456,6 +456,14 @@ def test_arena_does_not_report_completion_on_engine_failure(tmp_path, monkeypatc
     assert "ARENA COMPLETED" not in sent[0][1]
 
 
+def test_production_arena_rejects_legacy_golden(tmp_path):
+    from gocube_golden.orchestrator_v2.execution_permit import _test_authority
+
+    request = replace(_request(tmp_path), profile="torus9|5ch")
+    with _test_authority(), pytest.raises(ValueError, match="УСТАРЕВШИЙ GOLDEN"):
+        ArenaRunner().run(request)
+
+
 def test_production_arena_path_emits_completion(tmp_path, monkeypatch):
     from gocube_golden.orchestrator_v2.execution_permit import _test_authority
 
