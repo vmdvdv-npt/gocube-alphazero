@@ -12,7 +12,7 @@ from tools.arena_profiles import LARGE_TORI, arena_move_limit
 from ..artifact_graph import EffectiveConfig
 from .contracts import ArtifactRef, StartsetRef
 
-TORUS_TRAINING = ("torus9", "torus13", "torus19")
+TORUS_TRAINING = ("torus9", "torus13", "torus16", "torus19")
 TORUS_ARENA = ("torus9", *LARGE_TORI)
 SUPPORTED_TOPOLOGIES = (*TORUS_ARENA, "cube2", "cube3", "cube4", "cube5", "cube6", "cube7")
 

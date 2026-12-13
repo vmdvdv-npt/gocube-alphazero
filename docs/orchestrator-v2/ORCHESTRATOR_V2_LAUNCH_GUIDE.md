@@ -53,7 +53,7 @@ MCTS (последовательный PUCT). Строка `golden-sequential-pu
 Не отправляйте тестовое сообщение без запроса.
 
 Публичный JSON имеет `schema: "gocube-operator-job-v1"`. Сейчас поддерживается
-**Torus9 5CH, komi 1.5**, включая обучение на нескольких размерах тора
+**Torus9 5CH с коми своего контракта**, включая обучение на нескольких размерах тора
 через `self_play.board_mix`, и отдельный режим Torus9 с признаками правил (12 каналов). Для продолжения нужна совместимая обученная модель с Adam state, включая
 завершённую адаптацию M137 или обученный `offline_scratch` с нулевым weight_decay.
 Для старта `board_mix` с нуля подходит также зарегистрированный `S0` новой сети V3, V4 или V5.
@@ -74,31 +74,51 @@ MCTS (последовательный PUCT). Строка `golden-sequential-pu
 | Offline с нуля | `offline_scratch`, без `parent` | **Нет** | Одна новая lineage, фиксированный датасет, выбор по validation, опциональная Arena |
 | Offline A/B | `training.iterations: 0`, `offline_replay`, `A`/`B` | **Нет** | Обучение на историческом replay, арена финалов либо каждого финала против reference |
 | Offline A/B/C и больше | То же, `arms` с ≥2 именами | **Нет** | Все ветки и round-robin каждой пары либо арены против reference |
-| Policy-target mixture diagnostic | `training.iterations: 0`, `policy_target_mix` | **Нет** | Фиксированная смесь 56/8, два paired arms, test только на endpoint; без Arena |
 | Диагностическая learning curve | Отдельная секция `learning_curve`, без training/A/B/arena | **Нет** | Две непрерывные траектории, snapshots и оценка loss; без игр и поиска |
 | Только арены | `arenas`; training и ab_tests отсутствуют либо iterations=0 | **Нет** | Сравнение уже зарегистрированных checkpoint |
 | Выбор победителя → training | `winner_selection`, без `parent`/A/B; iterations>0 либо null | После выбора — да | Арена выбирает родителя новой lineage |
 | Явные дополнительные арены | `arenas` вместе с конечным training/A/B | По основному режиму | Дополнительные арены известных checkpoint после основных действий |
 
 `iterations: null` нельзя сочетать с A/B: бесконечная часть не завершится.
-Арены после неё также не выполнятся, пока основной шаг не завершён. Несколько
+Новый job с дополнительными аренами после бесконечного шага отклоняется. Несколько
 `ab_tests` независимы: каждый стартует от одного общего родителя, а не от победителя
 предыдущего теста. Победитель A/B автоматически не продолжает production.
 
 ## Параметры и наследование
 
-Верхний уровень: `schema`, `run_id`, `topology`, `parent`, `training`, `arena`,
-`execution`, `ab_tests`, `arenas`, `self_play`, `winner_selection`, `offline_scratch`, `replay_budget`, `final_arena`, `policy_target_mix`, `learning_curve`, `override_reason`. Неизвестные поля
+Верхний уровень включает `profile`, `schema`, `run_id`, `topology`, `parent`, `training`, `arena`,
+`execution`, `ab_tests`, `arenas`, `self_play`, `winner_selection`, `offline_scratch`, `replay_budget`, `final_arena`, `learning_curve`, `override_reason`. Неизвестные поля
 отвергаются. `run_id`, id теста/арены и имена arms: буквы, цифры, `_`, `-`, `.`,
 первый символ — буква или цифра. Один run_id нельзя перепрофилировать изменением JSON.
 `topology` по умолчанию `torus9`; остальные значения этим публичным job не поддерживаются.
 
-**Значения ниже — defaults интерфейса, а не настройки текущей production lineage.**
-Обычные параметры обучения задайте явно после изучения родителя и истории.
-Модель, оптимизатор, совместимость, training seed и остальные поддерживаемые
-унаследованные настройки берутся из effective config родителя.
+Для новой задачи с обучением укажите все восемь полей `training` и три поля
+`arena` из таблицы и описания ниже либо выберите верхнеуровневый `profile`.
+Если основное обучение выключено, для A/B достаточно определить рабочие
+поля в каждой ветке или в общей секции. Периодичность арены задаёт длина
+ветки. Offline не требует параметров self-play.
+Отдельным матчам нужны `games` и `mcts_simulations` в элементе или в общем
+`arena`. Режимы `offline_scratch` и `learning_curve` имеют собственные схемы.
 
-| `training` | Default | Ограничение / смысл |
+* `"profile": "parent"` читает настройки обычного 5CH checkpoint.
+  Задайте `parent`, укажите `training.iterations` и перечислите изменения.
+  Например, [продолжение с изменённым LR](../../configs/operator/parent-profile-example.json).
+  Для scratch и adaptation при первом переходе в online укажите бюджеты явно.
+* `"profile": "historical-v1"` явно выбирает приведённые ниже значения для пропусков.
+  Используйте профиль, только если эти бюджеты подходят. Собственные поля имеют приоритет.
+* Источники offline replay, cache и признаки загрузки scratch относятся к прошлой операции.
+  Online не принимает policy surprise. Для перехода на uniform явно задайте
+  `"training": {"replay_sampling": {"mode": "uniform"}}` вместе с нужными бюджетами.
+  Ненулевой replay cap обычный driver отклоняет.
+
+У новых регистраций последний файл `execution-commit.json` связывает SHA-256
+исходного JSON, нормализованных параметров, плана и ревизии. Для повторного
+`job --check` используйте исходный JSON или зарегистрированный `parameters.json`.
+Проверка читает сохранённый план, сверяет его целостность и политику исполнения.
+Проверки артефактов самим driver сохраняются. Для старого pin без digest требуется
+совпадение повторной компиляции. Не редактируйте файлы регистрации вручную.
+
+| `training` | historical-v1 | Ограничение / смысл |
 | --- | --- | --- |
 | `iterations` | 5 | Целое ≥0 либо null; 0 отключает основную часть training |
 | `games_per_iteration` | 384 | Положительное целое; свежие self-play игры ordinary режима |
@@ -113,11 +133,12 @@ Samples = batch_size × updates_per_iteration, с выборкой позици�
 Изменение batch при фиксированных updates меняет объём обучения. Для честного
 сравнения фиксируйте samples и явно меняйте updates.
 
-`execution` сейчас фиксирован: `device: "cuda"`, `workers: 16`. Другие значения
-отвергаются. Используются стандартные active games 4/worker и inference batch cap
-64 / wait 1 ms; публичных переключателей этих лимитов нет.
+В `execution` устройство обучения — `cuda`. `workers` задаётся положительным
+целым числом, для historical-v1 используется 16. У self-play четыре активные
+игры на worker и лимит 64 строки с ожиданием 1 мс. Для production Arena
+параметры выполнения проверяются отдельно.
 
-В `arena` по умолчанию действуют `every_iterations`=5, `games`=192,
+В профиле historical-v1 у `arena` заданы `every_iterations`=5, `games`=192,
 `mcts_simulations`=128, [`board_size`](#arena-на-больших-досках)=9.
 Доступны необязательные boolean `tree_reuse` и `compare_to_parent`. Games — чётное число ≥64; budgets положительные.
 Arena использует paired starts/color swap, noise off, temperature 0,
@@ -149,8 +170,9 @@ cpuct 1.25, FPU 0, watchdog 1000 на 9×9, komi 1.5. Resignation и fast search
 Full-позиции имеют обычный root noise и learner targets; cheap-позиции не попадают
 в learner replay и используют noise off. Raw артефакт сохраняет все ходы.
 Master seed — целое ≥0, изменяет только self-play seed, не training seed.
-Tree reuse выключен при отсутствии явного включения; у арены и self-play отдельные
-переключатели. Offline режим не вызывает self-play независимо от этих полей.
+Self-play сохраняет PCR и tree reuse родителя при отсутствии изменения.
+Для отключения задайте `"search_mode": "fixed"` и `"tree_reuse": false`.
+Явная смена native backend регулируется политикой GNS. У Arena свой tree reuse. Offline режим не вызывает self-play независимо от этих полей.
 
 ## Примеры ordinary training и обычного A/B
 
@@ -160,6 +182,7 @@ Tree reuse выключен при отсутствии явного включ�
 ```json
 {
   "schema": "gocube-operator-job-v1",
+  "profile": "historical-v1",
   "run_id": "training-example",
   "parent": "source/M255",
   "training": {"iterations": 5, "learning_rate": 0.000025, "batch_size": 128,
@@ -174,6 +197,7 @@ Tree reuse выключен при отсутствии явного включ�
 ```json
 {
   "schema": "gocube-operator-job-v1",
+  "profile": "historical-v1",
   "run_id": "online-ab-example",
   "parent": "source/M255",
   "training": {"iterations": 0, "learning_rate": 0.000025, "batch_size": 128,
@@ -239,7 +263,7 @@ PyTorch при обучении. Прогноз на 100 000 шагов искл
 Только по разрешению на эксперимент повторите ту же команду без `--check`.
 Используйте `status`, `pause`, `resume` с теми же JOB и runs root. Отдельная
 команда `stop` для работающего `offline_scratch` запрашивает окончание на
-границе шага без дальнейшего обучения. Дождитесь STOPPED через status.
+границе шага. Дождитесь SOFT_STOPPED и освобождения контроллера. Продолжайте через resume.
 Для временной остановки используйте pause и дождитесь подтверждения готовности
 к выключению. Загрузка данных, validation и начатая Arena могут увеличить ожидание.
 При resume данные заново проверяются, продолжается сохранённый шаг той же lineage.
@@ -345,7 +369,7 @@ Ownership и Score обязательны. Шесть исходов одной 
 в рамках одного контракта потерь. Отдельно проверяйте исходные четыре метрики.
 
 Для self-play используйте новую линию от обученного V5 и Golden-2 как в V4.
-Допустимы только размеры 9, 13, 19 и коми 1,5 / 2,5 / 3,5 / 4,5 / 5,5 / 6,5.
+Для обучения V5 допустимы размеры 9, 13, 19 и коми 1,5 / 2,5 / 3,5 / 4,5 / 5,5 / 6,5.
 Одно `self_play.komi` действует на все размеры задания и матчи при обучении.
 При смене коми создайте дочернюю линию с теми же размерами и свежими партиями.
 Для независимой Arena выберите `arenas[].referee = "golden-2"` и задайте
@@ -447,7 +471,7 @@ Learning rate, batch и clipping задаёт новый job. Offline-распи
 и разбиение датасета остаются в исходной линии. Валидация формируется из
 нового self-play. Номер следующего M определяется поколением в графе плюс один.
 
-Для 13×13 и 19×19 доступен [контракт переноса и одиночной генерации](operator-job.md#перенос-на-другую-доску).
+Для 13×13, 16×16 и 19×19 доступен [контракт переноса и одиночной генерации](operator-job.md#перенос-на-другую-доску).
 Для сравнения двух сетей на 13×13, 16×16 или 19×19 укажите
 [размер доски Arena](#arena-на-больших-досках).
 
@@ -477,7 +501,7 @@ Learning rate, batch и clipping задаёт новый job. Offline-распи
 Это стартовые настройки. Доля времени на каждой доске зависит от длины
 партий и стоимости поиска. Для двух размеров допустимо, например,
 `"board_mix": {"19": 4, "13": 1}`. Выберите хотя бы два размера из
-`9`, `13`, `19` и целые положительные веса. При округлении по наибольшим
+`9`, `13`, `16`, `19` и целые положительные веса. Для V5 размер 16 поддержан только в inference. При округлении по наибольшим
 остаткам каждая доска должна получить минимум две партии и одно обновление.
 При равенстве остатков приоритет у большей доски. Размеры чередуются между
 обновлениями. Каждый батч содержит позиции одного размера, выбранные
@@ -489,7 +513,7 @@ Learning rate, batch и clipping задаёт новый job. Offline-распи
 индекс паса, нормализация счёта и формы целей соответствуют реальной доске.
 Лимит ходов равен 500 × площадь / 81 с округлением вверх. Партии,
 достигшие лимита без результата, исключаются из обучения и валидации.
-На 13×13 и 19×19 поле `trace_prefix` указывает длину префикса
+На 13×13, 16×16 и 19×19 поле `trace_prefix` указывает длину префикса
 `final_action_trace` для восстановления состояния из `start_state`.
 
 Начинайте с обученного `offline_scratch` Torus9 5CH или с `S0` V3. Задайте новый
@@ -520,6 +544,7 @@ Learning rate, batch и clipping задаёт новый job. Offline-распи
 ```json
 {
   "schema": "gocube-operator-job-v1",
+  "profile": "historical-v1",
   "run_id": "offline-batch-example",
   "parent": "source-a/M255",
   "training": {"iterations": 0, "learning_rate": 0.000025,
@@ -632,49 +657,6 @@ semantics inherit normally. No setting changes the existing uniform RNG path;
 weight zero also uses that exact path. Validation stays on its fixed sampler.
 There is no importance correction or per-sample loss scaling.
 
-### Fixed-mixture policy-target transfer diagnostic
-
-`policy_target_mix` is a bounded, no-Arena diagnostic for transferring an
-already saved set of changed policy targets. It is a standalone
-`gocube-operator-job-v1` action; do not combine it with ordinary training,
-`ab_tests`, `arenas`, or winner selection. A concrete job uses
-`training.iterations: 0`, `learning_rate: 0.000025`, `batch_size: 64`,
-`updates_per_iteration: 640`, `gradient_clip: 8`, and `replay_generations: 5`.
-The parent is an ordinary compatible 5CH checkpoint with full Adam state. The
-registered D270 selector describes replay inputs only and may come from a
-different lineage than the parent.
-
-The input object contains only `offline_replay` (one registered D270 selector),
-`pilot_root` (the existing immutable pilot artifact directory), and
-`pilot_manifest_sha256`. The preflight verifies the pilot manifest and all
-target files, the exact D266–D270 rolling manifests and shard hashes, panel
-identity and original target alignment, and that every r2 validation/test game
-is absent from the filtered training replay. It removes the 512 selected r2
-train rows from the main replay. The training sampler draws 56 positions
-uniformly from the remaining replay and 8 uniformly from the 512-row panel in
-each batch. Both arms use the same game/row order hash; A uses original policy
-targets and B uses the saved new policy targets. All other targets and the
-inherited Adam/loss setup match.
-
-Snapshots are fixed at 0, 128, 256, and 640 updates. Train, validation, and a
-fixed 512-row filtered-replay panel are evaluated at those snapshots. The
-replay panel is training data, not an independent holdout. Test positions are
-evaluated only for the parent and both arms after update 640; test outcomes
-cannot select a snapshot. Reports include row metrics and paired 5,000-repeat
-game-cluster intervals. A confidence interval that crosses zero does not show
-non-inferiority or absence of harm. The output and diagnostic snapshots live
-under `torus9/diagnostics/<run_id>` and are not registered or promoted as
-production checkpoints. No self-play, search, or Arena runs in this mode.
-
-Before launch, run the normal operator preflight and inspect its resolved split,
-source hashes, mixture, and budgets:
-
-```sh
-.venv/bin/python -m gocube_golden.orchestrator_v2.production_entrypoint job \
-  configs/operator/az23-r2-policy-target-mixture-20261012-v1.json \
-  --runs-root /absolute/path/runs --check
-```
-
 The compiler resolves each training row's actor model hash and exact actor
 checkpoint SHA through the canonical historical parent graph. Missing or
 ambiguous actors fail closed. The experiment launches a supervised training-adapter worker to build one derived, content-addressed
@@ -719,6 +701,7 @@ schedule as the first Policy Surprise comparison:
 ```json
 {
   "schema": "gocube-operator-job-v1",
+  "profile": "historical-v1",
   "run_id": "torus9-offline-policy-surprise-seed2-example",
   "parent": "torus9-m252-g1536-pcr100-500-p033-u1280-b128-r5-20261006-v1/M255",
   "training": {
@@ -798,6 +781,7 @@ production Arena; малая выборка даёт лишь ограничен
 ```json
 {
   "schema": "gocube-operator-job-v1",
+  "profile": "historical-v1",
   "run_id": "winner-training-example",
   "winner_selection": {"candidate": "branch-a/M260", "reference": "branch-b/M260",
     "games": 192, "mcts_simulations": 64, "tree_reuse": true},
@@ -974,6 +958,26 @@ Daoqi судьёй для двух сетей GoCube.
 
 ## Возобновление, мониторинг и остановка
 
+Все команды принимают тот же JSON и `--runs-root`. Для новых регистраций:
+
+| Команда | Момент применения |
+| --- | --- |
+| `job` после `job --check` | Регистрация либо восстановление того же плана после технического обрыва |
+| `status` | Состояние и занятость контроллера. У старых записей возможен `control_protocol: legacy` |
+| `pause` | У одиночного training запрос снимка. В составе workflow запрос на ближайшей границе операции |
+| `stop` | После поколения, шага scratch, матча с выбором или текущего неделимого действия |
+| `resume` | Из PAUSED или SOFT_STOPPED после освобождения контроллера. Сначала выполните `job --check` |
+| `stop-after-arena` | Совместимый запрос для активного матча |
+
+Для серии и составных задач ответ с `pending_operation` подтверждает приём запроса.
+Проверяйте `status` до PAUSED или SOFT_STOPPED и `controller_active: false`.
+Внутри эксперимента контроллер проверяет запрос после коммита поколения и матча.
+Для неделимой диагностики или последнего матча возможен штатный COMPLETED,
+если следующего действия нет. Сохранённое RUNNING без блокировки требует
+проверки при восстановлении. Отсутствие контроллера само по себе не подтверждает
+выход его потомков. Старым pin доступны только их собственные протоколы.
+
+
 Для одиночного ordinary training job (конечного или непрерывного), созданного на
 ревизии с протоколом паузы, используйте исходный файл параметров и тот же runs root:
 
@@ -984,7 +988,7 @@ V2=gocube_golden.orchestrator_v2.production_entrypoint
 .venv/bin/python -m "$V2" resume "$PARAMETERS" --runs-root "$RUNS_ROOT"
 ```
 
-`pause` печатает прогресс в stderr и ждёт безопасной остановки. Supervisor
+В режиме снимка `pause` печатает прогресс в stderr и ждёт безопасной остановки. Supervisor
 дожидается выхода вычислительных процессов. Затем контроллер фиксирует
 `PAUSED` в workflow и lineage, завершает lease и освобождает workflow lock.
 После этого записывается `shutdown_ready_at` и ставится событие **Safe to shut
@@ -1044,7 +1048,7 @@ supervisor завершает дочерние процессы, а контро
 остаются долговременными артефактами. CUDA bitwise parity после изменения
 состава inference batch отдельно не проверялась.
 
-**Старые pin, включая текущий AZ33.** `status` показывает `pause_supported: false`
+**Старые pin.** `status` показывает `control_protocol: legacy`
 для прежнего continuous runner. Новый протокол не может сохранить дерево уже
 запущенного старого процесса. Для перехода оператор сначала отдельно запрашивает
 его штатный soft stop на исходной ревизии; проверяются завершение Arena/поколения,
@@ -1129,7 +1133,7 @@ experiment state/report/arenas — в `experiments/<run_id>-ab-<test_id>/`.
 [training efficiency monitor](../diagnostics/training-efficiency-monitor.md);
 outputs пишите вне live run. Не профилируйте конкурентной GPU нагрузкой измеряемый job.
 
-Для обычного training нет команд `stop`, `restart`, `migrate`, `set-code-pin` или
+Для обычного training нет команд `restart`, `migrate`, `set-code-pin` или
 `resume --force`. Не придумывайте их. Остановку/миграцию выполняйте только по
 явному запросу пользователя и существующей документированной процедуре конкретного
 runner. Изменение кода действующего run требует отдельного разрешения и worktree.
@@ -1144,10 +1148,12 @@ SOFT_STOPPED. Workflow сохраняет шаг обучения в состо�
 
 ## Внутренние режимы V2 и служебные команды
 
-RunMode перечисляет continuous, performance_tuning, arena, evaluation, experiment,
-calibration, workflow, scenario. Workflow actions: continuous_training, experiment,
-arena, calibration, adaptation_phase, learning_curve, policy_target_mixture, select, stop. Эти runner/action interfaces
-существуют в движке, но **не являются альтернативной публичной границей запуска**.
+Внутренние действия WorkflowSpec включают continuous_training, experiment,
+arena, calibration, adaptation_phase, learning_curve, select и stop. Исторический
+координатор M137, фиксированная смесь D270 и публичные команды B64 и D270
+удалены. Старые результаты доступны по прежним адресам. Для сравнения коми
+используйте [последовательность Arena](../../configs/operator/komi-series-example.json)
+с совместимыми checkpoint и явным коми каждого матча.
 
 | Внутренний режим / интерфейс | Доступность оператору |
 | --- | --- |
@@ -1161,7 +1167,7 @@ arena, calibration, adaptation_phase, learning_curve, policy_target_mixture, sel
 | experiment stage2/control-C | Внутренняя возможность; не поддерживается простым ab_tests JSON |
 
 Legacy CLI `run`, `continuous`, `performance-tuning`, `experiment`,
-`komi-calibration`, прямой `workflow` блокируются с указанием использовать job.
+`komi-calibration`, прямой `workflow` недоступны. Используйте job.
 `workflow --controller` — внутренний подписанный путь с startup handshake, не
 обходной способ запуска. При необходимости неподдерживаемого параметра/режима
 назовите точное ограничение и запросите разрешение на соответствующее изменение
@@ -1251,83 +1257,7 @@ Policy Surprise weight. This provenance does not change either sampler or Adam.
 маркера ломают contract test и блокируют новый запуск. Старые job продолжают
 исполняться на своём прежнем commit; новую инструкцию читайте вместе с этим pin.
 
-<!-- reviewed-interface-sha256: 58143fcd5b32173d304d4075df65eba10634d75800af0e850ee4171ff03cf7eb -->
-
-## B64 bounded performance audit
-
-The explicit diagnostic exception is `production_entrypoint b64-perf-audit CONFIG`.
-It accepts `gocube-b64-perf-audit-v1` with `runs_root`, `resolved_experiment`
-(the saved offline B64/B128/B256 experiment spec), an exclusive `output` outside
-`runs_root`, `warmup` (32–64), and `updates` (128–256). See
-`configs/diagnostics/b64-perf-audit-20261007.json`. Run through the existing V2
-entrypoint; it owns the execution authority. It verifies and reads M255 and
-M256–M260 source references in place, measures the first historical B64 generation
-in memory, and creates no production checkpoint, lineage, self-play or Arena.
-Diagnostics run with the production Adam, sampler, FP32 losses and checks.
-The shared ordinary heartbeat uses durable writes and its 10-second pulse.
-Place output on the same filesystem as production heartbeat files; `/tmp` may
-be tmpfs and would invalidate the I/O comparison. The existing external efficiency
-monitor observes isolated diagnostic heartbeat files, with results outside its
-diagnostic run root. No lifecycle notifications are synthesized for this audit;
-production notification settings and delivery remain unchanged.
-
-For Nsight Systems on hosts where PyTorch CUPTI emits runtime calls without
-device activity, set optional `nsys_trace_only: true` in a second audit config
-with an exclusive output directory. It performs the same parity check and
-32-update warm-up, then 16 measured updates with NVTX spans and CUDA profiler
-capture-range markers. Use `nsys profile --trace=cuda,nvtx --sample=none
---cpuctxsw=none --capture-range=cudaProfilerApi --capture-range-end=stop` around
-the V2 command. The entrypoint mints a signed training child permit; the measured
-`require_engine_execution` uses the same child authorization branch as production.
-
-Generate the paired Markdown/JSON analysis with:
-
-```sh
-.venv/bin/python -m gocube_golden.b64_perf_report /absolute/diagnostic/output \
-  --nsys-root /absolute/nsys-audit/output \
-  --nsys-sqlite /absolute/nsys-export.sqlite
-```
-
-Export SQLite using `nsys export --type=sqlite --output=FILE TRACE.nsys-rep`.
-Omit the Nsight arguments for a preliminary report; unavailable CUDA kernel
-activity is reported explicitly. The checked-in measured report is
-`docs/diagnostics/b64-performance-audit-20261007/REPORT.md` with `report.json`.
-
-### B64 speedup comparison
-
-The audit config may additionally specify `reference_trainer_source` and
-`reference_trainer_sha256`: an existing, read-only trainer module from the audit
-revision and its `sha256:` identity. The diagnostic imports that module under a
-separate name; it does not patch either trainer or copy a training loop. This
-selects a paired reference/optimized/optimized/reference comparison, with the
-same historical window, CUDA device, signed child permit, default external
-monitor, durable heartbeat and real Adam updates. It verifies eight sampled
-updates and full warmed/measured model, Adam, counter and telemetry byte hashes.
-There is no checkpoint publication. The ordinary loader now returns a read-only
-replay window that caches cumulative lengths; its target tensors stay referenced
-in their original order. Mutable sequences passed directly to `batch()` retain
-the uncached sampler. Every pre/post Adam validation and weight finite check is
-retained, using packed boolean checks and the original detailed failure path.
-
-Example paired configuration:
-`configs/diagnostics/b64-speedup-comparison-20261007.json`. Generate its Markdown
-and JSON summary with `python -m gocube_golden.b64_speedup_report OUTPUT`; optional
-`--nsys-root OUTPUT --nsys-sqlite FILE` adds the independent optimized CUDA trace.
-The measured comparison is checked in at
-`docs/diagnostics/b64-speedup-20261007/REPORT.md` and `report.json`. A separate
-`configs/diagnostics/b64-speedup-nsys-20261007.json` selects the short trace pass.
-
-The next B64 comparison uses
-`configs/diagnostics/b64-next-speedup-comparison-20261007.json`, with the current
-optimized trainer from `cfed84a` as its SHA-pinned reference. Reference modules
-with a cached replay-window class use their own window type; older modules use
-the uncached list. The eight-update gate checks model and complete Adam byte
-hashes after each update, in addition to sample identity and telemetry.
-Ordinary CUDA FP32 Adam batches compatible execution lists through the same
-PyTorch functional Adam path. Named singleton groups, order, options, unequal
-CPU clocks and serialized state remain intact. Unsupported execution options,
-heterogeneous groups and aliased parameters retain ordinary Adam dispatch.
-`configs/diagnostics/b64-next-speedup-nsys-20261007.json` selects its short trace.
+<!-- reviewed-interface-sha256: b3d0d2d45f23f8edb9ac6236d01c78149aa4f8728045a189869b430656ef8b4e -->
 
 ## Архивный режим replay_budget
 
@@ -1383,11 +1313,6 @@ supervision. Registration does not promote a model: ordinary training, A/B paren
 and winner-selection continuation reject these evaluation-only checkpoints.
 A future training promotion requires an explicit replay/optimizer continuation
 contract. Existing production checkpoint handling is unchanged.
-
-## D270 policy-target transfer pilot
-
-Выполнение D270 через V2 заблокировано из-за старого GoldenSearchAdapter.
-Для проверки входных данных без поиска остаётся `d270-policy-target-pilot CONFIG --check`.
 
 ## Frozen replay learning curve (opt-in diagnostic)
 
@@ -1486,7 +1411,8 @@ confirmation split and short budget before running that second job.
 Проверка заранее разрешает все checkpoint и проверяет всех возможных соперников.
 
 ```json
-{"schema":"gocube-operator-job-v1", "run_id":"winner-example",
+{"schema":"gocube-operator-job-v1",
+  "profile": "historical-v1", "run_id":"winner-example",
  "arena":{"games":768,"mcts_simulations":64},
  "arenas":[
    {"id":"first","candidate":"lineage/S118000","reference":"lineage/S122000","select_winner":true},

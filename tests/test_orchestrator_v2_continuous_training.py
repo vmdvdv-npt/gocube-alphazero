@@ -863,3 +863,31 @@ def test_online_start_preserves_offline_parent_provenance_in_durable_event(tmp_p
                          'Stop: operator request'):
             assert expected in message
     assert event.payload['replay'].get('sampling', {'mode': 'uniform'}) == {'mode': 'uniform'}
+
+
+def test_restart_with_pending_stop_reconciles_admitted_child(tmp_path):
+    runner, train, arena, _, _ = _runner(tmp_path, generations=2, cadence=1)
+
+    def interrupted(*, parent, config, output_lineage):
+        runner.request_soft_stop(reason="test")
+        raise SystemExit("lost owner before child receipt")
+
+    runner.train_one = interrupted
+    with pytest.raises(SystemExit):
+        runner.run()
+    assert json.loads(runner.state_path.read_text())["active_phase"] == "generation"
+    runner.train_one = train
+    result = runner.run()
+    assert result.state == "SOFT_STOPPED"
+    assert train.calls == [21] and not arena.requests
+    assert result.final_checkpoint.generation == 21
+
+
+def test_technical_arena_blocks_next_generation(tmp_path, monkeypatch):
+    from dataclasses import replace
+    runner, train, arena, _, _ = _runner(tmp_path, generations=2, cadence=1)
+    evaluate = arena.run
+    monkeypatch.setattr(arena, "run", lambda request: replace(evaluate(request), validity="INVALID"))
+    with pytest.raises((ValueError, RuntimeError), match="invalid Arena|validity"):
+        runner.run()
+    assert train.calls == [21]

@@ -1,0 +1,9 @@
+{
+  "schema": "gocube-operator-job-v1",
+  "run_id": "komi-series-example",
+  "arena": {"games": 192, "mcts_simulations": 128},
+  "arenas": [
+    {"id": "k35", "candidate": "candidate/M2", "reference": "reference/M2", "komi": 3.5, "master_seed": 627},
+    {"id": "k45", "candidate": "candidate/M2", "reference": "reference/M2", "komi": 4.5, "master_seed": 627}
+  ]
+}

@@ -22,7 +22,7 @@ from typing import Mapping, Sequence
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from gocube_golden.artifact_catalog import ArtifactCatalog
-from gocube_golden.orchestrator import atomic_write_json
+from gocube_golden.process_supervision import atomic_write_json
 from gocube_golden.orchestrator_v2.artifact_resolver import NODE_DIRECTORY
 from gocube_golden.orchestrator_v2.contracts import (
     ArtifactRef,
@@ -132,7 +132,7 @@ def _safe_relative(path: Path, root: Path, label: str) -> str:
 
 
 def _json_bytes(payload: Mapping[str, object]) -> bytes:
-    # Match gocube_golden.orchestrator.atomic_write_json exactly, so a dry-run
+    # Match gocube_golden.process_supervision.atomic_write_json exactly, so a dry-run
     # can calculate the future ArtifactRef SHA without writing the file.
     return (json.dumps(dict(payload), indent=2, sort_keys=True) + "\n").encode("utf-8")
 

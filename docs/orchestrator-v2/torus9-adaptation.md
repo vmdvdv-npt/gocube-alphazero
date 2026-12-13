@@ -1,89 +1,15 @@
 # M137-5CH komi=1.5: human-gated adaptation
 
-Entry point: `python -m gocube_golden.orchestrator_v2.adaptation`.
-This workflow uses the existing cooperative SelfPlayEngine and delegates arenas
-to production_entrypoint.run_arena_from_config / ArenaRunnerV2. It must never
-call the Arena engine directly or mint its own execution permits.
-It does not modify the canonical bootstrap or start the ordinary continuous loop.
-
-## Production run
-
-The standalone adaptation launcher is not authorized to compute. The existing
-Orchestrator V2 workflow now owns a bounded `adaptation_phase` action:
-
-```json
-{
-  "mode": "workflow",
-  "workflow_id": "torus9-adaptation-partial-reviewed",
-  "topology": "torus9",
-  "steps": [{
-    "step_id": "partial",
-    "action": "adaptation_phase",
-    "config": {
-      "root": "/absolute/runs/torus9/active/ADAPTATION_RUN",
-      "target_stage": 2,
-      "review": {
-        "report_sha": "sha256:REVIEWED_REPORT_SHA",
-        "allow_inconclusive": true,
-        "reason": "Explicit operator decision to continue despite inconclusive evaluation"
-      }
-    }
-  }]
-}
-```
-
-Run this plan with `python -m gocube_golden.orchestrator_v2.production_entrypoint
-run PLAN.json` under the existing user service. The action restores the existing
-checkpoint/replay, executes only the selected phase, evaluates through ArenaRunnerV2,
-and returns at NEEDS_REVIEW. `allow_inconclusive` requires a reason and the exact
-reviewed report hash; it never changes the recorded gate and cannot admit FAIL.
-An ordinary PASS needs no exception.
-
-A reviewed code rollover uses `runtime/execution-pin.json`, bound to the original
-scientific config hash and source commit. Do not rewrite config.json or checkpoint
-metadata to change the execution revision: this preserves Adam/replay restore
-identities. `adaptation_artifacts.publish_checkpoints` registers real ancestry
-and adaptation replay ledgers in the existing graph before evaluation.
-
-Launch the production entrypoint under a user systemd service with `KillMode=control-group` so workers
-cannot survive a supervisor stop. A single run lock prevents concurrent owners.
-Restarting a RUNNING process restores the last committed checkpoint and shards;
-an incomplete self-play chunk of up to 128 games is regenerated with the same
-seeds. A FAILED run requires investigation and an explicit retry, not an automatic
-training restart. A NEEDS_REVIEW run remains paused after restart.
-
-The bounded workflow action returns after its review report. Delivery state is durable;
-uncertain delivery is not automatically repeated.
-The machine/Windows host must remain awake. The process does not depend on an
-active Codex chat. `heartbeat.json` is updated every 15 seconds, `state.json` is
-the durable source of truth, and `reports/stage-*/report.md` is the review entry.
-The progress ETA is for the current operation, not a promise for the whole pilot.
-
-## Review
+This is a historical protocol. The current operator job accepts compatible
+completed checkpoints. The old standalone init, retry, run and decision commands
+are retired. The bounded internal workflow action is retained for compatibility.
+Read the original run state without installing a new pin.
 
 ```bash
 .venv/bin/python -m gocube_golden.orchestrator_v2.adaptation status --root RUN_ROOT
 ```
 
-Standalone `decide --action continue/expand` is blocked too: it must not wake
-an old runner still loaded in memory. Such decisions require V2 authority after
-the registered adaptation_phase action. `stop` and read-only status/report inspection remain usable.
-
-`continue` requires PASS and a remaining adaptation phase. `expand` runs another,
-larger arena with new seeds, up to two expansions; all attempts remain available.
-It does not automatically pool repeated tests or claim improved confidence from
-multiple looks. `stop` ends the workflow. Final pilot completion cannot be used
-to enter ordinary continuous training without a separate reviewed setup.
-
-For a reviewed rollback and lower LR, create a new run:
-
-```bash
-.venv/bin/python -m gocube_golden.orchestrator_v2.adaptation retry --root RUN_ROOT --retry-root NEW_RUN_ROOT --lr-scale 0.5
-```
-
-This restores the complete phase-entry checkpoint, RNG, optimizer, replay
-references and local clocks, scales LR, and preserves the rejected run as evidence.
-It only prepares the new run; launch it under its own service after review.
+See the [launch guide](ORCHESTRATOR_V2_LAUNCH_GUIDE.md) for current jobs.
 
 ## Scientific and operational choices
 

@@ -426,7 +426,6 @@ class TelegramNotifier:
 
 
 _notifiers: dict[str, TelegramNotifier] = {}
-_installed = False
 _lock = threading.Lock()
 
 
@@ -444,27 +443,6 @@ def notify_stop_requested(paths: object, payload: Mapping[str, object]) -> None:
         _notifier(paths).send_now(key, text)
     except BaseException:
         pass
-
-
-def install() -> None:
-    global _installed
-    if _installed:
-        return
-    from .orchestrator import EventSink
-
-    original = EventSink.emit
-
-    def emit(self: object, level: str, message: str, **details: object) -> None:
-        original(self, level, message, **details)
-        try:
-            item = build_notification(getattr(self, "paths"), level, message, details)
-            if item:
-                _notifier(getattr(self, "paths")).enqueue(*item)
-        except BaseException:
-            pass
-
-    EventSink.emit = emit  # type: ignore[method-assign]
-    _installed = True
 
 
 def flush_all(timeout: float = 7.0) -> None:

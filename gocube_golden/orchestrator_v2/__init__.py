@@ -115,34 +115,6 @@ def __getattr__(name: str):
         "WinnerRule",
         "WinnerRuleName",
     }
-    komi_names = {
-        "CALIBRATION_EXTENSION",
-        "CALIBRATION_FAILED",
-        "CALIBRATION_KOMI_1_5",
-        "CALIBRATION_KOMI_2_5",
-        "CHILD_LINEAGE_CREATED",
-        "COMPLETE_HANDOFF",
-        "KOMI_CALIBRATION_ALLOWED_CANDIDATES",
-        "KOMI_CALIBRATION_AMBIGUITY_THRESHOLD",
-        "KOMI_CALIBRATION_CANDIDATES",
-        "KOMI_CALIBRATION_EXTENSION_GAMES",
-        "KOMI_CALIBRATION_INITIAL_GAMES",
-        "KOMI_CALIBRATION_SCHEMA",
-        "KOMI_CALIBRATION_STATE_SCHEMA",
-        "KOMI_CALIBRATION_TYPE",
-        "KOMI_SELECTED",
-        "M137_PINNED",
-        "STOPPING_PARENT",
-        "TRAINING_RESUMED",
-        "WAITING_FOR_M137",
-        "KomiCalibrationArenaContract",
-        "KomiCalibrationConfig",
-        "KomiCalibrationError",
-        "KomiCalibrationResult",
-        "KomiCalibrationRunnerV2",
-        "effective_config_with_komi",
-        "frozen_calibration_startset_ref",
-    }
     continuous_names = {
         "CONCURRENCY_SWEEP_SCHEMA",
         "CONTINUOUS_TRAINING_SCHEMA",
@@ -155,9 +127,6 @@ def __getattr__(name: str):
     if name in experiment_names:
         from . import experiment_runner
         return getattr(experiment_runner, name)
-    if name in komi_names:
-        from . import komi_calibration
-        return getattr(komi_calibration, name)
     if name in continuous_names:
         from . import continuous_training
         return getattr(continuous_training, name)

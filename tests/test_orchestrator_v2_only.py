@@ -8,7 +8,6 @@ import pytest
 
 from gocube_golden.orchestrator_v2 import ArenaRunner
 from gocube_golden.orchestrator_v2 import production_entrypoint
-from gocube_golden.orchestrator_v2.production_entrypoint import run_spec
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -34,39 +33,15 @@ def _run_v2_entrypoint(*args: str) -> subprocess.CompletedProcess[str]:
     )
 
 
-def test_legacy_training_orchestrator_cli_is_disabled() -> None:
-    result = _run_legacy_entrypoint("tools/training_orchestrator.py", "run")
-
-    assert result.returncode != 0
-    assert "Legacy Orchestrator V1" in result.stderr
-    assert "orchestrator_v2.production_entrypoint" in result.stderr
-
-
-def test_legacy_training_orchestrator_core_cli_is_disabled() -> None:
-    result = _run_legacy_entrypoint("tools/training_orchestrator_core.py", "run")
-
-    assert result.returncode != 0
-    assert "Legacy Orchestrator V1" in result.stderr
-    assert "orchestrator_v2.production_entrypoint" in result.stderr
-
-
-def test_legacy_torus9_driver_cli_is_disabled() -> None:
-    result = _run_legacy_entrypoint(
-        "tools/torus9_run_driver.py", "generation", "--generation", "1"
-    )
-
-    assert result.returncode != 0
-    assert "Legacy Orchestrator V1" in result.stderr
-    assert "orchestrator_v2.production_entrypoint" in result.stderr
-
-
-@pytest.mark.parametrize("path", ["tools/torus9_staged_sims_driver.py", "tools/torus9_staged_sims_harness.py",
-                                  "tools/torus9_staged_sims_harness_impl.py"])
-def test_legacy_staged_training_cli_has_no_selectable_runner(path):
-    result = _run_legacy_entrypoint(path, "--experiment-id", "fixture",
-                                    "--start-lineage", "absent", "--start-generation", "1")
-    assert result.returncode != 0
-    assert "Legacy Orchestrator V1" in result.stderr
+@pytest.mark.parametrize("module", [
+    "tools/training_orchestrator", "tools/training_orchestrator_core", "tools/torus9_run_driver",
+    "tools/torus9_staged_sims_driver", "tools/torus9_staged_sims_harness",
+    "tools/torus9_staged_sims_harness_impl", "gocube_golden/orchestrator",
+    "gocube_golden/production_orchestrator", "gocube_golden/scenarios/komi/runner",
+])
+def test_retired_runners_are_absent(module):
+    assert not (ROOT / (module + ".py")).exists()
+    assert not hasattr(production_entrypoint, "run_spec")
 
 
 def test_operator_job_rejects_a_v1_runner_selector():
@@ -93,19 +68,9 @@ def test_standalone_arena_cli_requires_production_entrypoint() -> None:
     assert "orchestrator_v2.production_entrypoint" in result.stderr
 
 
-@pytest.mark.parametrize("mode", ["arena", "evaluation"])
-def test_standalone_v2_arena_run_spec_is_disabled(mode: str) -> None:
-    with pytest.raises(RuntimeError, match="Standalone Arena run-specs are disabled"):
-        run_spec({
-            "schema": "gocube-orchestrator-v2-run-spec-v1",
-            "mode": mode,
-            mode: {},
-        })
-
-
 @pytest.mark.parametrize(
     "command",
-    ["run", "continuous", "performance-tuning", "experiment", "komi-calibration", "workflow"],
+    ["run", "continuous", "performance-tuning", "experiment", "komi-calibration", "workflow", "b64-perf-audit", "d270-policy-target-pilot"],
 )
 def test_public_production_launch_commands_are_disabled(command: str) -> None:
     result = _run_v2_entrypoint(
@@ -114,7 +79,7 @@ def test_public_production_launch_commands_are_disabled(command: str) -> None:
     )
 
     assert result.returncode != 0
-    assert "single gocube-operator-job-v1 file" in result.stderr
+    assert "invalid choice" in result.stderr or "--controller" in result.stderr
 
 
 def test_hidden_workflow_controller_requires_operator_job_permit(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -126,3 +91,10 @@ def test_hidden_workflow_controller_requires_operator_job_permit(monkeypatch: py
 
     with pytest.raises(RuntimeError, match="execution permit"):
         production_entrypoint._require_operator_workflow_controller({})
+
+
+@pytest.mark.parametrize("action", ["continuous", "experiment", "calibration"])
+def test_direct_action_cannot_mint_its_own_authority(tmp_path, action):
+    with pytest.raises(RuntimeError, match="workflow controller"):
+        getattr(production_entrypoint, f"run_{action}_from_config")({}, runs_root=tmp_path)
+    assert not list(tmp_path.iterdir())

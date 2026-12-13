@@ -8,6 +8,13 @@ import pytest
 import gocube_golden.orchestrator_v2.production_entrypoint as entrypoint
 
 
+@pytest.fixture(autouse=True)
+def controller():
+    from gocube_golden.orchestrator_v2.execution_permit import _test_authority
+    with _test_authority():
+        yield
+
+
 def _continuous_payload() -> dict[str, object]:
     return {
         "parent_checkpoint": {

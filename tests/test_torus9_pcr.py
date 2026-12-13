@@ -197,8 +197,9 @@ def test_operator_config_identity_and_workflow_resume(tmp_path, monkeypatch):
         result = WorkflowRunner(spec,root=tmp_path/'workflow',handlers={'continuous_training':training}).run()
         assert result['state'] == 'COMPLETED'
     assert len(calls) == 1 and calls[0]['pcr']['full_probability'] == .25
-    # Omitting the mode in a new job must use fixed even after a PCR parent.
-    fixed = job._effective(cfg.to_dict(),normalized['training'],normalized['arena'])
+    continued = job._effective(cfg.to_dict(), normalized["training"], normalized["arena"])
+    assert continued["self_play"]["pcr"] == cfg.to_dict()["self_play"]["pcr"]
+    fixed = job._effective(cfg.to_dict(), normalized["training"], normalized["arena"], {"search_mode": "fixed"})
     assert resolve_search_mode(fixed['self_play']) is None
     assert fixed['self_play']['referee'] == cfg.self_play['referee']
 

@@ -109,15 +109,10 @@ from .torus9_contract import (
     load_torus9_current_profile,
 )
 from .torus9_run_owned import (
-    install_run_spec_policy,
     install_telegram_start_notification,
 )
 
 
-# Existing run-owned tuning and Telegram presentation policies remain
-# process-local. Application-code rollover/provenance is deliberately not
-# installed here; it is an explicit child-lifecycle policy per orchestrator.
-install_run_spec_policy()
 install_telegram_start_notification()
 
 

@@ -1,0 +1,7 @@
+{
+  "schema": "gocube-operator-job-v1",
+  "run_id": "parent-profile-example",
+  "parent": "source/M255",
+  "profile": "parent",
+  "training": {"iterations": 2, "learning_rate": 0.000025}
+}

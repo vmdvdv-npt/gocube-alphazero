@@ -18,7 +18,7 @@ from gocube_golden.orchestrator_v2.workflow import WorkflowRunner, WorkflowSpec
 
 
 def parameters():
-    return {"schema": job.SCHEMA, "run_id": "five-iterations", "parent": "source/update-2400",
+    return {"schema": job.SCHEMA, "profile": "historical-v1", "run_id": "five-iterations", "parent": "source/update-2400",
             "training": {"iterations": 5, "learning_rate": 5e-5},
             "arena": {"every_iterations": 5, "games": 192, "mcts_simulations": 128},
             "ab_tests": [{"id": "lr", "iterations": 2, "A": {"learning_rate": 5e-5},
@@ -141,7 +141,7 @@ def test_unbounded_training_cannot_be_followed_by_ab_tests():
     {"parent": "../../checkpoint"}, {"training": {"learning_rate": float("nan")}},
     {"training": {"iterations": True}}, {"training": {"batch_size": 0}},
     {"training": {"gradient_clip": 0}}, {"training": {"gradient_clip": float("nan")}},
-    {"arena": {"games": 193}}, {"execution": {"workers": 1}},
+    {"arena": {"games": 193}}, {"execution": {"workers": 0}},
     {"ab_tests": [{"id": "test", "iterations": 1, "A": {}, "B": {}, "arena": {"every_iterations": 2}}]},
     {"ab_tests": [{"id": "test", "iterations": 1, "A": {}, "B": {"typo": 1}}]},
 ])
@@ -516,14 +516,18 @@ def test_invalid_replay_sampling_rejected(setting):
         job.parse_job(raw)
 
 
-def test_new_ordinary_job_drops_inherited_sampling_and_cache(parent):
+def test_online_transition_requires_explicit_uniform_sampling(parent):
     cfg=parent.effective_config.config.to_dict()
     cfg['replay']['sampling']={'mode':'policy_surprise','weight':.5}
     cfg['extensions'].update(offline_ab_replay=[{}],policy_surprise_spec={},policy_surprise_cache={})
     parent.effective_config.config=EffectiveConfig.from_dict(cfg)
-    steps=job.compile_job(parameters(),resolver=SimpleNamespace())['workflow']['steps']
+    raw = parameters()
+    with pytest.raises(ValueError, match="policy_surprise"):
+        job.compile_job(raw, resolver=SimpleNamespace())
+    raw["training"]["replay_sampling"] = {"mode": "uniform"}
+    steps = job.compile_job(raw, resolver=SimpleNamespace())["workflow"]["steps"]
     result=steps[0]['config']['effective_config']
-    assert 'sampling' not in result['replay']
+    assert result["replay"]["sampling"] == {"mode": "uniform"}
     assert not set(('offline_ab_replay','policy_surprise_spec','policy_surprise_cache')) & result['extensions'].keys()
 
 
@@ -608,3 +612,89 @@ def test_implicit_online_defaults_are_the_same_for_all_arms(parent):
         assert config["arena"]["referee"] == config["self_play"]["referee"]
     for profile in (train["arena_profile"], experiment["arena"]["profile"]):
         assert "|referee=golden-2" in profile
+
+
+def test_new_submission_requires_explicit_science_or_named_profile(parent, tmp_path):
+    raw = parameters()
+    del raw["profile"]
+    with pytest.raises(ValueError, match="choose a profile.*batch_size"):
+        entry.launch_operator_job(raw, runs_root=tmp_path, check_only=True)
+    assert not list(tmp_path.iterdir())
+
+
+def test_parent_profile_preserves_budgets_and_explicit_overrides(parent, tmp_path):
+    inherited = parent.effective_config.config.to_dict()
+    inherited["self_play"].update(games_per_iteration=40, mcts_simulations=12, tree_reuse=True,
+                                  search_mode="pcr", pcr={"cheap_simulations": 4,
+                                  "full_simulations": 12, "full_probability": .5})
+    inherited["training"].update(optimizer_steps_per_iteration=24, learning_rate=.002, gradient_clip=6.)
+    inherited["replay"].update(generations=3, sampling={"mode": "uniform"})
+    inherited["execution"]["workers"] = 3
+    inherited["arena"] = {"games": 128, "simulations": 32, "every_generations": 7, "tree_reuse": True}
+    parent.effective_config.config = EffectiveConfig.from_dict(inherited)
+    raw = {"schema": job.SCHEMA, "run_id": "next", "parent": "source/update-2400", "profile": "parent",
+           "training": {"iterations": 1, "learning_rate": .000731}}
+    checked = entry.launch_operator_job(raw, runs_root=tmp_path, check_only=True)
+    step = checked["resolved"]["workflow"]["steps"][0]["config"]
+    cfg = step["effective_config"]
+    assert cfg["training"]["learning_rate"] == .000731
+    assert cfg["training"]["optimizer_steps_per_iteration"] == 24
+    assert cfg["training"]["gradient_clip"] == 6
+    assert cfg["self_play"]["games_per_iteration"] == 40
+    assert cfg["self_play"]["tree_reuse"] and cfg["self_play"]["pcr"] == inherited["self_play"]["pcr"]
+    assert cfg["replay"] == inherited["replay"] and cfg["execution"]["workers"] == 3
+    assert step["arena_cadence"] == 7 and "simulations=32" in step["arena_profile"]
+    assert "tree_reuse=true" in step["arena_profile"]
+    inherited["replay"]["cap"] = 300
+    parent.effective_config.config = EffectiveConfig.from_dict(inherited)
+    with pytest.raises(ValueError, match="uncapped replay"):
+        entry.launch_operator_job(raw, runs_root=tmp_path, check_only=True)
+
+
+def test_registration_commit_is_last_and_resume_never_recompiles(parent, tmp_path, monkeypatch):
+    from gocube_golden.notifications import telegram
+    from gocube_golden.orchestrator_v2.immutable_runtime import ImmutableRuntimeManager
+
+    monkeypatch.setattr(telegram, "load_config", lambda: ("fake", "fake"))
+    monkeypatch.setattr(entry, "_require_committed_job_code", lambda: None)
+    monkeypatch.setattr(entry, "_entrypoint_code_identity", lambda: "a" * 40)
+    monkeypatch.setattr(ImmutableRuntimeManager, "ensure", lambda _, commit: commit)
+    launched = []
+    monkeypatch.setattr(entry, "_launch_durable_workflow_controller",
+                        lambda path, **_: launched.append(json.loads(path.read_text())))
+    raw = parameters()
+    folder = job.registration_root(raw, tmp_path)
+    write = entry.atomic_write_text
+
+    def fault(path, *args, **kwargs):
+        if path.name == "resolved.json":
+            raise OSError("disk full")
+        write(path, *args, **kwargs)
+
+    with monkeypatch.context() as m:
+        m.setattr(entry, "atomic_write_text", fault)
+        with pytest.raises(OSError, match="disk full"):
+            entry.launch_operator_job(raw, runs_root=tmp_path)
+    assert not (folder / "execution-commit.json").exists() and not launched
+    entry.launch_operator_job(raw, runs_root=tmp_path)
+    monkeypatch.setitem(job.TRAINING_DEFAULTS, "batch_size", 987)
+    monkeypatch.setattr(job, "compile_job", lambda *a, **kw: pytest.fail("recompiled a pinned job"))
+    entry.launch_operator_job(raw, runs_root=tmp_path)
+    assert launched[0] == launched[1]
+    assert launched[1]["workflow"]["steps"][0]["config"]["effective_config"]["training"]["batch_size"] == 64
+    (folder / "resolved.json").write_text("{}")
+    with pytest.raises(ValueError, match="registered plan"):
+        entry.launch_operator_job(raw, runs_root=tmp_path, check_only=True)
+
+
+def test_offline_explicit_science_is_checked_per_arm(tmp_path):
+    raw = {"schema": job.SCHEMA, "run_id": "offline", "parent": "source/M1",
+           "training": {"iterations": 0, "learning_rate": .00031, "gradient_clip": 8, "replay_generations": 1},
+           "ab_tests": [{"id": "batch", "offline_replay": ["source/M2"], "iterations": 1,
+                         "arena": {"games": 64, "mcts_simulations": 10},
+                         "arms": {"a": {"batch_size": 64, "updates_per_iteration": 2},
+                                  "b": {"batch_size": 128, "updates_per_iteration": 1}}}]}
+    assert job.new_parameters(raw, tmp_path)["ab_tests"][0]["arms"]["b"]["batch_size"] == 128
+    del raw["ab_tests"][0]["arms"]["b"]["updates_per_iteration"]
+    with pytest.raises(ValueError, match="arm b.*updates_per_iteration"):
+        job.new_parameters(raw, tmp_path)

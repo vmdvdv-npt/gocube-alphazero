@@ -22,6 +22,7 @@ def _default_driver(resolved_input: ResolvedGenerationInput) -> GenerationExecut
     # cheap for resolver/tests and does not import torch until execution.
     from ..torus9_five_channel_training import run_generation, validate_config
 
+    # Reject retired contracts before entering the worker, including during recovery.
     validate_config(resolved_input.effective_config.config)
     return run_generation(resolved_input)
 
@@ -52,8 +53,8 @@ def _artifact_identity(
     raw_path = declared.get("path", fallback_path)
     relative, path = _relative_artifact(root, raw_path, key)
     declared_sha = declared.get("sha256") or declared.get("artifact_sha256")
-    sha256 = str(declared_sha or sha256_file(path))
-    if sha256 != sha256_file(path):
+    sha256 = sha256_file(path)
+    if declared_sha is not None and declared_sha != sha256:
         raise ValueError(f"Production driver {key} SHA-256 mismatch")
     return ArtifactRef(path=relative, sha256=sha256)
 

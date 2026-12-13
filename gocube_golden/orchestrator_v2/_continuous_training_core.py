@@ -236,7 +236,7 @@ def _read_object(path: Path, label: str) -> dict[str, object]:
 
 def _write_object(path: Path, payload: Mapping[str, object]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    atomic_write_text(path, canonical_json(dict(payload)) + "\n")
+    atomic_write_text(path, canonical_json(dict(payload)) + "\n", strict=True)
 
 
 @dataclass(frozen=True)
@@ -596,6 +596,7 @@ class ContinuousTrainingRunnerV2:
                                       key: value for key, value in progress.items() if key != "snapshot"
                                   })
 
+        from .workflow import operation_boundary
         observed_pause = stack.enter_context(watch_pause(pause))
 
         # A stopped lineage is resumable by a new launch.  A RUNNING lineage
@@ -644,7 +645,9 @@ class ContinuousTrainingRunnerV2:
                 state.update(state="PAUSED", pause={**request, **progress})
                 self._persist_state(state)
                 return self._result(state, original_parent, current, committed, arenas)
-            if self.soft_stop_path.is_file() and not (in_flight and request is not None):
+            if not in_flight:
+                operation_boundary()
+            if self.soft_stop_path.is_file() and not in_flight:
                 state.update(
                     {
                         "state": "SOFT_STOPPED",
@@ -696,6 +699,7 @@ class ContinuousTrainingRunnerV2:
                     continue
                 if self.soft_stop_path.is_file():
                     continue
+                operation_boundary()
 
             if target is not None and current.generation >= target:
                 state.update(
@@ -1320,7 +1324,7 @@ class ContinuousTrainingRunnerV2:
                 key_suffix=f"critical:arena:{current.generation}",
             )
             raise
-        if not isinstance(result, ArenaRunResult):
+        if not isinstance(result, ArenaRunResult) or result.validity != "VALID":
             raise RuntimeError("ArenaRunnerV2 returned an invalid Arena result")
         if same_lineage:
             self._write_lineage_arena_projection(current, reference, result)

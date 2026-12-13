@@ -198,7 +198,7 @@ class ContinuousTrainingRunnerV2(_core.ContinuousTrainingRunnerV2):
                     raise TypeError("allow_code_rollover must be a boolean")
                 config = replace(config, allow_code_rollover=allow_code_rollover)
         selected_resolver = resolver or ArtifactResolver()
-        from .run_spec import supervision_policy_for
+        from .supervisor import supervision_policy_for
 
         policy_payload = {"supervision": config.supervision}
         selected_event_sink = coerce_event_sink(event_sink if event_sink is not None else notifier)

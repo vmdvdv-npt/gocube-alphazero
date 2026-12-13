@@ -1,8 +1,6 @@
 """Simple sequential calibration-arm scenario.
 
-This is intentionally separate from the M137 komi state machine.  It accepts
-an injected one-arm action and preserves the caller's order; no M137 checks or
-komi statistics are applied here.
+An injected Arena action runs once per arm in caller order.
 """
 
 from __future__ import annotations

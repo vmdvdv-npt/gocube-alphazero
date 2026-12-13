@@ -8,19 +8,29 @@ record, and only then removes the heavy lineage directory.
 from __future__ import annotations
 
 from datetime import datetime, timezone
-import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
 from typing import Mapping
 
-from .orchestrator import atomic_write_json, atomic_write_text, read_json
-from .run_spec import discover_active_lineage
+from .process_supervision import atomic_write_json, atomic_write_text, read_json
 from .run_storage import archived_lineage_dir
 
 
 RUNNING_STATES = frozenset({"RUNNING", "SOFT_STOP_REQUESTED"})
+
+
+def discover_active_lineage(repo_root: str | Path, lineage_id: str) -> Path:
+    if not lineage_id or Path(lineage_id).name != lineage_id or lineage_id in (".", "..") or "\\" in lineage_id:
+        raise ValueError("lineage id must be one safe path component")
+    matches = [base / lineage_id for base in (Path(repo_root).resolve() / "runs").glob("*/active")
+               if (base / lineage_id / "manifest.json").is_file()]
+    if not matches:
+        raise FileNotFoundError(f"Active lineage not found: {lineage_id}")
+    if len(matches) != 1:
+        raise RuntimeError(f"Lineage id is ambiguous across topologies: {lineage_id}")
+    return matches[0]
 
 
 def _git_sha(repo_root: Path) -> str:

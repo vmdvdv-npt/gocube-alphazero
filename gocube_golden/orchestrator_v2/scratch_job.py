@@ -128,7 +128,7 @@ def normalize(raw):
         arena, = _arena_runs([dict(item, id="final", candidate="scratch/best")], defaults=ARENA_DEFAULTS)
         del arena["candidate"], arena["id"]
         if cfg.get("architecture_id") == MLV_ARCHITECTURE_ID:
-            check_condition(arena.get("board_size", 9), arena.get("komi", 1.5))
+            check_condition(arena.get("board_size", 9), arena.get("komi", 1.5), inference_only=True)
             if arena["referee"] in MODES:
                 raise ValueError("V5 requires an area-scoring 5CH Arena")
         if arena["games"] < PRODUCTION_MIN_GAMES:
