@@ -17,13 +17,14 @@ from tools.arena_daoqi import DaoqiOptions, DaoqiPlayer
 from tools.arena_profiles import LARGE_TORI, arena_move_limit
 from tools.arena_profiles.torus9 import _load_frozen_starts
 
-from .. import golden2
+from .. import golden2, multi_value
 from ..artifact_graph import CheckpointNode, EffectiveConfig
 from ..artifact_resolver import ArtifactResolver
 from ..provenance import file_sha256
 from ..torus9_pcr import resolve_search_mode
 from ..torus9_m137_5ch import (
-    RULES_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_IDS, SIZE_ARCHITECTURE_IDS, KOMI_ARCHITECTURE_ID,
+    RULES_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_IDS,
+    SIZE_ARCHITECTURE_IDS, KOMI_ARCHITECTURE_IDS, MLV_ARCHITECTURE_ID,
 )
 from ..board_spec import TORUS9, TORUS9_RULES
 from ..torus9_rules import MODES, contract as rule_contract
@@ -577,16 +578,20 @@ def _check_board_models(learner, sizes, komi=None):
         for size in sizes:
             board = replace(BOARDS[size], komi=learner.model.board.komi if komi is None else komi)
             if board.komi != learner.model.board.komi:
-                if learner.model.architecture_id != KOMI_ARCHITECTURE_ID:
-                    raise ValueError("Configurable training komi requires V4")
+                if learner.model.architecture_id not in KOMI_ARCHITECTURE_IDS:
+                    raise ValueError("Configurable training komi requires V4 or V5")
                 from ..model_factory import shared_board_model
                 model = shared_board_model(learner.model, board)
             else:
                 model = learner.board_model(board)
             sample = torch.zeros(1, *board.observation_shape)
             sample[:, 2] = sample[:, 4] = 1
-            heads = model.forward_auxiliary(sample)
             expected = [(1, board.action_count), (1, 3), (1, board.point_count, 3), (1,)]
+            if model.architecture_id == MLV_ARCHITECTURE_ID:
+                heads = model.forward_training(sample)
+                expected.append((1, 2 * board.point_count + 1))
+            else:
+                heads = model.forward_auxiliary(sample)
             if [tuple(y.shape) for y in heads] != expected or not all(torch.isfinite(y).all() for y in heads):
                 raise ValueError(f"Invalid board_mix model output for {board.name}")
 
@@ -629,7 +634,7 @@ def _base_config(parent, *, historical_replay=True, board_sizes=None, komi=None)
                 or architecture not in SCRATCH_ARCHITECTURE_IDS or meta.get("architecture_id") != architecture
                 or meta.get("architecture_config") != effective.to_dict()["compatibility"]
                 or meta.get("identity") != effective.to_dict()["replay"]):
-            raise ValueError("Expected a registered trained scratch checkpoint or a V3/V4 S0 for board_mix")
+            raise ValueError("Expected a registered trained scratch checkpoint or a V3/V4/V5 S0 for board_mix")
         if initial:
             # Verify S0 against a fresh CPU initialization with the registered seed.
             from .scratch_training import ScratchTrainer
@@ -765,8 +770,8 @@ def _effective(base, training, arena, self_play=None, offline=None, *, daoqi):
         cfg["extensions"]["offline_ab_replay"] = offline
     mode = (self_play or {}).get("rules")
     board = replace(TORUS9, komi=cfg["self_play"].get("komi", TORUS9.komi))
-    if board != TORUS9 and cfg["compatibility"].get("architecture_id") != KOMI_ARCHITECTURE_ID:
-        raise ValueError("Configurable training komi requires V4")
+    if board != TORUS9 and cfg["compatibility"].get("architecture_id") not in KOMI_ARCHITECTURE_IDS:
+        raise ValueError("Configurable training komi requires V4 or V5")
     local_referee = golden2.referee_contract(board.komi) if (self_play or {}).get("referee") == golden2.ID else None
     old_komi = base["self_play"].get("komi", TORUS9.komi)
     komi_change = (local_referee is not None and board.komi != old_komi
@@ -777,7 +782,7 @@ def _effective(base, training, arena, self_play=None, offline=None, *, daoqi):
         cfg["self_play"]["referee"] = cfg["arena"]["referee"] = local_referee
         cfg["arena"]["komi"] = board.komi
         cfg["compatibility"]["target_fingerprint"] = board.target_fingerprint(local_referee)
-        if cfg["compatibility"].get("architecture_id") == KOMI_ARCHITECTURE_ID:
+        if cfg["compatibility"].get("architecture_id") in KOMI_ARCHITECTURE_IDS:
             cfg["compatibility"]["board_spec"] = asdict(board)
         for field in ("initial_replay_buckets", "validation_buckets"):
             cfg["extensions"].pop(field, None)
@@ -790,7 +795,7 @@ def _effective(base, training, arena, self_play=None, offline=None, *, daoqi):
         if "board_mix" in base["self_play"] and set(base["self_play"]["board_mix"]) != set(mix.games):
             raise ValueError("Changing the set of board_mix sizes requires a fresh scratch parent")
         if "board_mix" not in base["self_play"] and "scratch_parent" not in cfg["extensions"]:
-            raise ValueError("Start board_mix from a trained offline scratch checkpoint or a V3/V4 S0")
+            raise ValueError("Start board_mix from a trained offline scratch checkpoint or a V3/V4/V5 S0")
         if "board_mix" in base["self_play"] and base["replay"]["board_targets"] != mix.targets and not komi_change:
             raise ValueError("Changing board_mix referee requires a fresh scratch parent")
         cfg["replay"]["board_targets"] = mix.targets
@@ -883,6 +888,12 @@ def _arena_step(job, item, candidate, reference, previous, *, daoqi, execution_c
         **({"small_diagnostic": True} if item.get("small_diagnostic") else {}),
         **({"tree_reuse": item["tree_reuse"]} if "tree_reuse" in item else {}),
     }
+    for player in (candidate, reference):
+        if (not isinstance(player, DaoqiPlayer)
+                and player.effective_config.config.compatibility.get("architecture_id") == MLV_ARCHITECTURE_ID):
+            multi_value.check_condition(arena["board_size"], arena["komi"])
+            if item.get("referee") in MODES:
+                raise ValueError("V5 requires an area-scoring 5CH Arena")
     step_id = "arena-" + item["id"]
     use_daoqi = item.get("referee", "daoqi" if daoqi and arena["board_size"] == 9 else "golden") == "daoqi"
     profile = _arena_profile(arena, daoqi=use_daoqi, rules=item.get("referee"))

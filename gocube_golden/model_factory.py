@@ -11,11 +11,14 @@ from .neural import model_hash
 from .torus9_m137_5ch import (
     RULES_ARCHITECTURE_ID, RULE_CHANNELS, BOARD_ARCHITECTURE_ID, M137_FIVE_CHANNEL_ARCHITECTURE_ID, M137_FIVE_CHANNEL_CHANNELS,
     SCRATCH_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_IDS, SIZE_ARCHITECTURE_ID,
+    MLV_ARCHITECTURE_ID, MultiValueGraphNet,
     KOMI_ARCHITECTURE_ID, KomiConditionedGraphNet, ScratchGraphNet, SizeConditionedGraphNet, Torus9M137FiveChannelGraphNet,
 )
 
 
 def new_model(*, hidden: int, blocks: int, board: BoardSpec = TORUS9, architecture_id: str | None = None):
+    if architecture_id == MLV_ARCHITECTURE_ID:
+        return MultiValueGraphNet(hidden=hidden, blocks=blocks, board=board)
     if architecture_id == KOMI_ARCHITECTURE_ID:
         return KomiConditionedGraphNet(hidden=hidden, blocks=blocks, board=board)
     if architecture_id == SIZE_ARCHITECTURE_ID:

@@ -19,7 +19,7 @@ from gocube_golden.process_supervision import atomic_write_json, read_json
 from gocube_golden.provenance import file_sha256
 from gocube_golden.torus9_adaptation import AdaptationModel, FINGERPRINT, save_torch
 from gocube_golden.torus9_five_channel_training import SCHEMA
-from gocube_golden.torus9_m137_5ch import KOMI_ARCHITECTURE_ID, SIZE_ARCHITECTURE_ID
+from gocube_golden.torus9_m137_5ch import KOMI_ARCHITECTURE_ID, MLV_ARCHITECTURE_ID, SIZE_ARCHITECTURE_ID
 from tools.arena_profiles import get_profile
 
 
@@ -107,8 +107,11 @@ def deterministic_history(rows):
     return [{k: v for k, v in row.items() if k != "positions_per_second"} for row in rows]
 
 
-def test_training_resume_reuse_and_mixed_arena(fixture):
+@pytest.mark.parametrize("mlv", [False, True])
+def test_training_resume_reuse_and_mixed_arena(fixture, mlv):
     raw, resolver, original = fixture
+    if mlv:
+        raw["offline_scratch"]["architecture_id"] = MLV_ARCHITECTURE_ID
     plan = compiled(raw, resolver)
     assert plan["missing_generations"] == [251] and len(plan["sources"]) == 1
     sink = RecordingEventSink()
@@ -124,11 +127,13 @@ def test_training_resume_reuse_and_mixed_arena(fixture):
     assert result["dataset"]["duplicates"] == result["dataset"]["technical_excluded"] == 1
     assert result["step"] == 4 and [r["lr"] for r in result["validation"]] == [.001, .0003]
     heads = {"policy", "wdl", "score", "ownership"}
+    if mlv:
+        heads.update({"area_nll", "mlv_nll"})
     assert set(result["test"]) == heads | {"total", "policy_kl", "brier", "score_mae_points",
                                            "ownership_accuracy", "policy_entropy"}
     assert json.loads((root / "metrics/validation.json").read_text()) == result["validation"]
     svg = ElementTree.parse(root / "metrics/heads.svg")
-    assert len(svg.findall(".//{*}polyline")) == 8
+    assert len(svg.findall(".//{*}polyline")) == 2 * len(heads)
     for row in result["validation"]:
         assert row["interval_steps"] == 2
         assert row["positions_per_second"] > 0 and row["gpu_memory_peak_bytes"] is None
@@ -157,6 +162,9 @@ def test_training_resume_reuse_and_mixed_arena(fixture):
     raw["offline_scratch"]["initial_checkpoint"] = "scratch/S0"
     reused, third = cpu(compiled(raw, resolver), resolver, sink)
     assert not (reused / "checkpoints/S0.pt").exists()
+    if mlv:
+        parent = read_json(reused / "manifest.json")["parent_checkpoint"]
+        assert parent["sha256"] == file_sha256(root / "checkpoints/S0.pt")
     assert deterministic_history(third["validation"]) == deterministic_history(result["validation"])
     profile = get_profile("torus9|komi=1.5|simulations=64|cpuct=1.25|fpu=0|watchdog=1000|5ch")
     candidate = resolver.checkpoint(result["checkpoint"])
@@ -168,6 +176,20 @@ def test_training_resume_reuse_and_mixed_arena(fixture):
     tasks, pairs = profile.build_tasks(run_id="paired", comparison="scratch", candidate=ids[0],
                                         reference=ids[1], master_seed=22, games=2, workers=1, workload={})
     assert len(tasks) == 2 and pairs == 1 and tasks[0]["pair_id"] == tasks[1]["pair_id"]
+
+
+def test_v5_offline_arena_selects_match_komi_only(fixture):
+    raw, resolver, _ = fixture
+    cfg = raw["offline_scratch"]
+    cfg["architecture_id"] = MLV_ARCHITECTURE_ID
+    cfg["arena"].update(referee="golden-2", komi=6.5, board_size=19)
+    plan = compiled(raw, resolver)
+    assert plan["offline_scratch"]["arena"]["komi"] == 6.5
+    assert not (resolver.runs_root / "torus9/active/scratch").exists()
+    for size, komi in [(16, 1.5), (19, 0.5), (9, 3)]:
+        cfg["arena"].update(board_size=size, komi=komi)
+        with pytest.raises(ValueError, match="V5"):
+            operator_job.parse_job(raw)
 
 
 def test_strict_preflight_and_corruption(fixture):

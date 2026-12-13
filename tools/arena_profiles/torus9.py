@@ -40,7 +40,7 @@ from gocube_golden.torus9 import (
 )
 from gocube_golden.torus9_m137_5ch import (
     BOARD_ARCHITECTURE_ID, M137_FIVE_CHANNEL_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_IDS, SIZE_ARCHITECTURE_ID,
-    KOMI_ARCHITECTURE_ID, ScratchGraphNet,
+    KOMI_ARCHITECTURE_IDS, MLV_ARCHITECTURE_ID, ScratchGraphNet,
     build_m137_five_channel_observation, build_five_channel_observation,
     RULES_ARCHITECTURE_ID, rule_search_logits,
 )
@@ -73,7 +73,7 @@ FIVE_CHANNEL_ARCHITECTURES = (M137_FIVE_CHANNEL_ARCHITECTURE_ID, *SCRATCH_ARCHIT
 def native_board_checkpoint(metadata):
     """V3 uses one architecture ID on both the training and evaluation boards."""
     architecture = metadata.get("architecture_id")
-    if architecture == KOMI_ARCHITECTURE_ID:
+    if architecture in KOMI_ARCHITECTURE_IDS:
         return not board_from_metadata(metadata).is_torus9_5ch
     return architecture == BOARD_ARCHITECTURE_ID or (
         architecture == SIZE_ARCHITECTURE_ID and board_from_metadata(metadata) != TORUS9)
@@ -411,6 +411,11 @@ class Torus9ArenaProfile:
         architecture = metadata.get("architecture_config")
         if not isinstance(architecture, Mapping):
             raise ValueError("Torus9 checkpoint architecture metadata is malformed")
+        if metadata.get("architecture_id") == MLV_ARCHITECTURE_ID:
+            from gocube_golden.multi_value import check_condition
+            check_condition(self.topology.width, self.komi)
+            if self.referee in rule_play.MODES:
+                raise ValueError("V5 requires an area-scoring 5CH Arena")
         native_board = native_board_checkpoint(metadata)
         is_five_channel = metadata.get("architecture_id") in FIVE_CHANNEL_ARCHITECTURES
         if is_five_channel:
@@ -461,14 +466,14 @@ class Torus9ArenaProfile:
                     and payload.get("metadata") != {k: v for k, v in identity.metadata.items() if k != "artifact_sha256"}):
                 raise ValueError("scratch payload/metadata mismatch")
             board = TORUS9_RULES if identity.metadata["architecture_id"] == RULES_ARCHITECTURE_ID else TORUS9
-            if identity.metadata["architecture_id"] == KOMI_ARCHITECTURE_ID:
+            if identity.metadata["architecture_id"] in KOMI_ARCHITECTURE_IDS:
                 board = board_from_metadata(identity.metadata)
             elif native_board_checkpoint(identity.metadata):
                 board = self.board
             model = load_model(payload, metadata=identity.metadata, expected_board=board, device=device)
             if model_hash(model) != identity.model_hash:
                 raise RuntimeError("Parent inference broker loaded the wrong Torus9 5CH checkpoint")
-            if model.architecture_id == KOMI_ARCHITECTURE_ID:
+            if model.architecture_id in KOMI_ARCHITECTURE_IDS:
                 target = getattr(self, "board", BoardSpec(9, 9, self.komi))
                 if target != model.board:
                     return inference_board_model(model, target)
@@ -776,6 +781,9 @@ class Torus9ArenaProfile:
         cpu_batch: torch.Tensor,
         device: torch.device,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        if (getattr(model, "architecture_id", None) == MLV_ARCHITECTURE_ID
+                and model.board.komi != self.komi):
+            raise ValueError("V5 Arena model komi mismatch")
         inferred = infer_policy_wdl_batch(
             model,
             cpu_batch,

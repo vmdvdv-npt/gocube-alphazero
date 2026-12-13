@@ -19,7 +19,7 @@ from gocube_golden.orchestrator_v2.production_lineage import ProductionLineage
 from gocube_golden.orchestrator_v2.topology_binding import production_path_for
 from gocube_golden.provenance import file_sha256
 from gocube_golden.torus9_five_channel_training import SCHEMA, OrdinaryTrainer, load_replay
-from gocube_golden.torus9_m137_5ch import SCRATCH_ARCHITECTURE_ID, SIZE_ARCHITECTURE_ID, KOMI_ARCHITECTURE_ID
+from gocube_golden.torus9_m137_5ch import SCRATCH_ARCHITECTURE_ID, SIZE_ARCHITECTURE_ID, KOMI_ARCHITECTURE_ID, MLV_ARCHITECTURE_ID
 from test_five_channel_boards import scratch_parent
 
 
@@ -74,10 +74,10 @@ def test_shared_parameters_and_gradients(tmp_path):
 
 @pytest.mark.parametrize("architecture,golden2", [
     (arch, local) for arch in (SCRATCH_ARCHITECTURE_ID, SIZE_ARCHITECTURE_ID) for local in (False, True)
-] + [(KOMI_ARCHITECTURE_ID, True)])
+] + [(KOMI_ARCHITECTURE_ID, True), (MLV_ARCHITECTURE_ID, True)])
 def test_mixed_generation_and_reload(tmp_path, architecture, golden2):
     from gocube_golden.golden2 import referee_contract
-    komi = 3.5 if architecture == KOMI_ARCHITECTURE_ID else 1.5
+    komi = {KOMI_ARCHITECTURE_ID: 3.5, MLV_ARCHITECTURE_ID: 6.5}.get(architecture, 1.5)
     referee = referee_contract(komi) if golden2 else None
     torch.set_num_threads(1)
     path = tmp_path / "S1.pt"
@@ -120,6 +120,8 @@ def test_mixed_generation_and_reload(tmp_path, architecture, golden2):
         train = load_replay(raw["replay_buckets"], split="train", mix=mix)
         held = load_replay(raw["validation_buckets"], split="validation", mix=mix)
         assert len(train) == generation * 8 - 3 and len(held) == 3
+        if architecture == MLV_ARCHITECTURE_ID:
+            assert all(g["komi"] == komi for g in (*train, *held))
         assert not {g["game_id"] for g in train} & {g["game_id"] for g in held}
         assert {g["pi"].shape[1] for g in train} == {82, 170, 362}
         summary = json.loads((root / f"iter-{generation:02d}-summary.json").read_text())
@@ -144,7 +146,7 @@ def test_mixed_generation_and_reload(tmp_path, architecture, golden2):
     assert f"|komi={komi}|" in plan["arena_profile"]
     assert plan["effective_config"]["replay"]["board_targets"] == mix.targets
     assert ("referee=golden-2" in plan["arena_profile"]) == golden2 and plan["arena_profile"].startswith("torus9|")
-    if architecture == KOMI_ARCHITECTURE_ID:
+    if architecture in (KOMI_ARCHITECTURE_ID, MLV_ARCHITECTURE_ID):
         # Same optimizer, fresh training and validation data at the new komi.
         changed = dict(job["self_play"], komi=2.5, board_mix=weights)
         new_cfg = operator_job._effective(operator_job._base_config(parent), settings, job["arena"], changed, daoqi=True)

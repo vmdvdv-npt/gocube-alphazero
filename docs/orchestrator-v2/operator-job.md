@@ -380,7 +380,7 @@ self-play settings. See the launch guide for the full configuration and paths.
 
 | Поля offline_scratch | Контракт |
 | --- | --- |
-| architecture_id | Необязательно. По умолчанию `GoldenGraphNetV2-Torus9-5CH`. Для признаков размера выберите `GoldenGraphNetV3-Torus-5CH`, для размера и коми — `GoldenGraphNetV4-Torus-5CH`. |
+| architecture_id | Необязательно. По умолчанию `GoldenGraphNetV2-Torus9-5CH`. Для признаков размера выберите `GoldenGraphNetV3-Torus-5CH`, для размера и коми — `GoldenGraphNetV4-Torus-5CH`, для [распределения счёта](../MULTI_LABELLED_VALUE.md) — `GoldenGraphNetV5-Torus-5CH-MLV`. |
 | blocks, hidden | Положительные целые. Глубина и ширина графовой сети 5CH. |
 | initialization_seed, training_seed | Независимые целые от 0 до 2⁶³−1. Инициализация на CPU, свежий Adam с нулевыми часами. |
 | initial_checkpoint | Опционально `lineage/S0` для той же архитектуры и initialization_seed. Закрепляется SHA, читаются только веса для инициализации. Вторая копия S0 не создаётся. |
@@ -391,7 +391,7 @@ self-play settings. See the launch guide for the full configuration and paths.
 | max_steps, max_passes | Хотя бы один положительный лимит. Первый целый. Используется меньший бюджет, число полных batches по лимиту проходов округляется вниз. |
 | validate_every, save_every | Положительные интервалы в optimizer steps. Дополнительные checkpoints на новом минимуме, смене LR, паузе, остановке, перед Arena и при завершении. |
 | schedule | Обязательный rates и опциональные warmup, stage_steps, patience, min_steps, min_delta, stop_on_plateau. |
-| arena | Опциональная финальная Arena. reference обязателен. games (по умолчанию 192, чётное ≥192), mcts_simulations (128), master_seed, tree_reuse, board_size и referee как у отдельной Arena. На больших досках доступны Golden и Golden-2. every_steps добавляет промежуточные сравнения текущих весов. |
+| arena | Опциональная финальная Arena. reference обязателен. games (по умолчанию 192, чётное ≥192), mcts_simulations (128), master_seed, tree_reuse, board_size и referee как у отдельной Arena. На больших досках доступны Golden и Golden-2. Для V5 с Golden-2 можно указать komi матча от 1,5 до 6,5 с шагом 1. every_steps добавляет промежуточные сравнения текущих весов. |
 
 В V3 для площади A берутся признаки `(sqrt(A) - 9) / 10` и
 `1 - 81.5 / (A + 0.5)`. Три линейные проекции без смещения добавляют
@@ -442,7 +442,8 @@ Checkpoint `S<step>` содержит параметры сети и Adam, RNG, 
 | Поля | Что измеряется |
 | --- | --- |
 | `training.{policy,wdl,ownership,score,total}` | Средние потери по всем обновлениям с прошлой валидации или начала обучения. Размер batch постоянен. |
-| `policy`, `wdl`, `ownership`, `score`, `total` | Средние по всем позициям validation. Только сумма четырёх потерь определяет выбор модели и расписание. |
+| `policy`, `wdl`, `ownership`, `score`, `total` | Средние по всем позициям validation. Выбор модели и расписание используют сумму потерь по версии архитектуры. |
+| `area_nll`, `mlv_nll` | Только V5. Потери распределения площади и средняя потеря на шести порогах входят в `total` для training, validation и test. |
 | `policy_kl`, `policy_entropy` | KL(MCTS ‖ сеть) и энтропия политики сети в натах по всему пространству действий. |
 | `brier`, `ownership_accuracy`, `score_mae_points` | Сумма квадратов ошибок вероятностей WDL на позицию, доля верно классифицированных точек с учётом нейтральных, средняя абсолютная ошибка в очках. |
 | `interval_steps`, `grad_norm_before_clip`, `gradient_clipping_rate` | Число обновлений, средняя норма до ограничения и доля обновлений с нормой выше порога. |

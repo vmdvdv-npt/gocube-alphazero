@@ -13,6 +13,7 @@ from typing import Mapping
 import torch
 
 from .board_spec import BoardSpec, TORUS9, TORUS9_RULES
+from . import multi_value
 from .neural import model_hash
 from .provenance import file_sha256
 from .rules import LegalActionContext, prepare_legal_actions
@@ -110,7 +111,9 @@ SCRATCH_ARCHITECTURE_ID = "GoldenGraphNetV2-Torus9-5CH"
 BOARD_ARCHITECTURE_ID = "GoldenGraphNetV2-Torus-5CH"
 SIZE_ARCHITECTURE_ID = "GoldenGraphNetV3-Torus-5CH"
 KOMI_ARCHITECTURE_ID = "GoldenGraphNetV4-Torus-5CH"
-SIZE_ARCHITECTURE_IDS = (SIZE_ARCHITECTURE_ID, KOMI_ARCHITECTURE_ID)
+MLV_ARCHITECTURE_ID = "GoldenGraphNetV5-Torus-5CH-MLV"
+KOMI_ARCHITECTURE_IDS = (KOMI_ARCHITECTURE_ID, MLV_ARCHITECTURE_ID)
+SIZE_ARCHITECTURE_IDS = (SIZE_ARCHITECTURE_ID, *KOMI_ARCHITECTURE_IDS)
 SCRATCH_ARCHITECTURE_IDS = (SCRATCH_ARCHITECTURE_ID, *SIZE_ARCHITECTURE_IDS)
 
 
@@ -209,6 +212,66 @@ class KomiConditionedGraphNet(SizeConditionedGraphNet):
         color = observation[..., 2, :1].reshape(-1, 1)
         bonus = color * (-self.board.komi / math.sqrt(self.board.point_count))
         return nodes + self.komi_input(bonus).unsqueeze(1)
+
+
+class MultiValueGraphNet(KomiConditionedGraphNet):
+    """V5 adds a single shared, integer area head to the V4 trunk."""
+
+    def __init__(self, *, hidden: int, blocks: int, board: BoardSpec):
+        multi_value.check_condition(board.width, board.komi)
+        if board.width != board.height:
+            raise ValueError("V5 requires a square torus")
+        super().__init__(hidden=hidden, blocks=blocks, board=board)
+        self.architecture_id = MLV_ARCHITECTURE_ID
+        # Share the scoring function across all margins. No untrained outer
+        # rows appear when a Torus9 checkpoint is first evaluated on Torus19.
+        channels = multi_value.AREA_CHANNELS
+        self.area_context = torch.nn.Linear(hidden, channels)
+        self.area_offset = torch.nn.Linear(2, channels, bias=False)
+        self.area_logit = torch.nn.Linear(channels, 1, bias=False)
+        n = board.point_count
+        margin = torch.arange(-n, n + 1, dtype=torch.float32)
+        coords = torch.stack((margin / math.sqrt(n), margin.remainder(2) - 0.5), dim=1)
+        self.register_buffer("area_coordinates", coords, persistent=False)
+
+    @property
+    def architecture_config(self):
+        cfg = super().architecture_config
+        cfg["auxiliary_variant"] = "wdl+ownership+score+area-distribution-v1"
+        cfg["heads"]["area_logits"] = [2 * self.board.point_count + 1]
+        cfg["multi_value"] = {
+            "bins": "integer-own-minus-opponent-area-before-komi",
+            "coordinates": ["margin/sqrt(points)", "odd(margin)-0.5"],
+            "channels": multi_value.AREA_CHANNELS, "komi": list(multi_value.KOMI),
+            "loss": "area-nll+mean-threshold-nll-v1",
+            "search": "primary-at-1.5-else-area-tail-v1",
+        }
+        return cfg
+
+    def area_from_nodes(self, nodes):
+        context = self.area_context(nodes.mean(1)).unsqueeze(1)
+        offsets = self.area_offset(self.area_coordinates)
+        return self.area_logit(torch.relu(context + offsets)).squeeze(-1)
+
+    def forward_training(self, observation):
+        """All five supervised heads, one trunk pass. WDL is always factual."""
+        nodes = self.encode(observation)
+        policy, value = self.policy_value_from_nodes(nodes)
+        return (policy, value, self.ownership_head(nodes), self.score_from_nodes(nodes).squeeze(-1),
+                self.area_from_nodes(nodes))
+
+    def forward(self, observation):
+        """Search interface used by the evaluator, self-play broker and Arena."""
+        nodes = self.encode(observation)
+        policy, value = self.policy_value_from_nodes(nodes)
+        if self.board.komi == TORUS9.komi:
+            return policy, value
+        # Only the historical condition has direct WDL supervision offline.
+        # Convert the score tails to logits for the common WDL transport.
+        color = observation[..., 2, 0].reshape(-1)
+        wdl = multi_value.score_wdl(self.area_from_nodes(nodes), color, self.board.komi)[:, 0]
+        finite = torch.finfo(wdl.dtype)
+        return policy, wdl.clamp_min(finite.tiny).log().masked_fill(wdl == 0, finite.min)
 
 
 def build_m137_five_channel_observation(
@@ -397,8 +460,8 @@ class Torus9M137FiveChannelEvaluator:
         *,
         legal_context: LegalActionContext | None = None,
     ) -> Evaluation:
-        if self.model.architecture_id == KOMI_ARCHITECTURE_ID and state.komi != self.model.board.komi:
-            raise ValueError("V4 evaluator requires a board view matching the game komi")
+        if self.model.architecture_id in KOMI_ARCHITECTURE_IDS and state.komi != self.model.board.komi:
+            raise ValueError("V4/V5 evaluator requires a board view matching the game komi")
         observation = build_five_channel_observation(state, self.model.board, legal_context=legal_context).to(self.device)
         with torch.inference_mode():
             if self.model.board == TORUS9_RULES:
@@ -424,6 +487,9 @@ __all__ = [
     "SIZE_ARCHITECTURE_ID",
     "SIZE_ARCHITECTURE_IDS",
     "KOMI_ARCHITECTURE_ID",
+    "KOMI_ARCHITECTURE_IDS",
+    "MLV_ARCHITECTURE_ID",
+    "MultiValueGraphNet",
     "KomiConditionedGraphNet",
     "ScratchGraphNet",
     "SizeConditionedGraphNet",
