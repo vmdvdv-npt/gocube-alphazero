@@ -25,9 +25,9 @@ def scratch_parent(path, architecture_id=SCRATCH_ARCHITECTURE_ID):
     }, "cpu")
     with torch.no_grad():
         trainer.model.pass_policy.bias.fill_(50.)
-    game = {"observation": torch.ones(1, 5, 81), "pi": torch.full((1, 82), 1/82),
+    game = {"contract": TORUS9.target_fingerprint(), "observation": torch.ones(1, 5, 81), "pi": torch.full((1, 82), 1/82),
             "ownership": torch.zeros(1, 81, dtype=torch.long),
-            "score": torch.zeros(1), "z": torch.tensor([[1., 0., 0.]])}
+            "score": torch.tensor([79.5 / 81.5]), "z": torch.tensor([[1., 0., 0.]])}
     with _test_authority():
         trainer.step([game])
     meta = model_metadata(trainer.model)

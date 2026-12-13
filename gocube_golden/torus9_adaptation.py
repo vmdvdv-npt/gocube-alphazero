@@ -17,7 +17,7 @@ from typing import Any
 import torch
 from torch.nn import functional as F
 
-from . import golden2
+from . import golden2, multi_value
 from . import torus9_monolith as core
 from .board_spec import BoardSpec, TORUS9, TORUS9_RULES
 from .inference import BatchedPolicyWDLInferenceOwner
@@ -27,7 +27,7 @@ from .provenance import capture_code_identity, file_sha256, sha256_fingerprint
 from .process_supervision import atomic_write_json
 from .selfplay_engine import (BatchSuspended, CooperativeSelfPlayResult, SharedMemorySpec,
     SelfPlayEngineConfig, run_cooperative_selfplay)
-from .torus9_m137_5ch import Torus9M137FiveChannelGraphNet, build_five_channel_observation
+from .torus9_m137_5ch import MultiValueGraphNet, Torus9M137FiveChannelGraphNet, build_five_channel_observation
 from .torus9_new_komi_guard import assert_new_komi_training_model
 from .torus9_pcr import PlayoutCapRandomization, resolve_search_mode
 from .search import search_implementation_fingerprint, search_semantics
@@ -212,7 +212,8 @@ def selfplay(model, *, checkpoint, run_id, ids, seed, device='cuda', workers=16,
     if board_model is not None:
         from .orchestrator_v2.board_mix import BOARDS
         source = dict(model.named_parameters())
-        if (not model.board.is_torus9_5ch or board_model.board.komi != model.board.komi
+        if (not model.board.is_torus9_5ch
+                or (board_model.board.komi != model.board.komi and not isinstance(model, MultiValueGraphNet))
                 or str(board_model.board.width) not in BOARDS or board_model.board.height != board_model.board.width
                 or source.keys() != dict(board_model.named_parameters()).keys()
                 or any(source[name] is not p for name, p in board_model.named_parameters())):
@@ -362,6 +363,8 @@ def validate_game(g, *, contract=None, board=TORUS9):
         contract = contracts[0]
     if contract not in contracts:
         raise ValueError("Replay contract differs from the selected board")
+    if 'komi' in g and g['komi'] != board.komi:
+        raise ValueError('Replay komi mismatch')
     if g.get('contract') != contract:
         raise ValueError('Replay contract mismatch; parent history is forbidden')
     dtypes = {'observation': torch.float32, 'pi': torch.float32, 'z': torch.float32,
@@ -533,13 +536,23 @@ class AdaptationTrainer:
     def losses(self, batch, *, evaluation_metrics=False, model=None):
         model = self.model if model is None else model
         from .training_profile import measured
-        policy, value, ownership, score = measured('forward', lambda: model.forward_auxiliary(batch['observation']))
+        obs = batch['observation']
+        if isinstance(model, MultiValueGraphNet):
+            policy, value, ownership, score, area_logits = measured('forward', lambda: model.forward_training(obs))
+        else:
+            policy, value, ownership, score = measured('forward', lambda: model.forward_auxiliary(obs))
         losses = {
             'policy': measured('loss.policy', lambda: -(batch['pi'] * F.log_softmax(policy, 1)).sum(1).mean()),
             'wdl': measured('loss.wdl', lambda: -(batch['z'] * F.log_softmax(value, 1)).sum(1).mean()),
             'ownership': measured('loss.ownership', lambda: F.cross_entropy(ownership.reshape(-1, model.board.ownership_classes), batch['ownership'].reshape(-1))),
             'score': measured('loss.score', lambda: F.mse_loss(score, batch['score'])),
         }
+        if isinstance(model, MultiValueGraphNet):
+            # validate_game has checked area, normalized score, real komi,
+            # side and WDL together. Never invert a rounded scalar score.
+            losses.update(measured('loss.multi_value', lambda: multi_value.distribution_losses(
+                area_logits, multi_value.area_margin(batch['ownership']), obs[:, 2, 0],
+                area_mask=batch.get('area_mask'), label_mask=batch.get('label_mask'))))
         metrics = {'brier': measured('metric.brier', lambda: ((value.softmax(1) - batch['z']) ** 2).sum(1).mean()),
                    'score_mae_points': measured('metric.score_mae_points', lambda: ((score - batch['score']).abs() * model.board.score_scale).mean()),
                    'policy_entropy': measured('metric.policy_entropy', lambda: -(policy.softmax(1) * policy.log_softmax(1)).sum(1).mean())}

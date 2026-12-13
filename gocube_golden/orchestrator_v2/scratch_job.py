@@ -7,11 +7,13 @@ import math
 from tools.arena_profiles.torus9 import PRODUCTION_MIN_GAMES
 
 from ..artifact_graph import CheckpointNode, EffectiveConfig
+from ..multi_value import check_condition
 from ..provenance import file_sha256
 from ..state import rules_fingerprint_for
 from ..topology import TORUS_9X9
+from ..torus9_rules import MODES
 from ..torus9_adaptation import FINGERPRINT
-from ..torus9_m137_5ch import SCRATCH_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_IDS
+from ..torus9_m137_5ch import MLV_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_IDS
 from ..torus9_five_channel_training import SCHEMA as ORDINARY
 from .operator_job import (ARENA_DEFAULTS, _arena_runs, _integer, _name, _object,
                            _require_five_channel_checkpoint, _selector, resolve_checkpoint)
@@ -117,12 +119,19 @@ def normalize(raw):
         if _integer(source.get("last"), "source last", start) > last:
             raise ValueError("source outside requested range")
     if "arena" in cfg:
-        item = _object(cfg["arena"], {"reference", "games", "mcts_simulations", "master_seed",
-                                      "referee", "tree_reuse", "every_steps", "board_size"}, "arena")
+        allowed = {"reference", "games", "mcts_simulations", "master_seed",
+                   "referee", "tree_reuse", "every_steps", "board_size"}
+        if cfg.get("architecture_id") == MLV_ARCHITECTURE_ID:
+            allowed.add("komi")
+        item = _object(cfg["arena"], allowed, "arena")
         every = item.pop("every_steps", None)
         arena, = _arena_runs([dict(item, id="final", candidate="scratch/best")], defaults=ARENA_DEFAULTS)
         del arena["candidate"], arena["id"]
         arena.setdefault("referee", "golden")
+        if cfg.get("architecture_id") == MLV_ARCHITECTURE_ID:
+            check_condition(arena.get("board_size", 9), arena.get("komi", 1.5))
+            if arena["referee"] in MODES:
+                raise ValueError("V5 requires an area-scoring 5CH Arena")
         if arena["games"] < PRODUCTION_MIN_GAMES:
             raise ValueError(f"scratch production Arena requires >= {PRODUCTION_MIN_GAMES} games")
         if every is not None:

@@ -22,7 +22,7 @@ from ..board_spec import TORUS9
 from .execution_permit import require_engine_execution
 from .pause import sync_directory
 from .scratch_data import immutable_json, prepare
-from .scratch_metrics import HEADS, record_step, validation_row, write_curves
+from .scratch_metrics import record_step, validation_row, write_curves
 
 
 def notify(sink, root, kind, key, **payload):
@@ -37,7 +37,7 @@ def notify(sink, root, kind, key, **payload):
 
 
 class ScratchTrainer(OrdinaryTrainer):
-    """Keep the ordinary sampler, four losses, gradient and Adam clock checks."""
+    """Keep the ordinary sampler, model-specific losses, gradient and Adam clock checks."""
 
     def __init__(self, cfg, device, *, initial=None, board=TORUS9):
         self.batch_size = cfg["batch_size"]
@@ -95,6 +95,7 @@ class ScratchTrainer(OrdinaryTrainer):
 
     @torch.no_grad()
     def score_split(self, window, phase, mark):
+        self.check_replay_view(self.model, window)
         self.model.eval()
         sums = {}
         pending = []
@@ -119,8 +120,8 @@ class ScratchTrainer(OrdinaryTrainer):
         means = {k: float(v / done) for k, v in sums.items()}
         if not all(math.isfinite(v) for v in means.values()):
             raise FloatingPointError("nonfinite evaluation loss")
-        # Only the four head losses determine the scheduler and winner.
-        means["total"] = sum(means[k] for k in HEADS)
+        # Match the training objective, excluding diagnostics such as Brier.
+        means["total"] = sum(means[k] for k in losses)
         return means
 
 

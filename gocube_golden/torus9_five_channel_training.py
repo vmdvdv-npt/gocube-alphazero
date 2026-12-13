@@ -20,12 +20,15 @@ import threading
 import time
 
 import torch
-from . import golden2
+from . import golden2, multi_value
 from .ordinary_adam import OrdinaryAdam
 from .board_spec import BoardSpec, TORUS9, TORUS9_RULES
 from .model_factory import load_model, model_metadata, shared_board_model, transfer_model
 from .orchestrator_v2.board_mix import BOARDS, BoardMix
-from .torus9_m137_5ch import ScratchGraphNet, RULES_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_IDS, SIZE_ARCHITECTURE_IDS, KOMI_ARCHITECTURE_ID
+from .torus9_m137_5ch import (
+    ScratchGraphNet, RULES_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_IDS, SIZE_ARCHITECTURE_IDS,
+    KOMI_ARCHITECTURE_IDS, MLV_ARCHITECTURE_ID,
+)
 
 from .training_profile import span, measured, sampled, transfer
 
@@ -34,7 +37,7 @@ from .neural import model_hash
 from .process_supervision import atomic_write_json, atomic_write_text
 from .provenance import file_sha256
 from .torus9_adaptation import (
-    AdaptationTrainer, FINGERPRINT, activation,
+    AdaptationTrainer, FINGERPRINT, activation, _replay_contracts,
     game_targets, save_torch, selfplay, target_fingerprint, validate_game,
 )
 from .torus9_pcr import position_telemetry, resolve_search_mode, search_description
@@ -112,7 +115,7 @@ class OrdinaryTrainer(AdaptationTrainer):
             initial = allow_size_s0 is True and meta['architecture_id'] in SIZE_ARCHITECTURE_IDS
             if (type(step) is not int or step < (0 if initial else 1) or self.update or 'ordinary_schema' in meta
                     or raw.get('sampler') != [seed, step + 1]):
-                raise ValueError('Expected a trained scratch checkpoint or authorized V3/V4 S0 with matching seed and step')
+                raise ValueError('Expected a trained scratch checkpoint or authorized V3/V4/V5 S0 with matching seed and step')
             if step == 0 and any(torch.count_nonzero(s[k]) for s in self.optimizer.state.values()
                                  for k in ('exp_avg', 'exp_avg_sq')):
                 raise ValueError('S0 must have zero Adam moments')
@@ -240,17 +243,30 @@ class OrdinaryTrainer(AdaptationTrainer):
     def board_model(self, board):
         if board is None or board == self.model.board:
             return self.model
-        if (board.komi != self.model.board.komi or board.input_channels != 5
+        if ((board.komi != self.model.board.komi and self.model.architecture_id != MLV_ARCHITECTURE_ID)
+                or board.input_channels != 5
                 or board.width != board.height or str(board.width) not in BOARDS):
             raise ValueError("Unsupported mixed board")
         if board not in self._views:
             self._views[board] = shared_board_model(self.model, board)
         return self._views[board]
 
+    @staticmethod
+    def check_replay_view(model, games):
+        if model.architecture_id != MLV_ARCHITECTURE_ID:
+            return
+        # The historical fingerprint proves 1.5 even for rows predating
+        # explicit komi. Never relabel a window by selecting another view.
+        window = games if isinstance(games, OrdinaryReplayWindow) else OrdinaryReplayWindow.from_games(games)
+        if (len(window.contracts) != 1 or not window.contracts.issubset(_replay_contracts(model.board))
+                or not window.explicit_komi.issubset({model.board.komi})):
+            raise ValueError("Replay contract differs from V5 board or komi")
+
     def evaluate(self, games, batches=32, *, board=None):
         # Keep the original fixed validation sampler for comparability.
         with torch.no_grad():
             model = self.board_model(board)
+            self.check_replay_view(model, games)
             model.eval()
             totals = {}
             for i in range(batches):
@@ -267,6 +283,7 @@ class OrdinaryTrainer(AdaptationTrainer):
             self.validate_clocks()
         with span('model.train'):
             model = self.board_model(board)
+            self.check_replay_view(model, games)
             model.train()
         with span('zero_grad'):
             self.optimizer.zero_grad(set_to_none=True)
@@ -381,6 +398,14 @@ class OrdinaryReplayWindow(Sequence):
         return self.games[index]
 
     @cached_property
+    def contracts(self):
+        return frozenset(g.get('contract') for g in self.games)
+
+    @cached_property
+    def explicit_komi(self):
+        return frozenset(g['komi'] for g in self.games if 'komi' in g)
+
+    @cached_property
     def strata(self):
         if not self.games or "profile" not in self.games[0]:
             return ()
@@ -418,6 +443,8 @@ def load_replay(buckets, *, split, contract=None, board=TORUS9, mix=None):
             elif 'board_size' in ref:
                 raise ValueError("Mixed replay requires board_mix")
             raw = read_replay_shard(ref['path'], ref['sha'], contract=contract)
+            if 'komi' in raw and raw['komi'] != board.komi:
+                raise ValueError('Replay shard komi mismatch')
             for game in raw['games']:
                 if game.get('split') != split:
                     continue
@@ -498,10 +525,13 @@ def validate_config(config):
             or config.replay.get('cap') is not None
             or tuple(config.compatibility.get('observation_shape', board.observation_shape)) != board.observation_shape):
         raise ValueError('Ordinary training requires a matching topology, komi, observation and uncapped replay')
+    if config.compatibility.get('architecture_id') == MLV_ARCHITECTURE_ID:
+        multi_value.check_condition(board.width, board.komi)
+        multi_value.check_condition(config.arena.get('board_size', 9), config.arena.get('komi', board.komi))
     if board.is_torus9_5ch and board != TORUS9 and (
-            config.compatibility.get('architecture_id') != KOMI_ARCHITECTURE_ID
+            config.compatibility.get('architecture_id') not in KOMI_ARCHITECTURE_IDS
             or config.self_play.get('referee') != golden2.referee_contract(board.komi)):
-        raise ValueError("Configurable Torus9 komi requires V4 and Golden-2")
+        raise ValueError("Configurable Torus9 komi requires V4 or V5 with Golden-2")
     if board not in (TORUS9, TORUS9_RULES) and (
             config.compatibility.get('target_fingerprint') != board.target_fingerprint(config.to_dict()['self_play'].get('referee'))
             or config.extensions.get('offline_ab_replay') or config.extensions.get('replay_budget')):
@@ -630,6 +660,8 @@ def publish_selfplay_shard(path, result, model, cfg, caps, *, expected, generati
         game = game_targets(record, board=board)
         if game is None:
             continue
+        if model.architecture_id == MLV_ARCHITECTURE_ID:
+            game['komi'] = board.komi
         game['split'] = 'validation' if game['game_id'] in heldout_ids else 'train'
         validate_game(game, contract=contract, board=board)
         games.append(game)
@@ -648,6 +680,7 @@ def publish_selfplay_shard(path, result, model, cfg, caps, *, expected, generati
     if len(result.records) != number:
         raise ValueError('Incomplete self-play batch')
     save_torch(path, {'contract': contract, 'actor_hash': model_hash(model),
+        **({'komi': board.komi} if model.architecture_id == MLV_ARCHITECTURE_ID else {}),
         'games': games, 'raw_games_sha': file_sha256(raw_path), 'generation': generation,
         'selfplay_simulations': None if caps else cfg.self_play['mcts_simulations'],
         **({'search_mode': 'pcr', 'pcr': dict(cfg.self_play['pcr'])} if caps else {})})
@@ -727,7 +760,7 @@ def run_generation(resolved):
                                batch_size=cfg.training['batch_size'],
                                seed=seed, device=device, replay_sampling=cfg.replay.get("sampling"),
                                allow_seed_change=allow_seed_change,
-                               transfer_to=board if cfg.compatibility.get('architecture_id') == KOMI_ARCHITECTURE_ID else None,
+                               transfer_to=board if cfg.compatibility.get('architecture_id') in KOMI_ARCHITECTURE_IDS else None,
                                allow_size_s0=mix is not None and 'scratch_parent' in cfg.extensions)
     raw_parent = torch.load(parent.path, map_location='cpu', weights_only=True)
     if board == TORUS9_RULES:
@@ -735,11 +768,11 @@ def run_generation(resolved):
     if trainer.model.board != board:
         raise ValueError('Generation requires a matching checkpoint board')
     parent_contract = raw_parent['metadata']['target_fingerprint']
-    if (mix or cfg.compatibility.get('architecture_id') == KOMI_ARCHITECTURE_ID) and (
+    if (mix or cfg.compatibility.get('architecture_id') in KOMI_ARCHITECTURE_IDS) and (
             trainer.model.architecture_id != cfg.compatibility['architecture_id']):
         raise ValueError('Generation requires the configured scratch architecture')
     meta = raw_parent['metadata']
-    komi_change = (trainer.model.architecture_id == KOMI_ARCHITECTURE_ID
+    komi_change = (trainer.model.architecture_id in KOMI_ARCHITECTURE_IDS
                    and meta['komi'] != board.komi and parent.ref.lineage_id != root.name
                    and referee == golden2.referee_contract(board.komi)
                    and meta.get('referee') == golden2.referee_contract(meta['komi']))
