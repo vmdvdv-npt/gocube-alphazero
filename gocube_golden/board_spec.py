@@ -42,6 +42,10 @@ class BoardSpec:
         return self.topology + size
 
     @property
+    def is_torus9_5ch(self):
+        return self.width == self.height == 9 and self.input_channels == 5
+
+    @property
     def point_count(self):
         return self.width * self.height
 

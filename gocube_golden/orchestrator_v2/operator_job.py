@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 import copy
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import json
 import math
 from pathlib import Path
@@ -23,7 +23,7 @@ from ..artifact_resolver import ArtifactResolver
 from ..provenance import file_sha256
 from ..torus9_pcr import resolve_search_mode
 from ..torus9_m137_5ch import (
-    RULES_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_IDS, SIZE_ARCHITECTURE_ID,
+    RULES_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_IDS, SIZE_ARCHITECTURE_IDS, KOMI_ARCHITECTURE_ID,
 )
 from ..board_spec import TORUS9, TORUS9_RULES
 from ..torus9_rules import MODES, contract as rule_contract
@@ -32,6 +32,7 @@ from .board_mix import BOARDS, BoardMix
 from .continuous_training import ContinuousTrainingConfig
 from .experiment_plan import ExperimentConfig
 from .immutable_runtime import resolve_execution_commit
+from .topology_binding import profile_komi
 from .workflow import WorkflowSpec
 
 SCHEMA = "gocube-operator-job-v1"
@@ -174,6 +175,13 @@ def _external_startset(value, *, seed, games):
     return {"startset": reference}, workload
 
 
+def _golden2_komi(value, referee):
+    from ..state import validate_komi
+    if referee != golden2.ID or type(value) not in (float, int):
+        raise ValueError("komi requires a number and referee=golden-2")
+    return validate_komi(value)
+
+
 def _arena_runs(value, *, defaults, legacy_referee=False):
     if value is None:
         return []
@@ -182,7 +190,7 @@ def _arena_runs(value, *, defaults, legacy_referee=False):
     normalized = []
     names = set()
     allowed = {"id", "candidate", "reference", "games", "mcts_simulations", "master_seed",
-               "tree_reuse", "referee", "utility", "external_player", "execution", "startset", "small_diagnostic", "board_size"}
+               "tree_reuse", "referee", "komi", "utility", "external_player", "execution", "startset", "small_diagnostic", "board_size"}
     for index, raw_item in enumerate(value):
         item = _object(raw_item, allowed, f"arenas[{index}]")
         arena_id = _name(item.get("id"), f"arenas[{index}].id")
@@ -232,6 +240,7 @@ def _arena_runs(value, *, defaults, legacy_referee=False):
         normalized.append(
             {
                 "id": arena_id,
+                **({"komi": _golden2_komi(item["komi"], referee)} if "komi" in item else {}),
                 **({"board_size": size} if "board_size" in item or "board_size" in defaults else {}),
                 "candidate": candidate,
                 **({"reference": reference} if external is None else {
@@ -308,7 +317,9 @@ def parse_job(value, *, legacy_referee=False):
 
     self_play = None
     if 'self_play' in raw:
-        self_play = _object(raw['self_play'], {'search_mode', 'pcr', 'master_seed', 'tree_reuse', 'rules', 'board_mix', 'referee'}, 'self_play')
+        self_play = _object(raw['self_play'], {'search_mode', 'pcr', 'master_seed', 'tree_reuse', 'rules', 'board_mix', 'referee', 'komi'}, 'self_play')
+        if 'komi' in self_play:
+            self_play['komi'] = _golden2_komi(self_play['komi'], self_play.get('referee'))
         if 'rules' in self_play and (legacy_referee or self_play['rules'] not in MODES):
             raise ValueError('self_play.rules requires chinese, japanese or mixed on the current Daoqi runtime')
         if 'tree_reuse' in self_play:
@@ -559,13 +570,19 @@ def _require_five_channel_checkpoint(node, label, *, rules=None, board_size=9):
         raise ValueError(f"{label} must use the current 5-channel Torus9 network")
 
 
-def _check_board_models(learner, sizes):
+def _check_board_models(learner, sizes, komi=None):
     """Preflight each geometry against the real parent on CPU, without games."""
     import torch
     with torch.no_grad():
         for size in sizes:
-            board = BOARDS[size]
-            model = learner.board_model(board)
+            board = replace(BOARDS[size], komi=learner.model.board.komi if komi is None else komi)
+            if board.komi != learner.model.board.komi:
+                if learner.model.architecture_id != KOMI_ARCHITECTURE_ID:
+                    raise ValueError("Configurable training komi requires V4")
+                from ..model_factory import shared_board_model
+                model = shared_board_model(learner.model, board)
+            else:
+                model = learner.board_model(board)
             sample = torch.zeros(1, *board.observation_shape)
             sample[:, 2] = sample[:, 4] = 1
             heads = model.forward_auxiliary(sample)
@@ -574,7 +591,7 @@ def _check_board_models(learner, sizes):
                 raise ValueError(f"Invalid board_mix model output for {board.name}")
 
 
-def _base_config(parent, *, historical_replay=True, board_sizes=None):
+def _base_config(parent, *, historical_replay=True, board_sizes=None, komi=None):
     """Inherit ordinary config, or bind the completed adaptation's replay."""
     effective = parent.effective_config.config
     if effective.compatibility.get("evaluation_only"):
@@ -591,7 +608,7 @@ def _base_config(parent, *, historical_replay=True, board_sizes=None):
                 raise ValueError("Checkpoint disagrees with board_mix architecture")
             if learner.parent_metadata.get("board_targets") != config["replay"].get("board_targets"):
                 raise ValueError("Checkpoint disagrees with board_mix targets")
-            _check_board_models(learner, board_sizes)
+            _check_board_models(learner, board_sizes, komi)
         # Offline replay is an experiment input, never an inherited training mode.
         for key in ("scratch_parent", "offline_ab_replay", "policy_surprise_spec", "policy_surprise_cache", "replay_budget"):
             config["extensions"].pop(key, None)
@@ -605,14 +622,14 @@ def _base_config(parent, *, historical_replay=True, board_sizes=None):
         from ..torus9_five_channel_training import OrdinaryTrainer
         step = meta.get("optimizer_step")
         architecture = effective.training.get("architecture_id", SCRATCH_ARCHITECTURE_ID)
-        initial = (step == 0 and bool(board_sizes) and architecture == SIZE_ARCHITECTURE_ID
+        initial = (step == 0 and bool(board_sizes) and architecture in SIZE_ARCHITECTURE_IDS
                    and parent.generation == 0 and parent.node.genesis)
         if (type(step) is not int or step < (0 if initial else 1) or parent.ref.checkpoint_id != f"S{step}"
                 or meta.get("artifact_sha256") != parent.ref.sha256
                 or architecture not in SCRATCH_ARCHITECTURE_IDS or meta.get("architecture_id") != architecture
                 or meta.get("architecture_config") != effective.to_dict()["compatibility"]
                 or meta.get("identity") != effective.to_dict()["replay"]):
-            raise ValueError("Expected a registered trained scratch checkpoint or a V3 S0 for board_mix")
+            raise ValueError("Expected a registered trained scratch checkpoint or a V3/V4 S0 for board_mix")
         if initial:
             # Verify S0 against a fresh CPU initialization with the registered seed.
             from .scratch_training import ScratchTrainer
@@ -623,7 +640,7 @@ def _base_config(parent, *, historical_replay=True, board_sizes=None):
         if meta != {**learner.parent_metadata, "artifact_sha256": parent.ref.sha256}:
             raise ValueError("Scratch checkpoint differs from registered metadata")
         if board_sizes:
-            _check_board_models(learner, board_sizes)
+            _check_board_models(learner, board_sizes, komi)
         adam = effective.training["adam"]
         if any(tuple(group["betas"]) != (adam["beta1"], adam["beta2"]) or group["eps"] != adam["eps"]
                for group in learner.optimizer.param_groups):
@@ -747,12 +764,21 @@ def _effective(base, training, arena, self_play=None, offline=None, *, daoqi):
     if offline is not None:
         cfg["extensions"]["offline_ab_replay"] = offline
     mode = (self_play or {}).get("rules")
-    local_referee = golden2.referee_contract(1.5) if (self_play or {}).get("referee") == golden2.ID else None
+    board = replace(TORUS9, komi=cfg["self_play"].get("komi", TORUS9.komi))
+    if board != TORUS9 and cfg["compatibility"].get("architecture_id") != KOMI_ARCHITECTURE_ID:
+        raise ValueError("Configurable training komi requires V4")
+    local_referee = golden2.referee_contract(board.komi) if (self_play or {}).get("referee") == golden2.ID else None
+    old_komi = base["self_play"].get("komi", TORUS9.komi)
+    komi_change = (local_referee is not None and board.komi != old_komi
+                   and base["self_play"].get("referee") == golden2.referee_contract(old_komi))
     if local_referee:
         if offline is not None or not daoqi or mode or cfg["compatibility"].get("input_channels") != 5:
             raise ValueError("Golden-2 requires online 5CH training")
         cfg["self_play"]["referee"] = cfg["arena"]["referee"] = local_referee
-        cfg["compatibility"]["target_fingerprint"] = TORUS9.target_fingerprint(local_referee)
+        cfg["arena"]["komi"] = board.komi
+        cfg["compatibility"]["target_fingerprint"] = board.target_fingerprint(local_referee)
+        if cfg["compatibility"].get("architecture_id") == KOMI_ARCHITECTURE_ID:
+            cfg["compatibility"]["board_spec"] = asdict(board)
         for field in ("initial_replay_buckets", "validation_buckets"):
             cfg["extensions"].pop(field, None)
     if "board_mix" in cfg["self_play"]:
@@ -764,8 +790,8 @@ def _effective(base, training, arena, self_play=None, offline=None, *, daoqi):
         if "board_mix" in base["self_play"] and set(base["self_play"]["board_mix"]) != set(mix.games):
             raise ValueError("Changing the set of board_mix sizes requires a fresh scratch parent")
         if "board_mix" not in base["self_play"] and "scratch_parent" not in cfg["extensions"]:
-            raise ValueError("Start board_mix from a trained offline scratch checkpoint or a V3 S0")
-        if "board_mix" in base["self_play"] and base["replay"]["board_targets"] != mix.targets:
+            raise ValueError("Start board_mix from a trained offline scratch checkpoint or a V3/V4 S0")
+        if "board_mix" in base["self_play"] and base["replay"]["board_targets"] != mix.targets and not komi_change:
             raise ValueError("Changing board_mix referee requires a fresh scratch parent")
         cfg["replay"]["board_targets"] = mix.targets
     elif mode is not None:
@@ -782,10 +808,10 @@ def _effective(base, training, arena, self_play=None, offline=None, *, daoqi):
     elif cfg["compatibility"].get("architecture_id") == RULES_ARCHITECTURE_ID:
         raise ValueError("Rule-conditioned parent requires explicit self_play.rules")
     elif local_referee:
-        if base["self_play"].get("referee") not in (None, local_referee):
+        if not komi_change and base["self_play"].get("referee") not in (None, local_referee):
             raise ValueError("Incompatible parent referee for Golden-2")
     elif daoqi and offline is None:
-        if base["self_play"].get("referee") == golden2.referee_contract(1.5):
+        if base["self_play"].get("referee") == golden2.referee_contract(board.komi):
             raise ValueError("Continue Golden-2 with explicit self_play.referee")
         from tools.arena_profiles.daoqi_referee import referee_contract
         from ..torus9_adaptation import target_fingerprint
@@ -840,7 +866,7 @@ def _arena_profile(arena, *, daoqi=False, rules=None):
             raise ValueError("Large-board Arena requires Golden")
         daoqi = False
     return (
-        f"torus{size}|komi=1.5|simulations={arena['mcts_simulations']}"
+        f"torus{size}|komi={profile_komi(arena.get('komi', 1.5))}|simulations={arena['mcts_simulations']}"
         f"|cpuct=1.25|fpu=0|watchdog={arena_move_limit(size)}"
         + ("" if rules in MODES else "|5ch")
         + ("|tree_reuse=true" if arena.get("tree_reuse", False) else "")
@@ -851,6 +877,7 @@ def _arena_profile(arena, *, daoqi=False, rules=None):
 def _arena_step(job, item, candidate, reference, previous, *, daoqi, execution_commit):
     arena = {
         "board_size": item.get("board_size", 9),
+        "komi": item.get("komi", 1.5),
         "games": item["games"],
         "mcts_simulations": item["mcts_simulations"],
         **({"small_diagnostic": True} if item.get("small_diagnostic") else {}),
@@ -1033,7 +1060,8 @@ def compile_job(value, *, runs_root=None, resolver=None, default_daoqi=True, exe
                 parent = resolve_parent(job["parent"], resolver=resolver)
             need_history = not default_daoqi or any("offline_replay" in test for test in job["ab_tests"])
             if mixed_boards:
-                base = _base_config(parent, historical_replay=False, board_sizes=job["self_play"]["board_mix"])
+                base = _base_config(parent, historical_replay=False, board_sizes=job["self_play"]["board_mix"],
+                                    komi=job["self_play"].get("komi"))
             else:
                 base = _base_config(parent, historical_replay=need_history)
             if base["compatibility"].get("input_channels") not in (5, TORUS9_RULES.input_channels):
@@ -1053,7 +1081,8 @@ def compile_job(value, *, runs_root=None, resolver=None, default_daoqi=True, exe
                 "arena_reference_gap": arena["every_iterations"],
                 "arena_reference_parent": arena.get("compare_to_parent", False),
                 "arena_config": _arena_execution(arena),
-                "arena_profile": _arena_profile(arena, daoqi=default_daoqi and not mixed_boards,
+                "arena_profile": _arena_profile(dict(arena, komi=main_config.get("self_play", {}).get("komi", 1.5)),
+                                                daoqi=default_daoqi and not mixed_boards,
                                                 rules=job.get("self_play", {}).get("rules") or job.get("self_play", {}).get("referee")),
                 "arena_master_seed": ARENA_RUN_MASTER_SEED,
                 "arena_workload": {
@@ -1162,6 +1191,7 @@ def compile_job(value, *, runs_root=None, resolver=None, default_daoqi=True, exe
                      else resolve_checkpoint(item['reference'], resolver=resolver))
         if 'referee' in job.get('self_play', {}):
             item['referee'] = job['self_play']['referee']
+            item['komi'] = main_config['self_play']['komi']
         if 'rules' in job.get('self_play', {}):
             item['referee'] = job['self_play']['rules']
         _require_five_channel_checkpoint(reference, 'Final Arena reference', rules=item.get('referee'), board_size=item.get('board_size', 9))

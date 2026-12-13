@@ -20,6 +20,12 @@ JSON и передаёт исполнение существующим continuou
 или в элементе `arenas` отдельного матча. Выбор в `self_play` распространяется
 на replay, периодическую и финальную Arena, включая режим `board_mix`.
 
+Для [V4 с коми](ORCHESTRATOR_V2_LAUNCH_GUIDE.md#v4-с-признаками-размера-и-коми)
+укажите `offline_scratch.architecture_id` равным `GoldenGraphNetV4-Torus-5CH`.
+В новой линии с Golden-2 задайте `self_play.komi` числом, например 3,5.
+Параметр применяется ко всем размерам. Смена коми требует свежего replay.
+Отдельный матч Golden-2 принимает `arenas[].komi` с умолчанием 1,5.
+
 Для обучения одной сети на нескольких размерах тора возьмите
 [задание S118000 с приоритетом 19×19](../../configs/operator/torus9-s118-board-mix-v1.json).
 Параметр `self_play.board_mix` задаёт относительные веса размеров.
@@ -374,7 +380,7 @@ self-play settings. See the launch guide for the full configuration and paths.
 
 | Поля offline_scratch | Контракт |
 | --- | --- |
-| architecture_id | Необязательно. По умолчанию `GoldenGraphNetV2-Torus9-5CH`. Для новой сети с размером доски выберите `GoldenGraphNetV3-Torus-5CH`. |
+| architecture_id | Необязательно. По умолчанию `GoldenGraphNetV2-Torus9-5CH`. Для признаков размера выберите `GoldenGraphNetV3-Torus-5CH`, для размера и коми — `GoldenGraphNetV4-Torus-5CH`. |
 | blocks, hidden | Положительные целые. Глубина и ширина графовой сети 5CH. |
 | initialization_seed, training_seed | Независимые целые от 0 до 2⁶³−1. Инициализация на CPU, свежий Adam с нулевыми часами. |
 | initial_checkpoint | Опционально `lineage/S0` для той же архитектуры и initialization_seed. Закрепляется SHA, читаются только веса для инициализации. Вторая копия S0 не создаётся. |

@@ -25,7 +25,7 @@ from .ordinary_adam import OrdinaryAdam
 from .board_spec import BoardSpec, TORUS9, TORUS9_RULES
 from .model_factory import load_model, model_metadata, shared_board_model, transfer_model
 from .orchestrator_v2.board_mix import BOARDS, BoardMix
-from .torus9_m137_5ch import ScratchGraphNet, RULES_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_IDS, SIZE_ARCHITECTURE_ID
+from .torus9_m137_5ch import ScratchGraphNet, RULES_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_IDS, SIZE_ARCHITECTURE_IDS, KOMI_ARCHITECTURE_ID
 
 from .training_profile import span, measured, sampled, transfer
 
@@ -65,7 +65,7 @@ class OrdinaryTrainer(AdaptationTrainer):
             if meta['referee'] not in (referee_contract(TORUS9.komi), golden2.referee_contract(self.model.board.komi)):
                 raise ValueError('Ordinary 5CH referee mismatch')
         scratch = isinstance(self.model, ScratchGraphNet)
-        if transfer_to is not None:
+        if transfer_to is not None and self.model.board != transfer_to:
             self.model = transfer_model(self.model, transfer_to)
         names = list(dict(self.model.named_parameters()))
         groups = raw['optimizer_state_dict']['param_groups']
@@ -109,10 +109,10 @@ class OrdinaryTrainer(AdaptationTrainer):
             # The learner counter starts at zero. Adam bias correction continues
             # from S<step>, independently of the checkpoint graph generation.
             step = meta.get('optimizer_step')
-            initial = allow_size_s0 is True and meta['architecture_id'] == SIZE_ARCHITECTURE_ID
+            initial = allow_size_s0 is True and meta['architecture_id'] in SIZE_ARCHITECTURE_IDS
             if (type(step) is not int or step < (0 if initial else 1) or self.update or 'ordinary_schema' in meta
                     or raw.get('sampler') != [seed, step + 1]):
-                raise ValueError('Expected a trained scratch checkpoint or authorized V3 S0 with matching seed and step')
+                raise ValueError('Expected a trained scratch checkpoint or authorized V3/V4 S0 with matching seed and step')
             if step == 0 and any(torch.count_nonzero(s[k]) for s in self.optimizer.state.values()
                                  for k in ('exp_avg', 'exp_avg_sq')):
                 raise ValueError('S0 must have zero Adam moments')
@@ -240,7 +240,8 @@ class OrdinaryTrainer(AdaptationTrainer):
     def board_model(self, board):
         if board is None or board == self.model.board:
             return self.model
-        if board not in BOARDS.values():
+        if (board.komi != self.model.board.komi or board.input_channels != 5
+                or board.width != board.height or str(board.width) not in BOARDS):
             raise ValueError("Unsupported mixed board")
         if board not in self._views:
             self._views[board] = shared_board_model(self.model, board)
@@ -412,7 +413,7 @@ def load_replay(buckets, *, split, contract=None, board=TORUS9, mix=None):
                 key = ref.get('board_size')
                 if key not in mix.games:
                     raise ValueError("Unexpected board in mixed replay")
-                board = BOARDS[key]
+                board = mix.board(key)
                 contract = mix.targets[key]
             elif 'board_size' in ref:
                 raise ValueError("Mixed replay requires board_mix")
@@ -438,13 +439,14 @@ def board_mix(config):
             raise ValueError("Missing board_mix")
         return None
     referee = config.to_dict()["self_play"].get("referee")
-    if referee not in (None, golden2.referee_contract(TORUS9.komi)):
+    board = BoardSpec(9, 9, config.self_play["komi"])
+    if referee not in (None, golden2.referee_contract(board.komi)):
         raise ValueError("Unsupported board_mix referee")
     mix = BoardMix.parse(config.self_play["board_mix"], config.self_play["games_per_iteration"],
                          config.training["optimizer_steps_per_iteration"], referee=referee)
     if (config.topology != TORUS9.name or config.compatibility.get("architecture_id") not in SCRATCH_ARCHITECTURE_IDS
-            or config.compatibility.get("target_fingerprint") != TORUS9.target_fingerprint(referee)
-            or config.compatibility.get("input_channels") != 5 or config.self_play["komi"] != TORUS9.komi
+            or config.compatibility.get("target_fingerprint") != board.target_fingerprint(referee)
+            or config.compatibility.get("input_channels") != 5 or (board != TORUS9 and referee is None)
             or config.replay.get("board_targets") != mix.targets
             or config.arena.get("referee") != referee or "rules" in config.self_play
             or config.extensions.get("offline_ab_replay") or config.extensions.get("replay_budget")):
@@ -463,7 +465,7 @@ def board_windows(games, mix):
 def evaluate_boards(trainer, games, mix):
     if not mix:
         return trainer.evaluate(games), {}
-    rows = {key: trainer.evaluate(window, board=BOARDS[key])
+    rows = {key: trainer.evaluate(window, board=mix.board(key))
             for key, window in board_windows(games, mix).items()}
     if not all(math.isfinite(v) for row in rows.values() for v in row.values()):
         raise FloatingPointError("Nonfinite board validation")
@@ -496,6 +498,10 @@ def validate_config(config):
             or config.replay.get('cap') is not None
             or tuple(config.compatibility.get('observation_shape', board.observation_shape)) != board.observation_shape):
         raise ValueError('Ordinary training requires a matching topology, komi, observation and uncapped replay')
+    if board.is_torus9_5ch and board != TORUS9 and (
+            config.compatibility.get('architecture_id') != KOMI_ARCHITECTURE_ID
+            or config.self_play.get('referee') != golden2.referee_contract(board.komi)):
+        raise ValueError("Configurable Torus9 komi requires V4 and Golden-2")
     if board not in (TORUS9, TORUS9_RULES) and (
             config.compatibility.get('target_fingerprint') != board.target_fingerprint(config.to_dict()['self_play'].get('referee'))
             or config.extensions.get('offline_ab_replay') or config.extensions.get('replay_budget')):
@@ -515,7 +521,7 @@ def validate_config(config):
         raise ValueError('Rule selection requires a rule-conditioned board')
     elif config.self_play.get('referee') == golden2.referee_contract(board.komi):
         referee = golden2.referee_contract(board.komi)
-        if (config.arena.get('referee') != referee
+        if (config.arena.get('referee') != referee or config.arena.get('komi', 1.5) != board.komi
                 or config.compatibility.get('target_fingerprint') != board.target_fingerprint(referee)
                 or config.extensions.get('offline_ab_replay') or config.extensions.get('replay_budget')
                 or config.self_play['games_per_iteration'] < 2):
@@ -721,6 +727,7 @@ def run_generation(resolved):
                                batch_size=cfg.training['batch_size'],
                                seed=seed, device=device, replay_sampling=cfg.replay.get("sampling"),
                                allow_seed_change=allow_seed_change,
+                               transfer_to=board if cfg.compatibility.get('architecture_id') == KOMI_ARCHITECTURE_ID else None,
                                allow_size_s0=mix is not None and 'scratch_parent' in cfg.extensions)
     raw_parent = torch.load(parent.path, map_location='cpu', weights_only=True)
     if board == TORUS9_RULES:
@@ -728,12 +735,23 @@ def run_generation(resolved):
     if trainer.model.board != board:
         raise ValueError('Generation requires a matching checkpoint board')
     parent_contract = raw_parent['metadata']['target_fingerprint']
-    if mix and trainer.model.architecture_id != cfg.compatibility['architecture_id']:
-        raise ValueError('Mixed boards require the configured scratch architecture')
-    if 'optimizer_step' not in raw_parent['metadata'] and (
+    if (mix or cfg.compatibility.get('architecture_id') == KOMI_ARCHITECTURE_ID) and (
+            trainer.model.architecture_id != cfg.compatibility['architecture_id']):
+        raise ValueError('Generation requires the configured scratch architecture')
+    meta = raw_parent['metadata']
+    komi_change = (trainer.model.architecture_id == KOMI_ARCHITECTURE_ID
+                   and meta['komi'] != board.komi and parent.ref.lineage_id != root.name
+                   and referee == golden2.referee_contract(board.komi)
+                   and meta.get('referee') == golden2.referee_contract(meta['komi']))
+    if komi_change:
+        if set(meta.get('board_targets', {})) != set(mix.games if mix else ()):
+            raise ValueError('Changing komi requires the same board sizes')
+        # Fresh lineage: retain the optimizer, never reuse labels from another komi.
+        buckets, validation_buckets = [], []
+    elif 'optimizer_step' not in raw_parent['metadata'] and (
             raw_parent['metadata'].get('board_targets') != (mix.targets if mix else None)):
         raise ValueError('Parent board mix differs from requested replay')
-    if 'optimizer_step' in raw_parent['metadata']:
+    elif 'optimizer_step' in raw_parent['metadata']:
         declared = cfg.to_dict()['extensions'].get('scratch_parent')
         if declared is not None and declared != parent.ref.to_dict():
             raise ValueError('Scratch parent identity mismatch')
@@ -956,7 +974,7 @@ def run_generation(resolved):
                                         "saved_games": 0, "updates": i, "snapshot": snapshot.reference()})
             if mix:
                 key = schedule[i]
-                metrics.append({**trainer.step(windows[key], board=BOARDS[key]), "board_size": key})
+                metrics.append({**trainer.step(windows[key], board=mix.board(key)), "board_size": key})
             else:
                 metrics.append(trainer.step(games))
             mark('training',i+1,updates)

@@ -19,7 +19,7 @@ from gocube_golden.process_supervision import atomic_write_json, read_json
 from gocube_golden.provenance import file_sha256
 from gocube_golden.torus9_adaptation import AdaptationModel, FINGERPRINT, save_torch
 from gocube_golden.torus9_five_channel_training import SCHEMA
-from gocube_golden.torus9_m137_5ch import SIZE_ARCHITECTURE_ID
+from gocube_golden.torus9_m137_5ch import KOMI_ARCHITECTURE_ID, SIZE_ARCHITECTURE_ID
 from tools.arena_profiles import get_profile
 
 
@@ -382,16 +382,17 @@ def test_scratch_to_ordinary_operator_and_named_adam(fixture, tmp_path):
     assert file_sha256(path) == result["checkpoint"]["sha256"]
 
 
-def test_v3_validation_winner_to_three_boards(fixture):
+@pytest.mark.parametrize("version,architecture", [("v3", SIZE_ARCHITECTURE_ID), ("v4", KOMI_ARCHITECTURE_ID)])
+def test_validation_winner_to_three_boards(fixture, version, architecture):
     from gocube_golden.torus9_five_channel_training import board_mix
 
     original, resolver, _ = fixture
-    offline = read_json(Path("configs/operator/torus9-v3-16x128-m250-m313-v1.json"))
-    online = read_json(Path("configs/operator/torus9-v3-16x128-board-mix-v1.json"))
+    offline = read_json(Path(f"configs/operator/torus9-{version}-16x128-m250-m313-v1.json"))
+    online = read_json(Path(f"configs/operator/torus9-{version}-16x128-board-mix-v1.json"))
     assert online["parent"] == offline["run_id"] + "/best-validation"
     assert operator_job.parse_job(online) == operator_job.parse_job(operator_job.parse_job(online))
     cfg = offline["offline_scratch"]
-    assert (cfg["architecture_id"], cfg["blocks"], cfg["hidden"]) == (SIZE_ARCHITECTURE_ID, 16, 128)
+    assert (cfg["architecture_id"], cfg["blocks"], cfg["hidden"]) == (architecture, 16, 128)
     assert "initial_checkpoint" not in cfg
     with pytest.raises(ValueError, match="completed offline_scratch"):
         compiled(online, resolver)
@@ -415,9 +416,12 @@ def test_v3_validation_winner_to_three_boards(fixture):
     assert config["parent_checkpoint"]["checkpoint_id"] == f"S{report['best']['step']}"
     assert config["arena_reference_parent"] and config["arena_profile"].startswith("torus19|")
     effective = EffectiveConfig.from_dict(config["effective_config"])
-    assert effective.compatibility["architecture_id"] == SIZE_ARCHITECTURE_ID
+    assert effective.compatibility["architecture_id"] == architecture
     assert effective.extensions["scratch_parent"] == output["checkpoint"]
-    assert not effective.extensions["validation_buckets"]
+    if version == "v4":
+        assert "validation_buckets" not in effective.extensions
+    else:
+        assert not effective.extensions["validation_buckets"]
     mix = board_mix(effective)
     assert mix.games == mix.updates == {"9": 32, "13": 48, "19": 80}
     assert not (root.parent / online["run_id"]).exists()
@@ -426,6 +430,10 @@ def test_v3_validation_winner_to_three_boards(fixture):
     arena = result["workflow"]["steps"][-1]["config"]
     assert arena["reference_checkpoint"] == config["parent_checkpoint"]
     assert arena["profile"].startswith("torus13|")
+    if version == "v4":
+        assert effective.self_play["komi"] == effective.arena["komi"] == 3.5
+        for profile in (arena["profile"], config["arena_profile"]):
+            assert "|komi=3.5|" in profile and "|referee=golden-2" in profile
     state = read_json(root / "runtime/state.json")
     atomic_write_json(root / "runtime/state.json", dict(state, state="RUNNING"))
     with pytest.raises(ValueError, match="completed offline_scratch"):

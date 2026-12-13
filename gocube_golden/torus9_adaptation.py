@@ -212,7 +212,8 @@ def selfplay(model, *, checkpoint, run_id, ids, seed, device='cuda', workers=16,
     if board_model is not None:
         from .orchestrator_v2.board_mix import BOARDS
         source = dict(model.named_parameters())
-        if (model.board != TORUS9 or board_model.board not in BOARDS.values()
+        if (not model.board.is_torus9_5ch or board_model.board.komi != model.board.komi
+                or str(board_model.board.width) not in BOARDS or board_model.board.height != board_model.board.width
                 or source.keys() != dict(board_model.named_parameters()).keys()
                 or any(source[name] is not p for name, p in board_model.named_parameters())):
             raise ValueError("Mixed self-play requires a board view of the authorized actor")

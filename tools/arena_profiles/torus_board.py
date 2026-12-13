@@ -50,7 +50,7 @@ class TorusBoardArenaProfile(_RunOwnedTorus9ProfileMixin, Torus9ArenaProfile):
         if native_board_checkpoint(metadata):
             return board_from_metadata(metadata) == self.board
         return (metadata.get("architecture_id") in FIVE_CHANNEL_ARCHITECTURES
-                and board_from_metadata(metadata) == TORUS9 and super().matches_metadata(metadata))
+                and board_from_metadata(metadata).is_torus9_5ch and super().matches_metadata(metadata))
 
     def load_parent_model(self, identity, device):
         source = super().load_parent_model(identity, device)

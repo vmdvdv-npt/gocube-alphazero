@@ -1,7 +1,7 @@
 """Deterministic size allocation for a single Torus9 scratch lineage."""
 from __future__ import annotations
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from ..board_spec import BoardSpec, TORUS9
 
@@ -33,16 +33,20 @@ class BoardMix:
             raise ValueError("board_mix requires positive integer weights for at least two of 9, 13, 19")
         return cls(allocate(weights, games, 2), allocate(weights, updates, 1), referee)
 
+    def board(self, key):
+        board = BOARDS[key]
+        return replace(board, komi=self.referee["komi"]) if self.referee else board
+
     @property
     def targets(self):
-        return {key: BOARDS[key].target_fingerprint(self.referee) for key in self.games}
+        return {key: self.board(key).target_fingerprint(self.referee) for key in self.games}
 
     def shards(self):
         offset = 0
         for key, games in self.games.items():
             for start in range(0, games, 128):
                 number = min(128, games - start)
-                yield offset, number, BOARDS[key], start == 0
+                yield offset, number, self.board(key), start == 0
                 offset += number
 
     def schedule(self):
