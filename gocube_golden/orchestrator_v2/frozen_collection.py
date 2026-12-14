@@ -18,7 +18,8 @@ from ..torus9_m137_5ch import MLV_ARCHITECTURE_ID
 from ..torus9_adaptation import game_targets, save_torch, selfplay, validate_game
 from .board_mix import BoardMix, collection_topology, generate_shard, run_wave
 from .contracts import CheckpointRef, EffectiveConfig
-from .execution_permit import active_authority, announced_arena
+from .game_policy import require_selfplay_noise
+from .execution_permit import active_authority, announced_selfplay
 from .production_lineage import ProductionLineage
 from .workflow import _WorkflowStopped, current_arena_boundary, operation_boundary
 
@@ -30,6 +31,7 @@ def collect(plan, *, resolver, resume, supervised=False, heartbeat=None, boundar
             or owner.topology != "torus9"):
         raise RuntimeError("generate_only requires a registered workflow")
     external = plan["self_play"].get("external_player")
+    require_selfplay_noise(plan["self_play"])
     parent = None if external else resolver.checkpoint(CheckpointRef.from_dict(plan["parent"]))
     source = Path(external["weights"]["path"]) if external else parent.path
     parent_ref = None if external else parent.ref.to_dict()
@@ -143,8 +145,10 @@ def _run(plan, source, provenance, output, sink, catalog, commit, heartbeat, bou
         metadata = {**provenance, "batch_komi": komi, "board_size": board.width}
         if mix.mcts_mix:
             metadata["mcts_simulations"] = simulations
-        info = dict(profile="generate_only / frozen self-play", candidate=source.name,
-                    reference=source.name, games=number, simulations=simulations,
+        info = dict(generate_only=True, model=original.name if external else source.name,
+                    board_size=board.width, root_noise=True, dirichlet_epsilon=0.25,
+                    temperature_until_ply=8, games=number, simulations=simulations,
+                    **({"cheap_simulations": caps.cheap_simulations} if caps else {}),
                     referee="golden-2", seed=settings["master_seed"], komi=komi)
 
         def event(kind, **fields):
@@ -153,8 +157,8 @@ def _run(plan, source, provenance, output, sink, catalog, commit, heartbeat, bou
                                   execution_code_commit=owner.code_identity)
 
         def completed(detail):
-            return event("ARENA_COMPLETED", valid_games=detail["games"],
-                         evaluation_report=str(shard))
+            return event("SELF_PLAY_COMPLETED", valid_games=detail["games"],
+                         positions=detail["positions"], replay=str(shard))
 
         if report.exists():
             detail = json.loads(report.read_text())
@@ -168,7 +172,7 @@ def _run(plan, source, provenance, output, sink, catalog, commit, heartbeat, bou
                 sink.publish(fact)
             return detail["games"], detail["artifact"], _identity(output, report)
 
-        with announced_arena(sink, event("ARENA_STARTED")):
+        with announced_selfplay(sink, event("SELF_PLAY_STARTED")):
             try:
                 if shard.exists():
                     saved = torch.load(shard, map_location="cpu", weights_only=True)
@@ -185,7 +189,7 @@ def _run(plan, source, provenance, output, sink, catalog, commit, heartbeat, bou
                 atomic_write_json(report, detail, strict=True)
             except Exception as exc:
                 try:
-                    sink.publish(event("ARENA_FAILED", error_code=type(exc).__name__))
+                    sink.publish(event("SELF_PLAY_FAILED", error_code=type(exc).__name__))
                 except Exception:
                     logging.getLogger(__name__).exception("Could not record dataset failure %s", batch_id)
                 raise
@@ -208,7 +212,7 @@ def _run(plan, source, provenance, output, sink, catalog, commit, heartbeat, bou
         if external:
             from functools import partial
             from .daoqi_collection import play_games
-            engine = partial(play_games, root_noise=settings.get("root_noise", False),
+            engine = partial(play_games, root_noise=settings["root_noise"],
                              log_dir=output / "runtime/daoqi" / batch_id)
         result = generate_shard(engine, original, actor, play=settings, run_id=run_id,
                                 generation=generation, offset=offset, number=number, checkpoint=source, budget=budget,

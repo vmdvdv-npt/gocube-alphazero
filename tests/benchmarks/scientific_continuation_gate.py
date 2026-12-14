@@ -880,7 +880,7 @@ def validate_root_audit(records: Sequence[Mapping[str, Any]], roots: Sequence[Ma
         recorded_mode = str(position.get("search_mode", "fixed"))
         cap = int(position.get("search_simulations") or fixed_simulations)
         should_be_eligible = recorded_mode != "cheap"
-        should_have_noise = recorded_mode != "cheap"
+        should_have_noise = True
         if mode == "fixed":
             recorded_mode, cap, should_be_eligible, should_have_noise = "fixed", fixed_simulations, True, True
         if (root["search_mode"] != recorded_mode or int(root["simulation_cap"]) != cap

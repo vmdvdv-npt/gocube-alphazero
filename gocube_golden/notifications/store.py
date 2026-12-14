@@ -149,6 +149,7 @@ class NotificationStore:
         self._diagnose({"kind": "corrupt_notification_file", "path": str(path), "quarantine": str(quarantine), "reason": reason, "at": self._now()})
 
     def publish(self, event: OperatorEvent) -> OperatorEvent:
+        event.validate_game_mode()
         path = self.event_path(event.event_id)
         path.parent.mkdir(parents=True, exist_ok=True)
         if path.is_file():

@@ -177,14 +177,14 @@ class _Torus9CooperativeGame:
             self.state,
             seed=derive_seed(search_seed, "dirichlet"),
             alpha=self.context.contract.dirichlet_alpha,
-        ) if self._search_mode != 'cheap' else None
+        )
         session = gns.NativeSession if self.context.search_backend == gns.BACKEND else SequentialPUCTSession
         self._session = session(
             self.state,
             replace(self.context.contract.settings, simulations=self._search_simulations),
             adapter=self._adapter(),
             seed=search_seed,
-            evaluation_transform=self._root_noise.transform if self._root_noise is not None else None,
+            evaluation_transform=self._root_noise.transform,
             tree=self._tree,
         )
 

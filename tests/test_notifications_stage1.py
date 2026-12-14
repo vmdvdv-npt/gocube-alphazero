@@ -29,6 +29,7 @@ def arena_event(*, recorded_at: str = "2026-09-26T00:00:00+00:00", wld=(8, 8, 0)
         occurred_at="2026-09-26T00:00:00+00:00",
         payload={
             "evaluation_id": "evaluation-1",
+            "root_noise": False, "temperature": 0,
             "candidate": "M95",
             "reference": "M90",
             "candidate_lineage": "lineage-a",
@@ -141,6 +142,7 @@ def test_arena_started_ambiguous_delivery_is_not_retried(tmp_path: Path):
         action_id="evaluation-start",
         payload={
             "evaluation_id": "evaluation-start",
+            "root_noise": False, "temperature": 0,
             "candidate": "M137 5CH",
             "reference": "M137 5CH",
             "games": 1024,
@@ -209,7 +211,8 @@ def test_corrupt_one_event_does_not_stop_other_delivery(tmp_path: Path):
 
 def test_recording_sink_reconcile_is_idempotent():
     sink = RecordingEventSink()
-    result = {"topology": "torus9", "evaluation_id": "eval", "evaluation_fingerprint": "sha256:" + "a" * 64, "wld": [1, 0, 0], "validity": "VALID"}
+    result = {"candidate": "a", "reference": "b", "root_noise": False, "temperature": 0,
+              "topology": "torus9", "evaluation_id": "eval", "evaluation_fingerprint": "sha256:" + "a" * 64, "wld": [1, 0, 0], "validity": "VALID"}
     first = sink.reconcile_completed("eval", result)
     second = sink.reconcile_completed("eval", result)
     assert first.event_id == second.event_id

@@ -153,6 +153,7 @@ class ArenaRunner(_core.ArenaRunner):
             action_id=evaluation_id,
             payload={
                 "evaluation_id": evaluation_id,
+                "root_noise": False, "temperature": 0.0,
                 "candidate": request.candidate_label or request.candidate.checkpoint_id,
                 "reference": request.reference_name,
                 "candidate_lineage": request.candidate.lineage_id,
@@ -200,6 +201,7 @@ class ArenaRunner(_core.ArenaRunner):
             action_id=result.evaluation_id,
             payload={
                 "evaluation_id": result.evaluation_id,
+                "root_noise": False, "temperature": 0.0,
                 "evaluation_fingerprint": result.evaluation_fingerprint,
                 "candidate": candidate,
                 "reference": reference,
@@ -228,7 +230,30 @@ class ArenaRunner(_core.ArenaRunner):
         except Exception:
             logging.getLogger(__name__).exception("Could not record Arena completion %s", result.evaluation_id)
 
+    @staticmethod
+    def _validate_comparison(request: ArenaRunRequest) -> None:
+        profile = get_profile(request.profile)
+        contract = profile.scientific_contract(request.config)
+        search = contract.get("search", contract)
+        if (search.get("noise") is not False or search.get("temperature") != 0
+                or search.get("deterministic_tie_break") is not True):
+            raise ValueError("Arena requires deterministic search without exploration")
+        for settings in (contract, request.scientific_contract or {}, request.execution_contract or {}):
+            for fields in (settings, settings.get("search", {})):
+                if (any(fields.get(key) for key in ("noise", "root_noise", "temperature", "move_temperature",
+                                                    "dirichlet_noise", "root_policy_temperature", "fast_search",
+                                                    "resign", "dirichlet_epsilon", "generate_only"))
+                        or fields.get("deterministic_tie_break", True) is not True):
+                    raise ValueError("Arena forbids exploration and self-play settings")
+        if isinstance(request.reference, DaoqiPlayer):
+            options = request.reference.options.settings(Path("."))
+            if (options.get("rootNoiseEnabled") != "false" or options.get("chosenMoveTemperature") != 0
+                    or options.get("chosenMoveTemperatureEarly") != 0):
+                raise ValueError("Daoqi Arena requires noise off and zero temperature")
+
     def run(self, request: ArenaRunRequest) -> ArenaRunResult:
+        self._validate_comparison(request)
+
         def execute() -> ArenaRunResult:
             if evaluation_dir is _core.evaluation_dir:
                 return _common_wld_result(super(ArenaRunner, self).run(request))
@@ -274,6 +299,7 @@ class ArenaRunner(_core.ArenaRunner):
                         action_id=evaluation_id,
                         payload={
                             "evaluation_id": evaluation_id,
+                            "root_noise": False, "temperature": 0.0,
                             "candidate": request.candidate_label or request.candidate.checkpoint_id,
                             "reference": request.reference_name,
                             "candidate_lineage": request.candidate.lineage_id,

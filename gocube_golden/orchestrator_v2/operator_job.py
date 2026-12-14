@@ -538,8 +538,8 @@ def _parse_job(value):
             raise ValueError("self_play.generate_only must be a boolean")
         if ("root_noise" in self_play or "komi_cycle" in self_play) and "external_player" not in self_play:
             raise ValueError("root_noise and komi_cycle require external_player")
-        if type(self_play.get("root_noise", False)) is not bool:
-            raise ValueError("root_noise must be a boolean")
+        if "external_player" in self_play and self_play.setdefault("root_noise", True) is not True:
+            raise ValueError("Daoqi self-play requires root_noise=true")
         if "komi_cycle" in self_play:
             cycle = self_play["komi_cycle"]
             if (not isinstance(cycle, list) or len(cycle) < 2 or "komi_mix" in self_play

@@ -44,7 +44,7 @@ def _effective_config() -> EffectiveConfig:
             "mcts_simulations": 1,
             "cpuct": 1.0,
             "fpu": 0.0,
-            "root_noise": False,
+            "root_noise": True,
             "dirichlet_epsilon": 0.25,
             "dirichlet_alpha": 0.11,
             "temperature_plies": [1, 1],

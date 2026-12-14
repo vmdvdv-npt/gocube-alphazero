@@ -23,6 +23,9 @@ class EventType(str, Enum):
     TRAINING_STARTED = "TRAINING_STARTED"
     GENERATION_STARTED = "GENERATION_STARTED"
     GENERATION_COMMITTED = "GENERATION_COMMITTED"
+    SELF_PLAY_STARTED = "SELF_PLAY_STARTED"
+    SELF_PLAY_COMPLETED = "SELF_PLAY_COMPLETED"
+    SELF_PLAY_FAILED = "SELF_PLAY_FAILED"
     ARENA_STARTED = "ARENA_STARTED"
     ARENA_COMPLETED = "ARENA_COMPLETED"
     ARENA_FAILED = "ARENA_FAILED"
@@ -180,7 +183,7 @@ class OperatorEvent:
             "correlation_id": correlation_id,
             "payload": payload or {},
         }
-        return cls(
+        event = cls(
             schema_version=SCHEMA_VERSION,
             event_id=event_id_for(kind, logical_identity),
             event_type=kind,
@@ -198,6 +201,27 @@ class OperatorEvent:
             producer_version=producer_version,
             execution_code_commit=execution_code_commit,
         )
+
+        event.validate_game_mode()
+        return event
+
+    def validate_game_mode(self) -> None:
+        """Validate new facts without making historical outbox records unreadable."""
+        data = self.payload
+        if self.event_type.startswith("SELF_PLAY_"):
+            if (self.owner_type != "lineage" or data.get("root_noise") is not True
+                    or type(data.get("dirichlet_epsilon")) not in (int, float)
+                    or not 0 < data["dirichlet_epsilon"] <= 1
+                    or not data.get("model") or "candidate" in data or "reference" in data):
+                raise ValueError("Self-play requires a model and positive root noise")
+        if self.event_type.startswith("ARENA_"):
+            if (not all(data.get(k) for k in ("evaluation_id", "candidate", "reference"))
+                    or data.get("root_noise") is not False or data.get("temperature") != 0
+                    or data.get("deterministic_tie_break", True) is not True
+                    or data.get("generate_only") or "self-play" in str(data.get("profile", "")).lower()
+                    or any(data.get(k) for k in ("noise", "dirichlet_noise", "dirichlet_epsilon", "fast_search",
+                                                  "resign", "move_temperature", "root_policy_temperature"))):
+                raise ValueError("Arena requires a comparison without exploration")
 
     def to_dict(self) -> dict[str, Any]:
         payload = dict(_json_value(self.payload))

@@ -15,7 +15,7 @@ from ..torus9_selfplay import Torus9SelfPlayAdapter, Torus9SelfPlayWorkerContext
 
 
 class NoisyCollectionOptions(DaoqiOptions):
-    """Use native Dirichlet exploration only for opted-in self-play."""
+    """Use native Dirichlet exploration for every self-play search."""
 
     def settings(self, log_dir):
         return {**super().settings(log_dir), "rootNoiseEnabled": "true",
@@ -62,14 +62,17 @@ class DaoqiAdapter(Torus9SelfPlayAdapter):
 
 
 def play_games(player, *, board_model, log_dir, referee, run_id, seed, ids, workers, device,
-               progress, simulations, checkpoint, offset, root_noise=False):
+               progress, simulations, checkpoint, offset, root_noise):
     board = board_model.board
     if player.path != checkpoint or player.options.visits != simulations:
         raise ValueError("Daoqi collection source mismatch")
-    options = player.options
-    if root_noise:
-        options = NoisyCollectionOptions.from_dict(options.to_dict())
+    if root_noise is not True:
+        raise ValueError("Daoqi self-play requires root_noise=true")
+    options = NoisyCollectionOptions.from_dict(player.options.to_dict())
     player = replace(player, options=replace(options, board_size=board.width))
+    settings = player.options.settings(log_dir)
+    if settings.get("rootNoiseEnabled") != "true" or settings.get("rootDirichletNoiseWeight") != 0.25:
+        raise ValueError("Daoqi self-play noise settings drifted")
     analysis = DaoqiAnalysis(player, log_dir, komi=board.komi, targets=True)
     try:
         analysis.start()

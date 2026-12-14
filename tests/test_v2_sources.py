@@ -125,11 +125,13 @@ def test_daoqi_generation_cycle_and_noise(tmp_path):
         mix = frozen_collection.generation_mix(dict(play, games_per_iteration=64), generation)
         [(offset, games, board, _)] = list(mix.shards())
         assert (offset, games, board.width, board.komi) == (0, 64, 16, expected)
+    del raw["self_play"]["root_noise"]
+    assert operator_job.parse_job(raw)["self_play"]["root_noise"] is True
     options = play["external_player"]
     assert DaoqiOptions.from_dict(options).settings(tmp_path)["rootNoiseEnabled"] == "false"
     noisy = NoisyCollectionOptions.from_dict(options).settings(tmp_path)
     assert noisy["rootNoiseEnabled"] == "true" and noisy["rootDirichletNoiseWeight"] == 0.25
-    for invalid in ({"komi": 5.5}, {"komi_mix": {"3.5": 1, "4.5": 1}}, {"root_noise": 1},
+    for invalid in ({"komi": 5.5}, {"komi_mix": {"3.5": 1, "4.5": 1}}, {"root_noise": 1}, {"root_noise": False},
                     {"komi_cycle": [5.5]}, {"komi_cycle": [5.5, 8.5]}):
         with pytest.raises(ValueError):
             operator_job.parse_job({**raw, "self_play": {**raw["self_play"], **invalid}})
