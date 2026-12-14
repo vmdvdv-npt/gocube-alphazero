@@ -1330,14 +1330,14 @@ def _compile_workflow(job, resolver, execution_commit):
             if training_requested:
                 main_config = _effective(base, job["training"], arena, job.get("self_play"))
                 if "replay_sources" in job:
-                    from .replay_sources import references, schedule
+                    from .replay_sources import allocation, references
                     if main_config["compatibility"]["architecture_id"] != MLV_ARCHITECTURE_ID:
                         raise ValueError("replay_sources requires V5")
                     spec = job["replay_sources"]
                     for source in spec["datasets"]:
                         list(references(resolver.runs_root, source))
                     from ..torus9_five_channel_training import board_mix
-                    schedule(spec, job["training"]["updates_per_iteration"],
+                    allocation(spec, job["training"]["updates_per_iteration"],
                              board_mix(EffectiveConfig.from_dict(main_config)))
                     main_config["extensions"]["replay_sources"] = spec
             parent_ref = parent.ref.to_dict()

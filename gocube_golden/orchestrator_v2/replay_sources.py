@@ -54,6 +54,8 @@ def normalize(raw, updates):
             raise ValueError("Empty replay source")
         for shard in source["shards"]:
             _object(shard, {"path", "sha256"}, "replay shard")
+            if not isinstance(shard.get("path"), str):
+                raise ValueError("Invalid replay path")
             path = Path(shard.get("path", ""))
             sha = shard.get("sha256")
             if (path.is_absolute() or ".." in path.parts or path.suffix != ".pt"
@@ -146,8 +148,15 @@ def load_sources(spec, runs, online, validation):
     return panels
 
 
-def schedule(spec, updates, mix):
+def allocation(spec, updates, mix):
     counts = quotas(spec, updates)
+    if mix:
+        mix = replace(mix, updates=allocate(mix.updates, counts["online"], 1, tie_break=str))
+    return counts, mix
+
+
+def schedule(spec, updates, mix):
+    counts, mix = allocation(spec, updates, mix)
     sources = BoardMix({}, counts)
-    online = iter(replace(mix, updates=allocate(mix.updates, counts["online"], 1, tie_break=str)).schedule()) if mix else None
+    online = iter(mix.schedule()) if mix else None
     return [(name, next(online) if online and name == "online" else None) for name in sources.schedule()]

@@ -16,7 +16,7 @@ from gocube_golden.torus9_five_channel_training import OrdinaryTrainer
 from gocube_golden.torus9_m137_5ch import SCRATCH_ARCHITECTURE_ID, Torus9M137FiveChannelEvaluator
 
 
-def scratch_parent(path, architecture_id=SCRATCH_ARCHITECTURE_ID):
+def scratch_parent(path, architecture_id=SCRATCH_ARCHITECTURE_ID, *, pass_bias=50.):
     trainer = ScratchTrainer({
         "architecture_id": architecture_id,
         "batch_size": 2, "gradient_clip": 1., "initialization_seed": 4, "training_seed": 7,
@@ -24,7 +24,7 @@ def scratch_parent(path, architecture_id=SCRATCH_ARCHITECTURE_ID):
         "adam": {"beta1": .89, "beta2": .99, "eps": 1e-7, "weight_decay": 0.},
     }, "cpu")
     with torch.no_grad():
-        trainer.model.pass_policy.bias.fill_(50.)
+        trainer.model.pass_policy.bias.fill_(pass_bias)
     game = {"contract": TORUS9.target_fingerprint(), "observation": torch.ones(1, 5, 81), "pi": torch.full((1, 82), 1/82),
             "ownership": torch.zeros(1, 81, dtype=torch.long),
             "score": torch.tensor([79.5 / 81.5]), "z": torch.tensor([[1., 0., 0.]])}

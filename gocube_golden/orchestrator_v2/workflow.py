@@ -672,21 +672,19 @@ class WorkflowRunner:
 
             readers = set(inputs(self.spec.to_dict())) - owners
             if readers or owners - {None}:
-                directory = self.root.parent / ".lineage-locks"
-                directory.mkdir(exist_ok=True)
+                from ..run_lifecycle import assert_child_exited, lineage_lock_path
                 for name in sorted(readers):
-                    acquire(directory / (_component(name, "lineage") + ".lock"), fcntl.LOCK_SH)
+                    acquire(lineage_lock_path(self.root.parent, _component(name, "lineage")), fcntl.LOCK_SH)
                 for name in sorted(owners - {None}):
-                    acquire(directory / (_component(name, "lineage") + ".lock"))
+                    acquire(lineage_lock_path(self.root.parent, _component(name, "lineage")))
                     # Older workers did not inherit the lineage lock.
                     topology = next((s.config.get("lineage_topology") for s in self.spec.steps
                                      if s.action == "frozen_collection" and s.config["run_id"] == name), None)
-                    active = self.root.parents[2].parent / (topology or self.spec.topology) / "active" / name / "runtime/active-child.json"
-                    if active.is_file():
-                        from ..process_supervision import process_group_exists
-                        group = json.loads(active.read_text())["process_group"]
-                        if type(group) is not int or group <= 1 or process_group_exists(group):
-                            raise WorkflowError(f"{name} has an unresolved supervised child")
+                    owner = self.root.parents[2].parent / (topology or self.spec.topology) / "active" / name
+                    try:
+                        assert_child_exited(owner)
+                    except RuntimeError as exc:
+                        raise WorkflowError(str(exc)) from exc
             token = _writer_fds.set(tuple(descriptors))
             locks.callback(_writer_fds.reset, token)
             with WorkflowControllerLease(self.root, self.spec.workflow_id) if controller else nullcontext():

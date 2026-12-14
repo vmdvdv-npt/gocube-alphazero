@@ -100,3 +100,30 @@ def test_lifecycle_excludes_writer_and_live_descendants(tmp_path, monkeypatch, o
         act()
     assert json.loads((root / "manifest.json").read_text())["status"] == "ACTIVE"
     assert not (tmp_path / "docs").exists()
+
+
+def test_replay_digest_and_shared_reader_prevent_discard(tmp_path, monkeypatch):
+    from gocube_golden.artifact_catalog import ArtifactCatalog, sha256_file
+    from gocube_golden.orchestrator_v2.workflow import WorkflowRunner, WorkflowSpec
+
+    active = _lineage(tmp_path, monkeypatch)
+    replay = active / "replay" / "fixture.pt"
+    replay.parent.mkdir(exist_ok=True)
+    replay.write_bytes(b"synthetic replay")
+    catalog = ArtifactCatalog.initialize(active / "runtime/artifact-catalog.json", root=active,
+                                         lineage_id=active.name)
+    catalog.register_generation(1, [dict(path="replay/fixture.pt", sha256=sha256_file(replay),
+                                         size_bytes=replay.stat().st_size)])
+    spec = WorkflowSpec.from_dict({"workflow_id": "reader", "topology": "torus9", "steps": [
+        {"step_id": "read", "action": "continuous_training",
+         "config": {"lineage_id": "other", "parent_checkpoint": {"lineage_id": active.name}}}]})
+    workflows = tmp_path / "runs/torus9/orchestration/workflows"
+    with WorkflowRunner(spec, root=workflows / "reader")._exclusive_lock(controller=False):
+        with pytest.raises(RuntimeError, match="locked"):
+            archive_lineage(repo_root=tmp_path, lineage_id=active.name)
+    reference = tmp_path / "runs/torus13/archive/kept/replay/history.jsonl"
+    reference.parent.mkdir(parents=True)
+    reference.write_text(json.dumps({"sha": sha256_file(replay)}) + "\n")
+    with pytest.raises(RuntimeError, match="history.jsonl"):
+        discard_lineage(repo_root=tmp_path, lineage_id=active.name, reason="test", useful_result="none")
+    assert replay.is_file()

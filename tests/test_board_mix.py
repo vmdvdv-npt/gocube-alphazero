@@ -352,3 +352,49 @@ def test_komi_percentages_and_ratios(games, expected):
             mix = BoardMix.parse({"16": 1}, games, updates, komi_mix=weights)
             assert list(mix.games.values()) == expected
             assert sum(mix.games.values()) == games
+
+
+def test_weighted_replay_generation(tmp_path, monkeypatch):
+    from gocube_golden.orchestrator_v2.scratch_benchmark import synthetic_window
+
+    path = tmp_path / "S1.pt"
+    scratch_parent(path, MLV_ARCHITECTURE_ID, pass_bias=0.)
+    ref = CheckpointRef("torus9", "source", path.stem, 0, path.name, file_sha256(path))
+    base = EffectiveConfig(
+        topology="torus9", compatibility={"input_channels": 5, "board_spec": asdict(TORUS9),
+            "architecture_id": MLV_ARCHITECTURE_ID, "target_fingerprint": TORUS9.target_fingerprint()},
+        self_play={"komi": 1.5}, training={"optimizer": "Adam", "weight_decay": 0., "l2_sp": False},
+        replay={"cap": None}, execution={"training_master_seed": 7, "selfplay_master_seed": 99},
+        extensions={"training_driver": SCHEMA, "scratch_parent": ref.to_dict()})
+    parent = SimpleNamespace(ref=ref, path=path, generation=0, effective_config=SimpleNamespace(config=base))
+    monkeypatch.setattr(operator_job, "resolve_parent", lambda *a, **kw: parent)
+    source = tmp_path / "torus9/archive/past"
+    source.mkdir(parents=True)
+    (source / "manifest.json").write_text(json.dumps(dict(topology="torus9", lineage_id="past", status="ARCHIVED")))
+    sample = synthetic_window()[0]
+    games = [dict({k: t[i:i+1] for k, t in sample.items() if torch.is_tensor(t)},
+                  game_id=str(i), actor_hash="actor", contract=sample["contract"],
+                  split="train" if i else "validation") for i in range(20)]
+    shard = source / "games.pt"
+    torch.save(dict(games=games, actor_hash="actor", contract=sample["contract"]), shard)
+    job = json.loads(Path("configs/operator/v5-replay-sources.json").read_text())
+    job["training"].update(games_per_iteration=2, updates_per_iteration=5, batch_size=2, mcts_simulations=2)
+    history, _ = job["replay_sources"]["datasets"]
+    history["shards"] = [dict(path=shard.name, sha256=file_sha256(shard))]
+    job["replay_sources"]["datasets"] = [history]
+    plan = operator_job.compile_job(job, runs_root=tmp_path)
+    cfg = plan["workflow"]["steps"][0]["config"]["effective_config"]
+    cfg["execution"].update(device="cpu", workers=1)
+    root, config = ProductionLineage(tmp_path).prepare(
+        topology="torus9", lineage_id="single", parent=parent, effective_config=EffectiveConfig.from_dict(cfg),
+        experiment_id="test", arm_id="single")
+    with _test_authority():
+        result = GenerationRunner(production_path_for("torus9")).run(
+            ResolvedGenerationInput(parent, 1, config, OutputLineage("torus9", root.name, root)))
+    saved = torch.load(ArtifactResolver(tmp_path).checkpoint(result.checkpoint).path, weights_only=True)
+    assert all(state["step"] == 6 for state in saved["optimizer_state_dict"]["state"].values())
+    report = json.loads((root / "training/iter-01.json").read_text())
+    assert Counter(row["source"] for row in report["updates"]) == {"online": 3, "history": 2}
+    panel = report["performance"]["replay_sources"]["datasets"]["history"]
+    assert panel["validation_games"] == 1 and panel["training_games"] == 19
+    assert "wdl" in panel["validation"]

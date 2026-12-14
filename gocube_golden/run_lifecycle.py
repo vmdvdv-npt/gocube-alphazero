@@ -10,15 +10,13 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import os
 import fcntl
-from contextlib import ExitStack
-from functools import wraps
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 import shutil
 import subprocess
 from typing import Mapping
 
-from .process_supervision import atomic_write_json, atomic_write_text, read_json
-from .process_supervision import process_group_exists
+from .process_supervision import atomic_write_json, atomic_write_text, process_group_exists, read_json
 
 
 RUNNING_STATES = frozenset({"RUNNING", "SOFT_STOP_REQUESTED"})
@@ -61,59 +59,67 @@ def _assert_not_running(lineage_root: Path) -> dict[str, object]:
     return state
 
 
-def _exclusive(operation):
-    @wraps(operation)
-    def guarded(*, repo_root, lineage_id, **kwargs):
-        root = Path(repo_root).resolve()
-        source = discover_active_lineage(root, lineage_id)
-        topology = source.parent.parent.name
-        if source.resolve() != source or (source / "manifest.json").is_symlink():
-            raise ValueError("Unsafe lineage path")
-        with ExitStack() as locks:
-            # Single-size collections are controlled by a Torus9 workflow.
-            for name in sorted({topology, "torus9"}):
-                directory = root / "runs" / name / "orchestration/workflows/.lineage-locks"
-                directory.mkdir(parents=True, exist_ok=True)
-                handle = locks.enter_context((directory / (lineage_id + ".lock")).open("a+"))
-                try:
-                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError as exc:
-                    raise RuntimeError("Lineage is locked by a running operation") from exc
-            if discover_active_lineage(root, lineage_id) != source:
-                raise RuntimeError("Lineage moved while acquiring lock")
-            manifest = read_json(source / "manifest.json")
-            if (manifest.get("lineage_id") != lineage_id or manifest.get("topology") != topology
-                    or manifest.get("status") != "ACTIVE"):
-                raise ValueError("Expected matching ACTIVE lineage manifest")
-            child = source / "runtime/active-child.json"
-            if child.exists():
-                group = read_json(child).get("process_group")
-                if type(group) is not int or group <= 1 or process_group_exists(group):
-                    raise RuntimeError("Unresolved supervised child")
-            return operation(repo_root=root, lineage_id=lineage_id, **kwargs)
-    return guarded
+def lineage_lock_path(workflows: Path, lineage_id: str) -> Path:
+    directory = workflows / ".lineage-locks"
+    directory.mkdir(parents=True, exist_ok=True)
+    return directory / (lineage_id + ".lock")
 
 
-@_exclusive
+def assert_child_exited(lineage_root: Path):
+    child = lineage_root / "runtime/active-child.json"
+    if child.exists():
+        group = read_json(child).get("process_group")
+        if type(group) is not int or group <= 1 or process_group_exists(group):
+            raise RuntimeError(f"{lineage_root.name} has an unresolved supervised child")
+
+
+@contextmanager
+def _exclusive(repo_root, lineage_id):
+    root = Path(repo_root).resolve()
+    source = discover_active_lineage(root, lineage_id)
+    topology = source.parent.parent.name
+    if source.resolve() != source or (source / "manifest.json").is_symlink():
+        raise ValueError("Unsafe lineage path")
+    with ExitStack() as locks:
+        # Single-size collections are controlled by a Torus9 workflow.
+        for name in sorted({topology, "torus9"}):
+            workflows = root / "runs" / name / "orchestration/workflows"
+            handle = locks.enter_context(lineage_lock_path(workflows, lineage_id).open("a+"))
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise RuntimeError("Lineage is locked by a running operation") from exc
+        if discover_active_lineage(root, lineage_id) != source:
+            raise RuntimeError("Lineage moved while acquiring lock")
+        manifest = read_json(source / "manifest.json")
+        if (manifest.get("lineage_id") != lineage_id or manifest.get("topology") != topology
+                or manifest.get("status") != "ACTIVE"):
+            raise ValueError("Expected matching ACTIVE lineage manifest")
+        assert_child_exited(source)
+        _assert_not_running(source)
+        yield source, manifest
+
+
 def archive_lineage(*, repo_root: str | Path, lineage_id: str) -> Path:
     root = Path(repo_root).resolve()
-    lineage_root = discover_active_lineage(root, lineage_id)
-    _assert_not_running(lineage_root)
-    manifest = read_json(lineage_root / "manifest.json")
-    if manifest.get("status") != "ACTIVE":
-        raise ValueError(f"Only ACTIVE lineage may be archived: {manifest.get('status')}")
-    topology = str(manifest["topology"])
-    target = root / "runs" / topology / "archive" / lineage_id
-    if target.resolve() != target:
-        raise ValueError("Unsafe archive path")
-    if target.exists():
-        raise FileExistsError(f"Archive target already exists: {target}")
-    target.parent.mkdir(parents=True, exist_ok=True)
-    os.rename(lineage_root, target)
-    manifest["status"] = "ARCHIVED"
-    manifest["archived_at"] = datetime.now(timezone.utc).isoformat()
-    atomic_write_json(target / "manifest.json", manifest)
-    return target
+    with _exclusive(root, lineage_id) as (lineage_root, manifest):
+        topology = str(manifest["topology"])
+        target = root / "runs" / topology / "archive" / lineage_id
+        if target.resolve() != target:
+            raise ValueError("Unsafe archive path")
+        if target.exists():
+            raise FileExistsError(f"Archive target already exists: {target}")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        os.rename(lineage_root, target)
+        manifest["status"] = "ARCHIVED"
+        manifest["archived_at"] = datetime.now(timezone.utc).isoformat()
+        try:
+            atomic_write_json(target / "manifest.json", manifest, strict=True)
+        except BaseException:
+            if read_json(target / "manifest.json").get("status") == "ACTIVE":
+                os.rename(target, lineage_root)
+            raise
+        return target
 
 
 def _external_references(
@@ -129,18 +135,23 @@ def _external_references(
         return findings
     catalog = lineage_root / "runtime/artifact-catalog.json"
     if catalog.is_file():
-        for entry in read_json(catalog)["entries"].values():
-            needles.add(entry["sha256"])
+        from .artifact_catalog import ArtifactCatalog
+        for path, entry in ArtifactCatalog.load(catalog, root=lineage_root).entries.items():
+            if path.startswith(("replay/", "checkpoints/")):
+                needles.add(entry["sha256"])
     for path in runs_root.rglob("*"):
-        if path.is_symlink() and lineage_root in path.resolve().parents and lineage_root not in path.parents:
+        if lineage_root in path.parents:
+            continue
+        if path.is_symlink() and path.resolve().is_relative_to(lineage_root):
             findings.append(str(path.relative_to(repo_root)))
         if path.suffix not in {".json", ".jsonl"} or not path.is_file():
             continue
-        try:
-            path.resolve().relative_to(lineage_root.resolve())
+        # The writer's registration describes its own outputs. Other jobs
+        # and retained evaluations still count, even after their owner moved.
+        parts = path.relative_to(runs_root).parts
+        if (len(parts) >= 5 and parts[1] == "orchestration" and parts[2] in {"workflows", "jobs"}
+                and parts[3] == lineage_id):
             continue
-        except ValueError:
-            pass
         try:
             text = path.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError) as exc:
@@ -150,7 +161,6 @@ def _external_references(
     return sorted(set(findings))
 
 
-@_exclusive
 def discard_lineage(
     *,
     repo_root: str | Path,
@@ -165,48 +175,46 @@ def discard_lineage(
         raise ValueError("Discard requires an explicit non-empty reason")
     if not useful_result:
         raise ValueError("Discard requires an explicit useful-result statement (use 'none' if applicable)")
-    lineage_root = discover_active_lineage(root, lineage_id)
-    _assert_not_running(lineage_root)
-    manifest = read_json(lineage_root / "manifest.json")
-    checkpoint_hashes = manifest.get("checkpoint_hashes")
-    if not isinstance(checkpoint_hashes, Mapping):
-        raise ValueError("Lineage manifest checkpoint_hashes is malformed")
-    references = _external_references(
-        root, lineage_root, lineage_id, checkpoint_hashes
-    )
-    if references:
-        raise RuntimeError(
-            "Discard refused because retained artifacts reference this lineage/checkpoints: "
-            + ", ".join(references[:20])
+    with _exclusive(root, lineage_id) as (lineage_root, manifest):
+        checkpoint_hashes = manifest.get("checkpoint_hashes")
+        if not isinstance(checkpoint_hashes, Mapping):
+            raise ValueError("Lineage manifest checkpoint_hashes is malformed")
+        references = _external_references(
+            root, lineage_root, lineage_id, checkpoint_hashes
         )
+        if references:
+            raise RuntimeError(
+                "Discard refused because retained artifacts reference this lineage/checkpoints: "
+                + ", ".join(references[:20])
+            )
 
-    now = datetime.now(timezone.utc)
-    record_dir = root / "docs" / "experiments" / "discarded"
-    record = record_dir / f"{now.strftime('%Y%m%d')}-{lineage_id}.md"
-    if record.exists():
-        raise FileExistsError(f"Discard record already exists: {record}")
-    manifest["status"] = "DISCARDED"
-    manifest["discarded_at"] = now.isoformat()
-    manifest["discard_reason"] = reason
-    text = "\n".join(
-        [
-            f"# Discarded training lineage `{lineage_id}`",
-            "",
-            f"Run: `{lineage_id}`",
-            "Status: DISCARDED",
-            f"Date: {now.date().isoformat()}",
-            f"Reason: {reason}",
-            f"Useful result: {useful_result}",
-            f"PR / commit: `{_git_sha(root)}`",
-            f"Topology: `{manifest.get('topology')}`",
-            f"Config fingerprint: `{manifest.get('config_fingerprint')}`",
-            "",
-        ]
-    )
-    atomic_write_text(record, text)
-    atomic_write_json(lineage_root / "manifest.json", manifest, strict=True)
-    shutil.rmtree(lineage_root)
-    return record
+        now = datetime.now(timezone.utc)
+        record_dir = root / "docs" / "experiments" / "discarded"
+        record = record_dir / f"{now.strftime('%Y%m%d')}-{lineage_id}.md"
+        if record.exists():
+            raise FileExistsError(f"Discard record already exists: {record}")
+        manifest["status"] = "DISCARDED"
+        manifest["discarded_at"] = now.isoformat()
+        manifest["discard_reason"] = reason
+        text = "\n".join(
+            [
+                f"# Discarded training lineage `{lineage_id}`",
+                "",
+                f"Run: `{lineage_id}`",
+                "Status: DISCARDED",
+                f"Date: {now.date().isoformat()}",
+                f"Reason: {reason}",
+                f"Useful result: {useful_result}",
+                f"PR / commit: `{_git_sha(root)}`",
+                f"Topology: `{manifest.get('topology')}`",
+                f"Config fingerprint: `{manifest.get('config_fingerprint')}`",
+                "",
+            ]
+        )
+        atomic_write_text(record, text, strict=True)
+        atomic_write_json(lineage_root / "manifest.json", manifest, strict=True)
+        shutil.rmtree(lineage_root)
+        return record
 
 
 __all__ = ["archive_lineage", "discard_lineage"]
