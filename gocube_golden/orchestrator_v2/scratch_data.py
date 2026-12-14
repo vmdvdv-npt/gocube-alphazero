@@ -8,7 +8,8 @@ import torch
 
 from ..process_supervision import atomic_write_json
 from ..provenance import sha256_fingerprint
-from ..torus9_five_channel_training import OrdinaryReplayWindow, read_replay_shard, validate_game
+from ..torus9_five_channel_training import read_replay_shard, validate_game
+from ..board_spec import TORUS9
 from .scratch_job import check_contract, owned, source_record
 
 
@@ -34,7 +35,7 @@ def membership(ids, split):
     return {"train": ordered[:train], "validation": ordered[train:end], "test": ordered[end:]}
 
 
-def registered_shards(plan, resolver):
+def registered_shards(plan, resolver, *, paths=None):
     seen = set()
     sources = plan["sources"]
     for source in sources:
@@ -47,7 +48,10 @@ def registered_shards(plan, resolver):
             if sha in seen:
                 continue
             seen.add(sha)
-            raw = read_replay_shard(owned(owner, shard["path"]), sha)
+            path = owned(owner, shard["path"])
+            if paths is not None:
+                paths[sha] = path
+            raw = read_replay_shard(path, sha)
             check_contract(raw)
             if raw["generation"] != ref["generation"]:
                 raise ValueError("historical generation or scoring mismatch")
@@ -65,34 +69,42 @@ def checked_id(game, raw, source):
 
 
 def prepare(plan, resolver, root, mark):
-    games, origins = {}, {}
+    from .replay_sources import IndexedWindow, ShardReader
+    reader = ShardReader()
+    paths, origins = {}, {}
     excluded = duplicates = 0
     sources = plan["sources"]
     count = sum(len(s["shards"]) for s in sources)
-    for done, (source, sha, raw) in enumerate(registered_shards(plan, resolver), 1):
+    for done, (source, sha, raw) in enumerate(registered_shards(plan, resolver, paths=paths), 1):
         for index, game in enumerate(raw["games"]):
             if game.get("technical_termination") or game.get("technical"):
                 excluded += 1
                 continue
             key = checked_id(game, raw, source)
-            if key in games:
-                previous = games[key]
+            if key in origins:
+                old_sha, offset, _ = origins[key]
+                previous = reader.open(paths[old_sha], old_sha)["games"][offset]
                 if (game["actor_artifact"] != previous["actor_artifact"]
                         or any(not torch.equal(game[k], previous[k]) for k in
                                ("observation", "pi", "z", "ownership", "score", "legal", "visits"))):
                     raise ValueError("conflicting duplicate game")
                 duplicates += 1
                 continue
-            games[key] = game
             origins[key] = [sha, index, len(game["score"])]
         mark("preparation", done, count)
     split = plan["offline_scratch"]["split"]
-    groups = membership(games, split)
-    windows = {k: OrdinaryReplayWindow.from_games(games[i] for i in ids) for k, ids in groups.items()}
+    groups = membership(origins, split)
+
+    def address(key):
+        sha, offset, length = origins[key]
+        return paths[sha], sha, offset, key, length
+
+    windows = {k: IndexedWindow.build(reader, [address(i) for i in ids], TORUS9, TORUS9.target_fingerprint())
+               for k, ids in groups.items()}
     dataset_sha = sha256_fingerprint({"sources": sources, "games": origins})
     partition = {"dataset_fingerprint": dataset_sha, "split": split, "membership": groups}
     summary = {"dataset_fingerprint": dataset_sha, "split_fingerprint": sha256_fingerprint(partition),
-               "games": len(games), "positions": sum(w.positions for w in windows.values()),
+               "games": len(origins), "positions": sum(w.positions for w in windows.values()),
                "split_counts": {k: {"games": len(w), "positions": w.positions} for k, w in windows.items()},
                "technical_excluded": excluded, "duplicates": duplicates,
                "missing_generations": plan["missing_generations"]}

@@ -1011,6 +1011,20 @@ def run_generation(resolved):
             # Both arms measure the same historical surprises; uniform draws stay intact.
             trainer.sampling_telemetry = SamplingTelemetry(games, evidence, cache_ref, spec['weight'], trainer.replay_sampling['mode'])
         updates = int(cfg.training['optimizer_steps_per_iteration'])
+        sources = cfg.to_dict()["extensions"].get("replay_sources")
+        panels = {}
+        if sources:
+            from .orchestrator_v2 import replay_sources
+            if trainer.model.architecture_id != MLV_ARCHITECTURE_ID or offline or budget:
+                raise ValueError("Independent replay requires online V5")
+            panels = replay_sources.load_sources(sources, root.parents[2], games, validation,
+                                                 cache=root / "runtime/replay-index", mark=mark)
+            source_schedule = replay_sources.schedule(sources, updates, mix)
+            panel_metrics = {
+                name: {"baseline_validation": trainer.evaluate(held, board=view),
+                       "training_games": len(window), "validation_games": len(held),
+                       "positions": window.positions, "contract": window[0]["contract"]}
+                for name, (view, window, held) in panels.items()}
         metrics = []
         start_update = 0
         evaluations = {}
@@ -1078,7 +1092,16 @@ def run_generation(resolved):
                 }, stream))
                 raise GenerationPaused({"stage": "training", "completed_games": games_count,
                                         "saved_games": 0, "updates": i, "snapshot": snapshot.reference()})
-            if mix:
+            if sources:
+                name, key = source_schedule[i]
+                if name == "online":
+                    view, window = (mix.board(key), windows[key]) if mix else (board, games)
+                else:
+                    view, window, _ = panels[name]
+                    window = window.for_update(trainer.seed, trainer.update + 1)
+                metrics.append({**trainer.step(window, board=view), "source": name,
+                                "board_size": key or str(view.width), "komi": view.komi})
+            elif mix:
                 key = schedule[i]
                 metrics.append({**trainer.step(windows[key], board=mix.board(key)), "board_size": key})
             else:
@@ -1141,6 +1164,14 @@ def run_generation(resolved):
             performance['replay_budget'] = {'evaluations': evaluations, 'snapshots': budget['snapshots'],
                 'resumed_at_update': start_update, 'updates_this_attempt': updates-start_update,
                 'timing_note': 'This attempt includes snapshot evaluation/save; not isolated optimizer time.'}
+        if sources:
+            for name, (view, _, held) in panels.items():
+                scores = trainer.evaluate(held, board=view)
+                if not all(math.isfinite(v) for v in scores.values()):
+                    raise FloatingPointError("Nonfinite source validation")
+                panel_metrics[name]["validation"] = scores
+            performance["replay_sources"] = {"datasets": panel_metrics,
+                                             "updates": replay_sources.quotas(sources, updates)}
         performance['mean_losses'] = mean_losses
         performance['mean_total_loss'] = sum(mean_losses.values())
         atomic_write_json(training_path, {'updates': metrics,'baseline_validation': baseline,'validation': result_validation, 'performance': performance})
@@ -1154,7 +1185,7 @@ def run_generation(resolved):
         if mix:
             targets = mix.targets
             summary['boards'] = {key: {
-                'fresh': fresh_stats[key], 'updates': mix.updates[key],
+                'fresh': fresh_stats[key], 'updates': sum(row['board_size'] == key and row.get('source', 'online') == 'online' for row in metrics),
                 'replay_positions': window.positions, 'replay_games': len(window),
                 'validation_games': sum(g['contract'] == targets[key] for g in validation),
                 'baseline_validation': baseline_boards[key], 'validation': validation_boards[key],

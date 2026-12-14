@@ -1,0 +1,323 @@
+"""Pinned independent replay panels for the ordinary V5 learner."""
+from dataclasses import replace
+from bisect import bisect_right
+from functools import cached_property, lru_cache
+from itertools import accumulate, groupby
+import random
+import hashlib
+import json
+from pathlib import Path
+import re
+
+import torch
+
+from .. import golden2, multi_value
+from ..artifact_catalog import ArtifactCatalog, sha256_file
+from ..torus9_adaptation import validate_game
+from ..torus9_five_channel_training import OrdinaryReplayWindow
+from ..process_supervision import atomic_write_json
+from ..provenance import sha256_fingerprint
+from .board_mix import BOARDS, BoardMix, allocate
+
+
+def condition(source):
+    board = replace(BOARDS[str(source["board_size"])], komi=source["komi"])
+    multi_value.check_condition(board.width, board.komi)
+    referee = golden2.referee_contract(board.komi) if source["target"] == "golden-2" else None
+    return board, board.target_fingerprint(referee)
+
+
+def quotas(spec, updates):
+    weights = {"online": spec["online"]} if spec["online"] else {}
+    for source in spec["datasets"]:
+        if source["id"] == "online" or source["id"] in weights:
+            raise ValueError("Duplicate replay source")
+        weights[source["id"]] = source["weight"]
+    return allocate(weights, updates, 1, tie_break=str)
+
+
+def normalize(raw, updates, *, offline=False):
+    from .operator_job import _object, _integer, _name, _board_size
+    spec = _object(raw, {"online", "datasets"}, "replay_sources")
+    if offline:
+        if _integer(spec.setdefault("online", 0), "online weight", minimum=0) != 0:
+            raise ValueError("offline_scratch requires online=0")
+    else:
+        _integer(spec.get("online"), "online weight")
+    if not isinstance(spec.get("datasets"), list) or not spec["datasets"]:
+        raise ValueError("Expected independent replay datasets")
+    seen = set()
+    for source in spec["datasets"]:
+        keys = {"id", "weight", "topology", "lineage_id", "board_size", "komi", "target", "shards"}
+        if set(_object(source, keys, "dataset")) != keys:
+            raise ValueError("Incomplete replay source")
+        _name(source["id"], "dataset id")
+        _name(source["lineage_id"], "dataset owner")
+        _integer(source["weight"], "dataset weight")
+        _board_size(source["board_size"])
+        if (source["topology"] not in {b.name for b in BOARDS.values()}
+                or source["target"] not in ("historical", "golden-2")
+                or type(source["komi"]) not in (int, float)
+                or (source["target"] == "historical" and source["komi"] != 1.5)):
+            raise ValueError("Unsupported replay contract")
+        condition(source)
+        if not isinstance(source["shards"], list) or not source["shards"]:
+            raise ValueError("Empty replay source")
+        for shard in source["shards"]:
+            _object(shard, {"path", "sha256"}, "replay shard")
+            if not isinstance(shard.get("path"), str):
+                raise ValueError("Invalid replay path")
+            path = Path(shard.get("path", ""))
+            sha = shard.get("sha256")
+            if (path.is_absolute() or ".." in path.parts or path.suffix != ".pt"
+                    or not re.fullmatch(r"sha256:[a-f0-9]{64}", str(sha)) or sha in seen):
+                raise ValueError("Invalid or duplicate replay shard")
+            seen.add(sha)
+    if updates is not None:
+        quotas(spec, updates)
+    return spec
+
+
+def references(runs, source):
+    base = Path(runs).resolve() / source["topology"]
+    owners = [(base / folder / source["lineage_id"], status)
+              for folder, status in (("active", "ACTIVE"), ("archive", "ARCHIVED"))
+              if (base / folder / source["lineage_id"]).is_dir()]
+    if len(owners) != 1:
+        raise ValueError("Missing or ambiguous replay owner")
+    root, status = owners[0]
+    manifest = json.loads((root / "manifest.json").read_text())
+    if (root.resolve() != root or manifest.get("status") != status
+            or any(source[k] != manifest.get(k) for k in ("lineage_id", "topology"))):
+        raise ValueError("Replay manifest mismatch")
+    catalog_path = root / "runtime/artifact-catalog.json"
+    catalog = ArtifactCatalog.load(catalog_path, root=root) if catalog_path.exists() else None
+    for shard in source["shards"]:
+        path = root / shard["path"]
+        if path.resolve() != path or not path.is_file():
+            raise ValueError("Missing or unsafe replay shard")
+        if catalog and (catalog.payload["lineage_id"] != source["lineage_id"]
+                        or catalog.identity(shard["path"])["sha256"] != shard["sha256"]):
+            raise ValueError("Replay catalog mismatch")
+        yield path, shard["sha256"]
+
+
+class ShardReader:
+    """Shared by all panels. Keep only two decoded shard dictionaries."""
+    def __init__(self):
+        self.verified = {}
+        self.open = lru_cache(maxsize=2)(self._open)
+
+    def _open(self, path, sha):
+        stat = path.stat()
+        stamp = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+        if self.verified.get((path, sha)) != stamp:
+            if sha256_file(path) != sha:
+                raise ValueError("Replay SHA mismatch")
+            self.verified[path, sha] = stamp
+        return torch.load(path, map_location="cpu", weights_only=True, mmap=True)
+
+
+class IndexedGames:
+    def __init__(self, reader, rows, board, contract):
+        self.reader, self.rows = reader, rows
+        self.board, self.contract = board, contract
+
+    def __len__(self):
+        return len(self.rows)
+
+    def __getitem__(self, index):
+        path, sha, offset, key, positions = self.rows[index]
+        game = self.reader.open(path, sha)["games"][offset]
+        if (game["game_id"] != key or len(game["score"]) != positions
+                or game["contract"] != self.contract or game.get("komi", 1.5) != self.board.komi):
+            raise ValueError("Indexed replay game identity drift")
+        return game
+
+
+class IndexedWindow(OrdinaryReplayWindow):
+    """The ordinary position sampler can address games without a tensor scan."""
+    @property
+    def contracts(self):
+        return frozenset([self.games.contract])
+
+    @property
+    def explicit_komi(self):
+        return frozenset([self.games.board.komi])
+
+    @property
+    def strata(self):
+        return ()
+
+    @cached_property
+    def shard_ranges(self):
+        ranges, ends = [], []
+        start = 0
+        for _, group in groupby(self.games.rows, key=lambda row: row[1]):
+            end = start + sum(1 for _ in group)
+            ranges.append((start, end))
+            ends.append(self.cumulative[end - 1])
+            start = end
+        return ranges, ends
+
+    def for_update(self, seed, update):
+        # Probability of a shard is proportional to its eligible positions.
+        # The ordinary sampler then draws uniformly inside that shard.
+        ranges, ends = self.shard_ranges
+        rng = random.Random(f"replay-shard-v1/{seed}/{update}")
+        start, end = ranges[bisect_right(ends, rng.randrange(self.positions))]
+        return OrdinaryReplayWindow.from_games(self[i] for i in range(start, end))
+
+    @classmethod
+    def build(cls, reader, rows, board, contract):
+        cumulative = tuple(accumulate(row[-1] for row in rows))
+        return cls(IndexedGames(reader, rows, board, contract), cumulative, cumulative[-1])
+
+
+def _trajectory(game):
+    return hashlib.sha256(game["observation"].contiguous().numpy().tobytes()).hexdigest()
+
+
+def _index(reader, path, sha, board, contract, cache):
+    # A generation child can reuse verified offsets without decoding every tensor.
+    # The first actual access in each worker still verifies the shard SHA.
+    token = sha256_fingerprint(["v5-index-v1", sha, contract])
+    if cache is not None:
+        index = cache / (token.split(":")[1] + ".json")
+        if index.is_file():
+            saved = json.loads(index.read_text())
+            if saved["digest"] != sha256_fingerprint([token, saved["rows"]]):
+                raise ValueError("Replay index integrity mismatch")
+            return saved["rows"]
+    raw = reader.open(path, sha)
+    if "metadata" in raw and "detail" in raw:
+        meta = raw["metadata"]
+        if meta["batch_komi"] != board.komi or meta["board_size"] != board.width:
+            raise ValueError("Collection condition mismatch")
+        actor = (meta.get("external_player") or {}).get("weights", {}).get("sha256")
+    else:
+        if raw["contract"] != contract or raw.get("komi", board.komi) != board.komi:
+            raise ValueError("Replay source contract mismatch")
+        actor = raw["actor_hash"]
+    rows = []
+    for offset, game in enumerate(raw["games"]):
+        if game.get("technical_termination") or game.get("technical"):
+            continue
+        validate_game(game, board=board, contract=contract)
+        if actor and game["actor_hash"] != actor:
+            raise ValueError("Replay source actor mismatch")
+        rows.append([offset, game["game_id"], len(game["score"]), game.get("split"), _trajectory(game)])
+    if cache is not None:
+        atomic_write_json(index, {"rows": rows, "digest": sha256_fingerprint([token, rows])}, strict=True)
+    return rows
+
+
+def _partition(rows, split):
+    from .scratch_data import membership
+    groups = {"train": [], "validation": []}
+    if split:
+        groups["test"] = []
+    unsplit = []
+    for row, label in rows:
+        if label is None:
+            unsplit.append(row)
+        elif label in groups:
+            groups[label].append(row)
+        elif label != "test":
+            raise ValueError("Unknown replay split")
+    if split:
+        # Preserve supplied holdouts. Only unassigned games and train games
+        # can contribute to missing holdouts. Never promote validation/test.
+        if unsplit and len(unsplit) >= 3:
+            by_id = {row[3]: row for row in unsplit}
+            for key, ids in membership(by_id, split).items():
+                groups[key].extend(by_id[i] for i in ids)
+        else:
+            groups["train"].extend(unsplit)
+        for label in ("validation", "test"):
+            if not groups[label]:
+                pool = groups["train"]
+                pool.sort(key=lambda row: hashlib.sha256(f"{split['seed']}:{row[3]}".encode()).digest())
+                count = max(1, round(len(pool) * split[label]))
+                groups[label], groups["train"] = pool[:count], pool[count:]
+    elif unsplit:
+        unsplit.sort(key=lambda row: hashlib.sha256(row[3].encode()).digest())
+        held = max(1, len(unsplit) // 8)
+        groups["validation"].extend(unsplit[:held])
+        groups["train"].extend(unsplit[held:])
+    if not all(groups.values()):
+        raise ValueError("Each replay source needs nonempty disjoint splits")
+    return groups
+
+
+def load_sources(spec, runs, online, validation, *, cache=None, split=None, mark=None):
+    ids, trajectories = set(), set()
+    reader = ShardReader()
+
+    def admit(key, komi, digest):
+        if not isinstance(key, str) or not key or key in ids or (komi, digest) in trajectories:
+            raise ValueError("Duplicate replay game or train/validation overlap")
+        ids.add(key)
+        trajectories.add((komi, digest))
+
+    for window in (online, validation):
+        for game in window:
+            admit(game["game_id"], game.get("komi", 1.5), _trajectory(game))
+    panels = {}
+    total = sum(len(source["shards"]) for source in spec["datasets"])
+    done = 0
+    for source in spec["datasets"]:
+        board, contract = condition(source)
+        rows = []
+        for path, sha in references(runs, source):
+            for offset, key, length, label, digest in _index(reader, path, sha, board, contract, cache):
+                admit(key, board.komi, digest)
+                rows.append(((path, sha, offset, key, length), label))
+            done += 1
+            if mark:
+                mark("replay-index", done, total)
+        groups = _partition(rows, split)
+        panels[source["id"]] = (board, *(IndexedWindow.build(reader, sorted(group), board, contract)
+                                          for group in groups.values()))
+    return panels
+
+
+def allocation(spec, updates, mix):
+    counts = quotas(spec, updates)
+    if mix:
+        mix = replace(mix, updates=allocate(mix.updates, counts["online"], 1, tie_break=str))
+    return counts, mix
+
+
+def schedule(spec, updates, mix):
+    counts, mix = allocation(spec, updates, mix)
+    sources = BoardMix({}, counts)
+    online = iter(mix.schedule()) if mix else None
+    return [(name, next(online) if online and name == "online" else None) for name in sources.schedule()]
+
+
+def prepare_offline(plan, resolver, root, mark):
+    from .scratch_data import immutable_json
+    spec = plan["replay_sources"]
+    split = plan["offline_scratch"]["split"]
+    panels = load_sources(spec, resolver.runs_root, (), (), split=split, mark=mark,
+                          cache=root / "runtime/replay-index" if root else None)
+    names = ("train", "validation", "test")
+    groups = {name: {} for name in names}
+    counts = {}
+    for source, (_, *windows) in panels.items():
+        counts[source] = {}
+        for name, window in zip(names, windows):
+            groups[name][source] = [row[3] for row in window.games.rows]
+            counts[source][name] = {"games": len(window), "positions": window.positions}
+    totals = {name: {key: sum(c[name][key] for c in counts.values()) for key in ("games", "positions")}
+              for name in names}
+    dataset_sha = sha256_fingerprint(spec)
+    partition = {"dataset_fingerprint": dataset_sha, "split": split, "membership": groups}
+    summary = {"dataset_fingerprint": dataset_sha, "split_fingerprint": sha256_fingerprint(partition),
+               "split_counts": totals, "by_source": counts,
+               **{key: sum(c[key] for c in totals.values()) for key in ("games", "positions")}}
+    if root:
+        immutable_json(root / "dataset.json", {**summary, "sources": plan["sources"]})
+        immutable_json(root / "split.json", {**partition, "split_fingerprint": summary["split_fingerprint"]})
+    return panels, summary

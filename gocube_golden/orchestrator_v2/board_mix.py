@@ -19,11 +19,11 @@ def collection_topology(sizes):
     return BOARDS[next(iter(sizes))].name if len(sizes) == 1 else TORUS9.name
 
 
-def allocate(weights, total, minimum):
+def allocate(weights, total, minimum, *, tie_break=float):
     """Largest remainders, breaking ties by larger size or komi, independent of JSON key order."""
     denominator = sum(weights.values())
     counts = {key: total * weights[key] // denominator for key in sorted(weights)}
-    order = sorted(counts, key=lambda key: (total * weights[key] % denominator, float(key)), reverse=True)
+    order = sorted(counts, key=lambda key: (total * weights[key] % denominator, tie_break(key)), reverse=True)
     for key in order[:total - sum(counts.values())]:
         counts[key] += 1
     if min(counts.values()) < minimum:

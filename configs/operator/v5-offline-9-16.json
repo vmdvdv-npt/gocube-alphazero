@@ -1,0 +1,77 @@
+{
+  "schema": "gocube-operator-job-v1",
+  "run_id": "v5-offline-9-16",
+  "replay_sources": {
+    "online": 0,
+    "datasets": [
+      {
+        "id": "history",
+        "weight": 1,
+        "lineage_id": "past",
+        "topology": "torus9",
+        "board_size": 9,
+        "komi": 1.5,
+        "target": "historical",
+        "shards": [
+          {
+            "path": "replay/g0001-0000.pt",
+            "sha256": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          }
+        ]
+      },
+      {
+        "id": "dao16",
+        "weight": 3,
+        "lineage_id": "daoqi-collection-v2",
+        "topology": "torus9",
+        "board_size": 16,
+        "komi": 6.5,
+        "target": "golden-2",
+        "shards": [
+          {
+            "path": "replay/shard-g0001-0012-torus16-k6.5.pt",
+            "sha256": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          }
+        ]
+      }
+    ]
+  },
+  "offline_scratch": {
+    "blocks": 16,
+    "hidden": 128,
+    "initialization_seed": 2026121201,
+    "training_seed": 2026121202,
+    "split": {
+      "seed": 2026121203,
+      "train": 0.9,
+      "validation": 0.05,
+      "test": 0.05
+    },
+    "batch_size": 128,
+    "gradient_clip": 8,
+    "sampling": "uniform",
+    "adam": {
+      "beta1": 0.9,
+      "beta2": 0.999,
+      "eps": 1e-08,
+      "weight_decay": 0
+    },
+    "schedule": {
+      "rates": [
+        0.001,
+        0.0003,
+        0.0001,
+        2.5e-05
+      ],
+      "warmup": 500,
+      "patience": 4,
+      "min_steps": 5000,
+      "min_delta": 0.0001,
+      "stop_on_plateau": true
+    },
+    "max_steps": 100000,
+    "validate_every": 2000,
+    "save_every": 5000,
+    "architecture_id": "GoldenGraphNetV5-Torus-5CH-MLV"
+  }
+}

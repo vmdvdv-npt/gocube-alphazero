@@ -1,0 +1,72 @@
+"""Fixed Daoqi search through the shared Torus cooperative self-play scheduler."""
+from dataclasses import dataclass, replace
+from itertools import count
+
+import torch
+
+from tools.arena_daoqi import DaoqiAnalysis
+from ..board_spec import BoardSpec
+from ..provenance import capture_code_identity
+from ..selfplay_engine import SelfPlayEngineConfig, SharedMemorySpec, run_cooperative_selfplay
+from ..state import PASS
+from ..torus9_adaptation import BoardSearchContract
+from ..torus9_monolith import profile_id_for, search_id_for
+from ..torus9_selfplay import Torus9SelfPlayAdapter, Torus9SelfPlayWorkerContext
+
+
+@dataclass(frozen=True)
+class ExternalBoard:
+    board: BoardSpec
+
+
+def write_trace(actions, destination):
+    destination[0] = len(actions)
+    destination[1:1 + len(actions)] = torch.tensor([-1 if a == PASS else a for a in actions])
+
+
+def decode_visits(policy, unused):
+    return tuple(map(int, policy.tolist()))
+
+
+class DaoqiAdapter(Torus9SelfPlayAdapter):
+    def __init__(self, analysis, board, referee, run_id, seed):
+        player = analysis.player
+        self.analysis = analysis
+        self.requests = count()
+        watchdog = BoardSearchContract.move_limit(board)
+        contract = BoardSearchContract(board=board, contract_id=search_id_for(board), komi=board.komi,
+                                       simulations=player.options.visits, watchdog=watchdog)
+        self.worker_context = Torus9SelfPlayWorkerContext(
+            run_id=run_id, model_checkpoint_label=player.name, checkpoint_artifact_hash=player.artifact_sha256,
+            master_seed=seed, board=board, profile_fingerprint=board.target_fingerprint(referee),
+            code_identity=capture_code_identity(), contract=contract, search_backend="daoqi-analysis",
+            profile_id=profile_id_for(board), expected_model_hash=player.model_hash, referee=referee)
+        # Only trace and root counts cross the shared buffer. Terminal targets
+        # are computed by game_targets from the complete Golden-2 history.
+        self.shared_memory = SharedMemorySpec((watchdog + 1,), board.action_count, 1, write_trace, decode_visits)
+
+    def infer_shared_batch(self, rows):
+        futures = []
+        for row in rows:
+            actions = [PASS if n == -1 else int(n) for n in row[1:1 + int(row[0])].tolist()]
+            futures.append(self.analysis.submit(str(next(self.requests)), actions))
+        return torch.tensor([f.result() for f in futures]), torch.zeros(len(rows), 1)
+
+
+def play_games(player, *, board_model, log_dir, referee, run_id, seed, ids, workers, device,
+               progress, simulations, checkpoint, offset):
+    board = board_model.board
+    if player.path != checkpoint or player.options.visits != simulations:
+        raise ValueError("Daoqi collection source mismatch")
+    player = replace(player, options=replace(player.options, board_size=board.width))
+    analysis = DaoqiAnalysis(player, log_dir, komi=board.komi, targets=True)
+    try:
+        analysis.start()
+        return run_cooperative_selfplay(
+            ids, adapter=DaoqiAdapter(analysis, board, referee, run_id, seed),
+            engine_config=SelfPlayEngineConfig(workers=workers, device=device, inference_batch_cap=64,
+                inference_batch_wait_ms=1., inference_request_timeout_s=player.options.timeout_seconds + 10,
+                process_start_method="spawn", lanes_per_worker=1, active_games_per_worker=4),
+            active_games_per_worker=4, progress_callback=progress)
+    finally:
+        analysis.close()

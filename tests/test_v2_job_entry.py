@@ -23,7 +23,7 @@ def test_python_launch_and_direct_capabilities_rejected(tmp_path):
 def test_workers_reject_before_reading(tmp_path):
     from gocube_golden.orchestrator_v2 import arena_child, production_generation, learning_curve
     for worker in (arena_child.run_arena_worker, production_generation.run_generation_worker,
-                   learning_curve.run_worker):
+                   learning_curve.run_worker, frozen_collection.worker):
         with pytest.raises(RuntimeError, match="execution permit"):
             worker(tmp_path / "missing", tmp_path / "out")
     assert not list(tmp_path.iterdir())
@@ -258,7 +258,8 @@ def test_documented_sequence_validates_both_modes(monkeypatch, tmp_path):
     plan = entry.launch_operator_job(cfg, runs_root=tmp_path, check_only=True)["resolved"]
     assert [item["action"] for item in plan["workflow"]["steps"]] == [
         "wait_until", "arena", "select", "arena", "select", "frozen_collection"]
-    assert plan["execution_policy"]["experimental_gns"]
+    assert not plan["execution_policy"]["legacy_mcts"]
+    assert plan["execution_policy"]["stages"]["example-dataset"]["self_play_backend"] == "daoqi-native-v1"
     assert plan["workflow"]["steps"][-1]["config"]["lineage_topology"] == "torus16"
     cfg["sequence"][-1]["job"]["self_play"]["board_mix"] = {"13": 1, "16": 1}
     mixed = entry.launch_operator_job(cfg, runs_root=tmp_path, check_only=True)["resolved"]

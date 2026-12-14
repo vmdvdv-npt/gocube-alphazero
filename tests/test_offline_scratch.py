@@ -656,3 +656,67 @@ def test_completed_scratch_continuation(fixture):
     online = {"schema": operator_job.SCHEMA, "profile": "historical-v1", "run_id": "original-best",
               "parent": "scratch/best-validation", "self_play": {"board_mix": {"13": 1, "19": 1}}}
     assert compiled(online, resolver)["parent_checkpoint"] == parent
+
+
+def mixed_fixture(runs):
+    from gocube_golden.board_spec import BoardSpec
+    from gocube_golden.golden2 import referee_contract
+    raw = read_json(Path("configs/operator/v5-offline-9-16.json"))
+    raw["run_id"] = "smoke"
+    raw["offline_scratch"].update(batch_size=2, blocks=2, hidden=12, max_steps=4,
+        validate_every=2, save_every=2, schedule={"rates": [.001], "warmup": 0})
+    for source in raw["replay_sources"]["datasets"]:
+        size, komi = source["board_size"], source["komi"]
+        board = BoardSpec(size, size, komi)
+        target = board.target_fingerprint(referee_contract(komi) if size == 16 else None)
+        owner = runs / source["topology"] / "archive" / source["lineage_id"]
+        atomic_write_json(owner / "manifest.json", dict(lineage_id=owner.name,
+                          topology=source["topology"], status="ARCHIVED"))
+        source["shards"] = []
+        for index in range(4):
+            obs = torch.zeros(1, *board.observation_shape)
+            obs[:, 2] = obs[:, 4] = 1.
+            obs[0, 0, index] = 1.
+            obs[0, 4, index] = 0.
+            legal = torch.ones(1, board.action_count, dtype=torch.bool)
+            legal[0, index] = False
+            game = dict(game_id=f"{size}-{index}", observation=obs, actor_hash="fixture",
+                contract=target, komi=komi, legal=legal, visits=legal.long(), pi=legal.float()/board.point_count,
+                score=torch.tensor([-komi/board.score_scale]), z=torch.tensor([[0., 0., 1.]]),
+                ownership=torch.full((1, board.point_count), 2, dtype=torch.long))
+            path = owner / "replay" / f"{index}.pt"
+            save_torch(path, dict(games=[game], contract=target, actor_hash="fixture"))
+            source["shards"].append(dict(path=f"replay/{path.name}", sha256=file_sha256(path)))
+    return raw
+
+
+def test_offline_sources_resume_and_stream(tmp_path, monkeypatch):
+    from gocube_golden.orchestrator_v2.replay_sources import prepare_offline
+    torch.set_num_threads(1)
+    raw = mixed_fixture(tmp_path)
+    resolver = ArtifactResolver(tmp_path)
+    plan = compiled(raw, resolver)
+    assert plan["replay_sources"]["online"] == 0
+    sink = RecordingEventSink()
+    decisions = iter([None, "PAUSED"])
+    root, paused = cpu(plan, resolver, sink, lambda: next(decisions))
+    assert paused["step"] == 1 and paused["state"] == "PAUSED"
+    with monkeypatch.context() as patch:
+        patch.setattr(torch, "load", lambda *a, **kw: pytest.fail("cached index must not load tensors"))
+        panels, _ = prepare_offline(plan, resolver, root, None)
+    reader = panels["history"][1].games.reader
+    for _, train_window, validation, test in panels.values():
+        assert len(train_window) == 2 and len(validation) == len(test) == 1
+        assert len({game["game_id"] for w in (train_window, validation, test) for game in w}) == 4
+    assert reader.open.cache_info().currsize == 2
+    _, result = cpu(plan, resolver, sink)
+    assert result["state"] == "COMPLETED" and result["source_updates"] == {"history": 1, "dao16": 3}
+    assert set(result["test"]["by_source"]) == {"history", "dao16"}
+    assert all(set(v["by_source"]) == {"history", "dao16"} for v in result["validation"])
+    assert not list((root / "replay").glob("*.pt"))
+    assert not list((root / "selfplay").glob("*"))
+    saved = torch.load(root / "checkpoints/S4.pt", weights_only=True)
+    assert all(state["step"] == 4 for state in saved["optimizer_state_dict"]["state"].values())
+    raw["replay_sources"]["online"] = 1
+    with pytest.raises(ValueError, match="online=0"):
+        operator_job.parse_job(raw)

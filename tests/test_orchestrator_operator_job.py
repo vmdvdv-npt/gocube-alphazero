@@ -597,8 +597,8 @@ def test_golden2_propagates_to_periodic_and_final_arena(parent):
     assert cfg.compatibility["target_fingerprint"] == TORUS9.target_fingerprint(referee)
     profile = train["config"]["arena_profile"]
     assert profile == get_topology_binding("torus9").default_arena_profile(cfg)
-    assert profile.endswith("|referee=golden-2")
-    assert final["config"]["profile"].endswith("|referee=golden-2")
+    assert profile.endswith("|referee=golden-2|backends=daoqi-native-v1,daoqi-native-v1")
+    assert final["config"]["profile"].endswith("|referee=golden-2|backends=daoqi-native-v1,daoqi-native-v1")
     raw["self_play"]["rules"] = "mixed"
     with pytest.raises(ValueError, match="self_play.referee"):
         job.parse_job(raw)

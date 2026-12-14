@@ -167,7 +167,7 @@ class Torus9ProductionLineage:
         *,
         topology: str,
         lineage_id: str,
-        parent: ResolvedCheckpointNode,
+        parent: ResolvedCheckpointNode | None,
         effective_config: object,
         experiment_id: str,
         arm_id: str,
@@ -183,7 +183,7 @@ class Torus9ProductionLineage:
             "lineage_id": lineage_id,
             "topology": topology,
             "status": "ACTIVE",
-            "parent_checkpoint": parent.ref.to_dict(),
+            "parent_checkpoint": parent.ref.to_dict() if parent else None,
             "config_fingerprint": config.fingerprint,
         }
         manifest: dict[str, object]
@@ -199,7 +199,7 @@ class Torus9ProductionLineage:
                 "lineage_id": lineage_id,
                 "topology": topology,
                 "status": "ACTIVE",
-                "parent_checkpoint": parent.ref.to_dict(),
+                "parent_checkpoint": parent.ref.to_dict() if parent else None,
                 "git_commit": code.git_commit_sha,
                 "lineage_initial_git_commit": code.git_commit_sha,
                 "current_git_tree": code.git_tree_sha,

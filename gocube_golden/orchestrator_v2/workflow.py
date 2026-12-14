@@ -651,27 +651,40 @@ class WorkflowRunner:
                         owners.add(arm.get("lineage_id"))
         descriptors = []
         with ExitStack() as locks:
-            def acquire(path):
+            def acquire(path, mode=fcntl.LOCK_EX):
                 handle = locks.enter_context(path.open("a+"))
                 descriptors.append(handle.fileno())
                 try:
-                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(handle, mode | fcntl.LOCK_NB)
                 except BlockingIOError as exc:
                     raise WorkflowError(f"{path.name} is already managed by another coordinator") from exc
 
             acquire(self.lock_path)
-            if owners - {None}:
-                directory = self.root.parent / ".lineage-locks"
-                directory.mkdir(exist_ok=True)
+            def inputs(value):
+                if isinstance(value, Mapping):
+                    if isinstance(value.get("lineage_id"), str):
+                        yield value["lineage_id"]
+                    for child in value.values():
+                        yield from inputs(child)
+                elif isinstance(value, (list, tuple)):
+                    for child in value:
+                        yield from inputs(child)
+
+            readers = set(inputs(self.spec.to_dict())) - owners
+            if readers or owners - {None}:
+                from ..run_lifecycle import assert_child_exited, lineage_lock_path
+                for name in sorted(readers):
+                    acquire(lineage_lock_path(self.root.parent, _component(name, "lineage")), fcntl.LOCK_SH)
                 for name in sorted(owners - {None}):
-                    acquire(directory / (_component(name, "lineage") + ".lock"))
+                    acquire(lineage_lock_path(self.root.parent, _component(name, "lineage")))
                     # Older workers did not inherit the lineage lock.
-                    active = self.root.parents[2] / "active" / name / "runtime/active-child.json"
-                    if active.is_file():
-                        from ..process_supervision import process_group_exists
-                        group = json.loads(active.read_text())["process_group"]
-                        if type(group) is not int or group <= 1 or process_group_exists(group):
-                            raise WorkflowError(f"{name} has an unresolved supervised child")
+                    topology = next((s.config.get("lineage_topology") for s in self.spec.steps
+                                     if s.action == "frozen_collection" and s.config["run_id"] == name), None)
+                    owner = self.root.parents[2].parent / (topology or self.spec.topology) / "active" / name
+                    try:
+                        assert_child_exited(owner)
+                    except RuntimeError as exc:
+                        raise WorkflowError(str(exc)) from exc
             token = _writer_fds.set(tuple(descriptors))
             locks.callback(_writer_fds.reset, token)
             with WorkflowControllerLease(self.root, self.spec.workflow_id) if controller else nullcontext():

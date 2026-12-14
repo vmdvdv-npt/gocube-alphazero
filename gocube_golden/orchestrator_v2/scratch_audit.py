@@ -30,6 +30,9 @@ def audit_dataset(payload, resolver):
     if "offline_scratch" not in job:
         raise ValueError("dataset-audit requires offline_scratch")
     plan = compile_scratch(job, resolver)
+    if "replay_sources" in plan:
+        from .replay_sources import prepare_offline
+        return {**prepare_offline(plan, resolver, None, None)[1], "invalid_games": 0, "errors": []}
     origins, digests, generations = {}, {}, {}
     winners, visits, scores, entropy = Counter(), Counter(), Counter(), Counter()
     excluded, errors = Counter(), []

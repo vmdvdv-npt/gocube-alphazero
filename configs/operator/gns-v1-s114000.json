@@ -1,6 +1,7 @@
 {
   "schema": "gocube-operator-job-v1",
   "run_id": "gns-v1-s114000-ab-20261213-golden2",
+  "allow_legacy_mcts": true,
   "override_reason": "Compare experimental GNS v1 with the Python MCTS baseline at equal simulations on S114000",
   "topology": "torus9",
   "arenas": [

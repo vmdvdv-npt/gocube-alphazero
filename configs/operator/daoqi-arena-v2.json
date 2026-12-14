@@ -1,0 +1,21 @@
+{
+  "schema": "gocube-operator-job-v1",
+  "run_id": "daoqi-arena-v2",
+  "arenas": [
+    {
+      "id": "paired",
+      "candidate": "example/M1",
+      "board_size": 16,
+      "komi": 4.5,
+      "external_player": {
+        "engine": "daoqi",
+        "installation": "/opt/external/daoqi",
+        "visits": 64,
+        "capacity": 8,
+        "analysis_workers": 8
+      },
+      "games": 16,
+      "mcts_simulations": 64
+    }
+  ]
+}

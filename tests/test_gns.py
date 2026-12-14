@@ -225,7 +225,7 @@ def test_registered_match_templates_use_the_common_golden2_pipeline(name, monkey
     node = _node("synthetic", "S1", 1, "a")
     monkeypatch.setattr(operator_job, "resolve_checkpoint", lambda *args, **kwargs: node)
     plan = operator_job.compile_job(raw, runs_root=tmp_path, execution_commit="a" * 40)
-    assert plan["execution_policy"]["experimental_gns"]
+    assert plan["execution_policy"]["legacy_mcts"]
     assert len(plan["workflow"]["steps"]) == len(raw["arenas"])
     for step, item in zip(plan["workflow"]["steps"], raw["arenas"]):
         assert step["action"] == "arena"
@@ -237,6 +237,7 @@ def test_registered_match_templates_use_the_common_golden2_pipeline(name, monkey
     del raw["override_reason"]
     with pytest.raises(ValueError, match="override_reason"):
         operator_job.compile_job(raw, runs_root=tmp_path)
+    del raw["allow_legacy_mcts"]
     raw["arenas"][0]["referee"] = "golden"
     with pytest.raises(ValueError, match="GOLDEN"):
         parse_job(raw)

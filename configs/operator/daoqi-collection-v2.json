@@ -1,0 +1,32 @@
+{
+  "schema": "gocube-operator-job-v1",
+  "run_id": "daoqi-collection-v2",
+  "self_play": {
+    "generate_only": true,
+    "external_player": {
+      "engine": "daoqi",
+      "installation": "/opt/external/daoqi",
+      "visits": 64,
+      "capacity": 8,
+      "analysis_workers": 8
+    },
+    "board_mix": {
+      "9": 1,
+      "13": 1,
+      "16": 1,
+      "19": 1
+    },
+    "komi_mix": {
+      "1.5": 1,
+      "6.5": 1
+    }
+  },
+  "training": {
+    "iterations": 1,
+    "games_per_iteration": 32,
+    "mcts_simulations": 64
+  },
+  "execution": {
+    "workers": 2
+  }
+}

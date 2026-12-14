@@ -17,7 +17,8 @@ JSON и передаёт исполнение существующим continuou
 оставляет обе исходные модели в Torus9. Размер периодической Arena задаёт
 `arena.board_size`. На больших досках по умолчанию используется Golden-2, коми 1,5.
 
-Старый Golden запрещён. MCTS и Golden-2 применяются по умолчанию.
+Старый Golden запрещён. GNS v1 и Golden-2 применяются по умолчанию. Для старого Python MCTS нужны явный выбор, `allow_legacy_mcts: true` и `override_reason`.
+Примеры для [Daoqi](../../configs/operator/daoqi-collection-v2.json) и [нескольких источников V5](../../configs/operator/v5-replay-sources.json) требуют подстановки путей, селекторов и SHA.
 Для другого поддерживаемого судьи согласуйте изменение и задайте `override_reason`.
 Все сравнения задаются через [arenas](ORCHESTRATOR_V2_LAUNCH_GUIDE.md#выбор-соперника-в-arenas).
 Для явного указания [Golden-2](ORCHESTRATOR_V2_LAUNCH_GUIDE.md#golden-2-в-self-play-replay-и-arena)
@@ -392,7 +393,11 @@ self-play settings. See the launch guide for the full configuration and paths.
 
 [Готовый job M250–M313](../../configs/operator/torus9-offline-scratch-8x128.json)
 использует тот же `gocube-operator-job-v1` и один шаг continuous_training.
-Допустимы только schema, run_id, topology=torus9 и объект offline_scratch.
+Допустимы schema, run_id, topology=torus9 и объект offline_scratch.
+Для [офлайн-обучения V5 на 9×9 и 16×16](../../configs/operator/v5-offline-9-16.json)
+вместо `offline_scratch.dataset` добавьте на верхнем уровне `replay_sources` с
+`online: 0` и `datasets`. Описание весов, загрузки и валидации есть в
+[руководстве](ORCHESTRATOR_V2_LAUNCH_GUIDE.md#несколько-источников-replay-для-v5).
 Не указывайте parent, self_play, training, ab_tests или внешние arenas.
 
 | Поля offline_scratch | Контракт |
@@ -432,7 +437,7 @@ min_delta (0) задаёт порог улучшения относительн�
 умолчанию действует только бюджет. Минимум для выбора модели отслеживается
 отдельно по всем validation, без порога min_delta.
 
-Preflight разрешает графы, JSON provenance, fresh manifests и размеры файлов.
+Для режима исторических диапазонов preflight разрешает графы, JSON provenance, fresh manifests и размеры файлов.
 Отсутствующий явно запрошенный источник блокирует запуск, пробелы между
 диапазонами выводятся в missing_generations. Подмена поколений отсутствует.
 Внутри supervised worker проверяются SHA и контракты Golden graph-area при

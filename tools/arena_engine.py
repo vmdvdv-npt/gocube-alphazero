@@ -1000,7 +1000,7 @@ def run_arena(
     ready: dict[int, Mapping[str, object]] = {}
     startup_deadline = time.monotonic() + 60.0
     ingress: _ArenaBrokerIngress | None = None
-    analysis = DaoqiAnalysis(external_player, output_dir / "daoqi-analysis") if external_player else None
+    analysis = DaoqiAnalysis(external_player, output_dir / "daoqi-analysis", komi=profile.komi) if external_player else None
     # Keep one CPU delivery in flight while the broker runs the next
     # forward. No CUDA work or model state crosses the thread boundary.
     delivery_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="arena-delivery")
