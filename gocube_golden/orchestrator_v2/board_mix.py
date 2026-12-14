@@ -103,7 +103,15 @@ class BoardMix:
             by_size.setdefault(board.width, {}).setdefault(board.komi, []).append(shard)
         for queues in by_size.values():
             for wave in zip_longest(*queues.values()):
-                yield [item for item in wave if item is not None]
+                ready = [item for item in wave if item is not None]
+                # Each shard owns a separate CUDA inference broker. Splitting
+                # a fixed worker pool six ways starves each broker of rows
+                # and dispatches many tiny forwards from competing threads.
+                if self.mcts_mix:
+                    for start in range(0, len(ready), 2):
+                        yield ready[start:start + 2]
+                else:
+                    yield ready
 
     @cached_property
     def budgets(self):

@@ -534,3 +534,17 @@ def test_adaptation_notification():
                                    effective_config=cfg, arena_cadence=1, arena_config=SimpleNamespace(games=2))
     assert "komi_only" in text and "Trainable parameters: 128" in text
     assert "64 × 3" in text and "128 × 1" in text and "200 sims" not in text
+
+
+def test_fixed_search_mixture_bounds_concurrent_brokers():
+    mix = BoardMix.parse(
+        {"9": 1}, 288, 384,
+        komi_mix={str(x + 0.5): 1 for x in range(1, 7)},
+        mcts_mix={"20": 6, "50": 4, "100": 2},
+    )
+    waves = list(mix.waves())
+    assert [len(wave) for wave in waves] == [2] * 9
+    assert sorted(row[0] for wave in waves for row in wave) == sorted(row[0] for row in mix.shards())
+    assert [sum(row[1] for row in wave) for wave in waves] == [48]*3 + [32]*3 + [16]*3
+    for wave in waves:
+        assert len({mix.shard_budgets[row[0]] for row in wave}) == 1

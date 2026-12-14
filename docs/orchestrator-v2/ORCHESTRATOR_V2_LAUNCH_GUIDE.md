@@ -136,6 +136,8 @@ worker на коми. Размеры досок обрабатываются п�
 и Adam, а обе выборки набираются заново. В периодической и финальной
 Arena действует скалярное `self_play.komi` либо коми родителя.
 
+For mixed komi with fixed MCTS budget mixtures, at most two inference brokers run per wave. Game counts, shard identities and MCTS budgets are unchanged.
+
 ### Адаптация коми и фиксированные бюджеты по партиям
 
 Фрагмент обычного online job для V5 с двумя коми и двумя бюджетами поиска.
@@ -1467,7 +1469,7 @@ Policy Surprise weight. This provenance does not change either sampler or Adam.
 маркера ломают contract test и блокируют новый запуск. Старые job продолжают
 исполняться на своём прежнем commit; новую инструкцию читайте вместе с этим pin.
 
-<!-- reviewed-interface-sha256: 413e179480584790ec649ab8b69ea7fcf3d8fbd82f4fb353de605e56011f1ed1 -->
+<!-- reviewed-interface-sha256: a5a72db7b86e5eab13ff92c4e7afc516f7e0dee0f8cfab4bd3774f2f009dd8c2 -->
 
 ## Архивный режим replay_budget
 
