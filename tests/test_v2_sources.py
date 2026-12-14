@@ -110,3 +110,26 @@ def test_daoqi_arena_pipeline(tmp_path, monkeypatch, size):
     assert get_profile(request.profile).referee == "golden-2"
     assert get_profile(request.profile).search_backends["candidate"] == "daoqi-native-v1"
     assert ArenaRunnerV2._identity(request).to_dict()["reference"]["kind"] == "external_player"
+
+
+def test_daoqi_generation_cycle_and_noise(tmp_path):
+    from gocube_golden.orchestrator_v2.daoqi_collection import NoisyCollectionOptions
+    from tools.arena_daoqi import DaoqiOptions
+    raw = {"schema": operator_job.SCHEMA, "run_id": "cycle-test",
+           "training": {"iterations": None, "games_per_iteration": 64, "mcts_simulations": 256},
+           "self_play": {"generate_only": True, "board_mix": {"16": 1}, "root_noise": True,
+                         "komi_cycle": [5.5, 4.5, 3.5],
+                         "external_player": {"engine": "daoqi", "installation": str(tmp_path)}}}
+    play = operator_job.parse_job(raw)["self_play"]
+    for generation, expected in enumerate([5.5, 4.5, 3.5, 5.5], 1):
+        mix = frozen_collection.generation_mix(dict(play, games_per_iteration=64), generation)
+        [(offset, games, board, _)] = list(mix.shards())
+        assert (offset, games, board.width, board.komi) == (0, 64, 16, expected)
+    options = play["external_player"]
+    assert DaoqiOptions.from_dict(options).settings(tmp_path)["rootNoiseEnabled"] == "false"
+    noisy = NoisyCollectionOptions.from_dict(options).settings(tmp_path)
+    assert noisy["rootNoiseEnabled"] == "true" and noisy["rootDirichletNoiseWeight"] == 0.25
+    for invalid in ({"komi": 5.5}, {"komi_mix": {"3.5": 1, "4.5": 1}}, {"root_noise": 1},
+                    {"komi_cycle": [5.5]}, {"komi_cycle": [5.5, 8.5]}):
+        with pytest.raises(ValueError):
+            operator_job.parse_job({**raw, "self_play": {**raw["self_play"], **invalid}})

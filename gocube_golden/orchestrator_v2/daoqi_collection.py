@@ -4,7 +4,7 @@ from itertools import count
 
 import torch
 
-from tools.arena_daoqi import DaoqiAnalysis
+from tools.arena_daoqi import DaoqiAnalysis, DaoqiOptions
 from ..board_spec import BoardSpec
 from ..provenance import capture_code_identity
 from ..selfplay_engine import SelfPlayEngineConfig, SharedMemorySpec, run_cooperative_selfplay
@@ -12,6 +12,14 @@ from ..state import PASS
 from ..torus9_adaptation import BoardSearchContract
 from ..torus9_monolith import profile_id_for, search_id_for
 from ..torus9_selfplay import Torus9SelfPlayAdapter, Torus9SelfPlayWorkerContext
+
+
+class NoisyCollectionOptions(DaoqiOptions):
+    """Use native Dirichlet exploration only for opted-in self-play."""
+
+    def settings(self, log_dir):
+        return {**super().settings(log_dir), "rootNoiseEnabled": "true",
+                "rootDirichletNoiseWeight": 0.25, "rootDirichletNoiseTotalConcentration": 10.83}
 
 
 @dataclass(frozen=True)
@@ -54,11 +62,14 @@ class DaoqiAdapter(Torus9SelfPlayAdapter):
 
 
 def play_games(player, *, board_model, log_dir, referee, run_id, seed, ids, workers, device,
-               progress, simulations, checkpoint, offset):
+               progress, simulations, checkpoint, offset, root_noise=False):
     board = board_model.board
     if player.path != checkpoint or player.options.visits != simulations:
         raise ValueError("Daoqi collection source mismatch")
-    player = replace(player, options=replace(player.options, board_size=board.width))
+    options = player.options
+    if root_noise:
+        options = NoisyCollectionOptions.from_dict(options.to_dict())
+    player = replace(player, options=replace(options, board_size=board.width))
     analysis = DaoqiAnalysis(player, log_dir, komi=board.komi, targets=True)
     try:
         analysis.start()

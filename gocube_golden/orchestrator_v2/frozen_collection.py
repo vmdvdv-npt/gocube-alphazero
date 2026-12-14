@@ -109,6 +109,14 @@ def _identity(root, path):
             "size_bytes": path.stat().st_size}
 
 
+def generation_mix(settings, generation):
+    cycle = settings.get("komi_cycle")
+    komi = cycle[(generation - 1) % len(cycle)] if cycle else settings["komi"]
+    return BoardMix.parse(settings["board_mix"], settings["games_per_iteration"], None,
+                          referee=golden2.referee_contract(komi), komi_mix=settings.get("komi_mix"),
+                          mcts_mix=settings.get("mcts_mix"))
+
+
 def _run(plan, source, provenance, output, sink, catalog, commit, heartbeat, boundary):
     run_id = plan["run_id"]
     owner = active_authority()
@@ -124,10 +132,6 @@ def _run(plan, source, provenance, output, sink, catalog, commit, heartbeat, bou
 
     settings = plan["self_play"]
     caps = resolve_search_mode(settings)
-
-    mix = BoardMix.parse(settings["board_mix"], settings["games_per_iteration"], None,
-                         referee=golden2.referee_contract(settings["komi"]), komi_mix=settings.get("komi_mix"),
-                         mcts_mix=settings.get("mcts_mix"))
 
     def batch(item, workers):
         offset, number, board, _ = item
@@ -204,7 +208,8 @@ def _run(plan, source, provenance, output, sink, catalog, commit, heartbeat, bou
         if external:
             from functools import partial
             from .daoqi_collection import play_games
-            engine = partial(play_games, log_dir=output / "runtime/daoqi" / batch_id)
+            engine = partial(play_games, root_noise=settings.get("root_noise", False),
+                             log_dir=output / "runtime/daoqi" / batch_id)
         result = generate_shard(engine, original, actor, play=settings, run_id=run_id,
                                 generation=generation, offset=offset, number=number, checkpoint=source, budget=budget,
                                 seed=settings["master_seed"], workers=workers, device=plan["execution"]["device"],
@@ -245,6 +250,7 @@ def _run(plan, source, provenance, output, sink, catalog, commit, heartbeat, bou
             continue
         artifacts = []
         games = 0
+        mix = generation_mix(settings, generation)
         for wave in mix.waves():
             boundary()
             if external:
