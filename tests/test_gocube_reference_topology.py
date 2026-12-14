@@ -27,3 +27,13 @@ def test_rectangular_topology_uses_row_major_indices_without_wrap():
     assert topology.neighbor_indices(0) == (1, 5)
     assert topology.neighbor_indices(4) == (3, 9)
     assert topology.neighbor_indices(14) == (13, 9)
+
+
+def test_torus16_wraps_both_axes_and_reserves_pass():
+    from alphazero.envs.gocube.core import torus_topology
+
+    topology = torus_topology(16)
+    assert topology.point_index("15,15") == 255
+    assert topology.neighbor_indices(0) == (15, 1, 240, 16)
+    assert topology.pass_action == 256
+    assert topology.action_size == 257

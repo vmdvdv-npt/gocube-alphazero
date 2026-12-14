@@ -24,6 +24,14 @@ Selection adapts getExploreSelectionValue and getFpuValueForChildrenAssumeVisite
 * At an expansion the Python adapter materializes a trusted Golden transition for the existing observation codec. The common FP32 broker supplies policy and side-to-move WDL. V5 selects direct WDL at 1.5 and score tails at alternative komi. Ownership and score utility bonuses, uncertainty weighting, graph transpositions, LCB, subtree bias and virtual loss are disabled. Independent games run in parallel through cooperative workers.
 * Self-play applies the existing Dirichlet transform to the original root policy, samples with the configured temperature and retains full visits for targets. Pause snapshots at move boundaries include the native subtree. The public online opt-in requires Golden-2. A new job defaults to golden-python.
 
+## Board sizes
+
+GNS v1 supports 9×9, 13×13, 16×16 and 19×19 tori. For a 5CH scratch
+lineage training only on 16×16, set `self_play.board_mix` to `{"16": 1}`
+and `self_play.search_backend` to `daoqi-native-v1` with Golden-2.
+Include the reason for opting into GNS in `override_reason`. Select
+`board_size: 16` separately for each Arena match.
+
 ## Evaluation
 
 Use the [operator guide](orchestrator-v2/ORCHESTRATOR_V2_LAUNCH_GUIDE.md). gns-v1-s114000.json fixes the ordered start pool by seed and content digest. The 100-game match uses its first 50 pairs and 96 lanes. All three use fresh trees, Golden graph area, 1.5 komi, and one S114000 for both roles. gns-v1-timing.json uses 8 paired starts per size at 16 simulations with reuse. Compare first moves within pairs for identical positions. Later moves measure game throughput and reuse on diverging trajectories.

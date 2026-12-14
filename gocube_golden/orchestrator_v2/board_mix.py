@@ -28,9 +28,9 @@ class BoardMix:
 
     @classmethod
     def parse(cls, weights, games, updates, *, referee=None):
-        if (not isinstance(weights, Mapping) or len(weights) < 2 or not set(weights) <= BOARDS.keys()
+        if (not isinstance(weights, Mapping) or not weights or not set(weights) <= BOARDS.keys()
                 or any(type(w) is not int or w <= 0 for w in weights.values())):
-            raise ValueError("board_mix requires positive integer weights for at least two of 9, 13, 16, 19")
+            raise ValueError("board_mix requires positive integer weights for one or more of 9, 13, 16, 19")
         return cls(allocate(weights, games, 2), allocate(weights, updates, 1), referee)
 
     def board(self, key):

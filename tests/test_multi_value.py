@@ -58,7 +58,7 @@ def test_exact_area_from_replay_and_six_labels():
             validate_game({**game, **change})
 
 
-@pytest.mark.parametrize("points", [81, 169, 361])
+@pytest.mark.parametrize("points", [81, 169, 256, 361])
 def test_endpoints_ties_normalization_and_order(points):
     logits = torch.full((3, 2 * points + 1), -1000.)
     logits[0, 0] = logits[1, -1] = logits[2, points + 4] = 0
@@ -218,7 +218,7 @@ def test_invalid_v5_metadata_and_conditions():
         with pytest.raises(ValueError, match="komi"):
             model(replace(TORUS9, komi=komi))
     with pytest.raises(ValueError, match="square"):
-        model(BoardSpec(16, 16, 1.5))
+        model(BoardSpec(17, 17, 1.5))
     net = model()
     for key in ("komi", "board_spec", "target_fingerprint"):
         metadata = model_metadata(net)
@@ -248,5 +248,5 @@ def test_v5_arena_torus16_inference_only(komi, tmp_path):
     torch.testing.assert_close(policy, p.softmax(1))
     expected = v.softmax(1) if komi == 1.5 else mv.score_wdl(area, obs[:, 2, 0])[:, -1]
     torch.testing.assert_close(wdl, expected)
-    with pytest.raises(ValueError, match="square"):
-        shared_board_model(source, board)
+    learner = shared_board_model(source, board)
+    assert all(p.requires_grad for p in learner.parameters())
