@@ -13,10 +13,10 @@ import math
 from pathlib import Path
 import re
 
-from tools.arena_daoqi import DaoqiOptions
+from tools.arena_daoqi import DaoqiOptions, DaoqiPlayer
 from tools.arena_profiles import LARGE_TORI, arena_move_limit
 
-from .. import golden2, multi_value
+from .. import gns, golden2, multi_value
 from ..artifact_graph import CheckpointNode, EffectiveConfig
 from ..artifact_resolver import ArtifactResolver
 from ..provenance import file_sha256, sha256_fingerprint
@@ -190,7 +190,7 @@ def _arena_runs(value, *, defaults):
         names.add(arena_id)
         candidate = _selector(item.get("candidate"), f"arenas[{index}].candidate")
         external = item.get("external_player")
-        referee = require_current_referee(item.get("referee", "daoqi" if external is not None else golden2.ID))
+        referee = require_current_referee(item.get("referee", golden2.ID))
         backends = item.get("search_backends")
         if "search_backends" in item:
             from .. import gns
@@ -241,12 +241,18 @@ def _arena_runs(value, *, defaults):
         )
         reuse = _tree_reuse(item.get("tree_reuse", defaults.get("tree_reuse", False)), f"arenas[{index}].tree_reuse")
         size = _board_size(item.get("board_size", defaults.get("board_size", 9)))
-        if external is not None and ("board_size" in item or "board_size" in defaults):
-            raise ValueError("External Daoqi uses external_player settings, not Arena board_size")
+        if external is not None:
+            if "board_size" in external:
+                if ("board_size" in item or "board_size" in defaults) and size != player.board_size:
+                    raise ValueError("External Daoqi board_size mismatch")
+                size = player.board_size
+            player = replace(player, board_size=size)
+            item["board_size"] = size
+            multi_value.check_condition(size, item.get("komi", 1.5))
         if size != 9 and referee != golden2.ID:
             raise ValueError("Large-board Arena requires referee=golden-2")
-        if external is not None and referee != "daoqi":
-            raise ValueError("External Daoqi comparisons require referee=daoqi")
+        if external is not None and referee not in ("daoqi", golden2.ID):
+            raise ValueError("External Daoqi comparisons require Golden-2 or Daoqi")
         if "utility" in item and (item["utility"] != "wdl" or referee not in MODES):
             raise ValueError("utility=wdl requires a chinese, japanese or mixed Arena")
         if referee not in ("golden-2", "daoqi", *MODES):
@@ -335,7 +341,7 @@ def new_parameters(value, runs_root):
                         **{k: arena[k] for k in ("tree_reuse", "board_size", "compare_to_parent", "master_seed", "execution") if k in arena},
                         **raw.get("arena", {})}
         raw["execution"] = {**{k: cfg["execution"][k] for k in EXECUTION_DEFAULTS}, **raw.get("execution", {})}
-        settings = {k: play[k] for k in ("rules", "board_mix", "komi_mix", "search_backend", "komi", "tree_reuse") if k in play}
+        settings = {k: play[k] for k in ("rules", "board_mix", "komi_mix", "komi", "tree_reuse") if k in play}
         if "search_mode" not in raw.get("self_play", {}):
             settings.update({k: play[k] for k in ("search_mode", "pcr") if k in play})
         if "selfplay_master_seed" in cfg["execution"]:
@@ -415,6 +421,11 @@ def parse_job(value):
     if isinstance(value, Mapping) and value.get("profile") == "historical-v1":
         value = dict(value)
         del value["profile"]
+    if isinstance(value, Mapping) and "allow_legacy_mcts" in value:
+        raw = dict(value)
+        if raw.pop("allow_legacy_mcts") is not True or not raw.get("override_reason"):
+            raise ValueError("allow_legacy_mcts requires true and override_reason")
+        return {**parse_job(raw), "allow_legacy_mcts": True}
     if not isinstance(value, Mapping) or "override_reason" not in value:
         return _parse_job(value)
     raw = dict(value)
@@ -426,11 +437,11 @@ def parse_job(value):
 
 def execution_policy(job):
     """Review actual scientific defaults before resolving artifacts or launching."""
-    implementation = require_mcts()
+    require_mcts()
     if "sequence" in job:
         policies = {stage["job"]["run_id"]: execution_policy(stage["job"]) for stage in job["sequence"]}
         return {"referee_default": golden2.ID, "stages": policies,
-                "experimental_gns": any(p["experimental_gns"] for p in policies.values()),
+                "legacy_mcts": any(p["legacy_mcts"] for p in policies.values()),
                 "referee_overrides": {k: p["referee_overrides"] for k, p in policies.items() if p["referee_overrides"]}}
     if "replay_budget" in job:
         raise ValueError("replay_budget requires legacy GOLDEN targets and cannot run with Golden-2")
@@ -438,27 +449,34 @@ def execution_policy(job):
     if "rules" in job.get("self_play", {}):
         choices["self_play"] = job["self_play"]["rules"]
     for item in job.get("arenas", []):
-        if "external_player" in item:
-            raise ValueError("External Daoqi performs a legacy GOLDEN rescore. Execution blocked.")
         if item["referee"] != golden2.ID:
             choices["arenas." + item["id"]] = item["referee"]
     scratch = job.get("offline_scratch", {}).get("arena", {})
     if scratch.get("referee", golden2.ID) != golden2.ID:
         choices["offline_scratch.arena"] = scratch["referee"]
-    from .. import gns
-    backends = {item["id"]: item["search_backends"] for item in job.get("arenas", [])
-                if "search_backends" in item}
-    self_play = job.get("self_play", {}).get("search_backend", gns.PYTHON)
-    native = self_play == gns.BACKEND or any(gns.BACKEND in pair.values() for pair in backends.values())
-    if native and not job.get("override_reason"):
-        raise ValueError("ЭКСПЕРИМЕНТАЛЬНЫЙ GNS. Укажите причину в override_reason.")
+    backends = {}
+    for item in job.get("arenas", []):
+        default = gns.BACKEND if item["referee"] == golden2.ID else gns.PYTHON
+        backends[item["id"]] = item.get("search_backends", {
+            "candidate": default, "reference": "daoqi-analysis" if "external_player" in item else default})
+    play = job.get("self_play", {})
+    self_play = ("daoqi-analysis" if "external_player" in play else
+                 gns.PYTHON if "rules" in play else play.get("search_backend", gns.BACKEND))
+    legacy = (self_play == gns.PYTHON or any(gns.PYTHON in pair.values() for pair in backends.values())
+              or scratch.get("referee", golden2.ID) != golden2.ID)
+    if legacy and not (job.get("allow_legacy_mcts") is True and job.get("override_reason")):
+        raise ValueError("Legacy Python MCTS blocked. Require allow_legacy_mcts=true and override_reason")
     if choices and not job.get("override_reason"):
         raise ValueError(f"ОТКЛОНЕНИЕ ОТ GOLDEN-2: {choices}. Укажите причину в override_reason.")
-    if native:
+    needs_native = (any(gns.BACKEND in pair.values() for pair in backends.values())
+                    or (self_play == gns.BACKEND and "training" in job and
+                        (job["training"]["iterations"] != 0 or job.get("ab_tests")))
+                    or bool(scratch and scratch.get("referee") == golden2.ID))
+    if needs_native:
         from ..gns_build import load
         load()
-    return {"referee_default": golden2.ID, "search": "MCTS", "implementation": implementation,
-            "self_play_backend": self_play, "arena_backends": backends, "experimental_gns": native,
+    return {"referee_default": golden2.ID, "search": "MCTS", "implementation": gns.BACKEND,
+            "self_play_backend": self_play, "arena_backends": backends, "legacy_mcts": legacy,
             "referee_overrides": choices, "override_reason": job.get("override_reason")}
 
 
@@ -468,7 +486,7 @@ def _parse_job(value):
         {
             "schema", "run_id", "topology", "parent", "training", "arena",
             "execution", "ab_tests", "arenas", "self_play", "winner_selection", "offline_scratch", "replay_budget", "final_arena",
-            "learning_curve", "arena_series",
+            "learning_curve", "arena_series", "replay_sources",
         },
         "job",
     )
@@ -489,7 +507,7 @@ def _parse_job(value):
         return normalize(raw)
     if "learning_curve" in raw:
         from .learning_curve import parse_parameters
-        forbidden = set(raw) & {"replay_budget", "final_arena", "training", "arena", "execution", "ab_tests", "arenas", "self_play", "winner_selection"}
+        forbidden = set(raw) & {"replay_sources", "replay_budget", "final_arena", "training", "arena", "execution", "ab_tests", "arenas", "self_play", "winner_selection"}
         if forbidden:
             raise ValueError("learning_curve is an exclusive diagnostic mode; remove " + ", ".join(sorted(forbidden)))
         return {"schema": SCHEMA, "run_id": raw["run_id"], "topology": "torus9",
@@ -498,7 +516,7 @@ def _parse_job(value):
 
     self_play = None
     if 'self_play' in raw:
-        self_play = _object(raw['self_play'], {'search_mode', 'pcr', 'master_seed', 'tree_reuse', 'search_backend', 'rules', 'board_mix', 'komi_mix', 'generate_only', 'referee', 'komi'}, 'self_play')
+        self_play = _object(raw['self_play'], {'search_mode', 'pcr', 'master_seed', 'tree_reuse', 'search_backend', 'rules', 'board_mix', 'komi_mix', 'generate_only', 'external_player', 'referee', 'komi'}, 'self_play')
         require_current_referee(self_play.get('referee', golden2.ID))
         if 'search_backend' in self_play:
             from .. import gns
@@ -677,8 +695,25 @@ def _parse_job(value):
             raise ValueError("self_play.rules requires ordinary online training with an explicit parent")
         if training["games_per_iteration"] < (4 if self_play["rules"] == "mixed" else 2):
             raise ValueError("Need fresh training and validation games for each rules profile")
+    sources = {}
+    if "replay_sources" in raw:
+        from .replay_sources import normalize
+        if (not training_requested or normalized_tests or winner_selection or "replay_budget" in raw
+                or (self_play or {}).get("generate_only") or "rules" in (self_play or {})):
+            raise ValueError("replay_sources requires ordinary online V5 training")
+        sources["replay_sources"] = normalize(raw["replay_sources"], training["updates_per_iteration"])
     needs_parent = training_requested or bool(normalized_tests)
-    if needs_parent and winner_selection is None:
+    if self_play and "external_player" in self_play:
+        options = self_play["external_player"]
+        if (not self_play.get("generate_only") or parent is not None or not isinstance(options, Mapping)
+                or "board_size" in options or self_play.get("tree_reuse")
+                or self_play.get("search_mode", "fixed") != "fixed" or "search_backend" in self_play):
+            raise ValueError("Daoqi replaces parent in fixed generate_only without tree reuse")
+        visits = training["mcts_simulations"]
+        if options.get("visits", visits) != visits:
+            raise ValueError("Daoqi visits must equal mcts_simulations")
+        self_play["external_player"] = DaoqiOptions.from_dict({**options, "visits": visits}).to_dict()
+    elif needs_parent and winner_selection is None:
         parent = _selector(parent, "parent")
     elif parent is not None:
         parent = _selector(parent, "parent")
@@ -709,6 +744,7 @@ def _parse_job(value):
             raise ValueError('replay_budget requires arena.every_iterations > 1 to avoid duplicate periodic Arena')
         budget = parameters(raw['replay_budget'], training['updates_per_iteration'])
     return {
+        **sources,
         **({"winner_selection": {k: v for k, v in winner_selection.items() if k not in ("id", "referee")}}
            if winner_selection is not None else {}),
         **({"self_play": self_play} if self_play is not None else {}),
@@ -916,12 +952,10 @@ def _adaptation_replay(root, meta):
 
 def _effective(base, training, arena, self_play=None, offline=None):
     cfg = copy.deepcopy(base)
+    cfg["extensions"].pop("replay_sources", None)
     if (self_play or {}).get("search_mode") == "fixed":
         cfg["self_play"].pop("pcr", None)
-    if "search_backend" in cfg["self_play"] and "search_backend" not in (self_play or {}):
-        from .. import gns
-        if cfg["self_play"]["search_backend"] != gns.PYTHON:
-            raise ValueError("explicitly select self_play.search_backend for a native parent")
+    cfg["self_play"].pop("search_backend", None)
     if self_play is not None:
         settings = copy.deepcopy(self_play)
         settings.pop("generate_only", None)
@@ -983,6 +1017,7 @@ def _effective(base, training, arena, self_play=None, offline=None):
     if local_referee:
         if cfg["compatibility"].get("input_channels") != 5:
             raise ValueError("Golden-2 requires online 5CH training")
+        cfg["self_play"].setdefault("search_backend", gns.BACKEND)
         cfg["self_play"]["referee"] = cfg["arena"]["referee"] = local_referee
         cfg["arena"]["komi"] = board.komi
         cfg["compatibility"]["target_fingerprint"] = board.target_fingerprint(local_referee)
@@ -1084,18 +1119,20 @@ def _validate_arena_player(player, item):
 
 def _arena_step(job, item, candidate, reference, previous, *, execution_commit):
     arena = item
-    for player in (candidate, reference):
+    external = isinstance(reference, DaoqiPlayer)
+    for player in ((candidate,) if external else (candidate, reference)):
         _validate_arena_player(player, item)
     step_id = "arena-" + item["id"]
     profile = _arena_profile(arena, rules=item.get("referee"))
     config = {
         "candidate_checkpoint": candidate.ref.to_dict(),
-        "reference_checkpoint": reference.ref.to_dict(),
+        **({"external_player": reference.to_dict()} if external else
+           {"reference_checkpoint": reference.ref.to_dict()}),
         "arena_config": _arena_execution(arena),
         "profile": profile,
         "master_seed": item["master_seed"],
         "candidate_label": candidate.ref.checkpoint_id,
-        "reference_label": reference.ref.checkpoint_id,
+        "reference_label": reference.name if external else reference.ref.checkpoint_id,
         "comparison": f"{job['run_id']}:{item['id']}",
         "workload": {
             "mode": "diagnostic-only",
@@ -1106,6 +1143,10 @@ def _arena_step(job, item, candidate, reference, previous, *, execution_commit):
             "arena_id": item["id"],
         },
     }
+    if external:
+        config["arena_config"]["strict_production"] = False
+        if "startset" in item:
+            config["startset"] = item["startset"]
     if "search_backends" in item:
         config["workload"]["search_backends"] = item["search_backends"]
         for role in ("candidate", "reference"):
@@ -1244,27 +1285,34 @@ def _compile_workflow(job, resolver, execution_commit):
             main_config = {"$ref": "winner.outputs.selected_effective_config"}
             parent_ref = {"$ref": "winner.outputs.selected"}
         else:
-            if mixed_boards and job["parent"].endswith("/best-validation"):
+            external = job.get("self_play", {}).get("external_player")
+            if external:
+                player = DaoqiPlayer.resolve(DaoqiOptions.from_dict(external))
+            elif mixed_boards and job["parent"].endswith("/best-validation"):
                 from .scratch_job import validation_winner
                 parent = validation_winner(job["parent"].split("/")[0], resolver)
             else:
                 parent = resolve_parent(job["parent"], resolver=resolver)
             if job.get("self_play", {}).get("generate_only"):
-                cfg = parent.effective_config.config
-                if cfg.compatibility.get("architecture_id") != MLV_ARCHITECTURE_ID:
-                    raise ValueError("generate_only requires a registered V5 parent")
                 play = dict(job["self_play"])
-                for size in play["board_mix"]:
-                    _require_five_channel_checkpoint(parent, "Frozen self-play", board_size=int(size))
-                for key in ("komi", "tree_reuse", "search_mode", "pcr"):
-                    if key in cfg.self_play and not (key == "pcr" and play.get("search_mode") == "fixed"):
-                        play.setdefault(key, cfg.self_play[key])
+                if external:
+                    play["external_player"] = player.to_dict()
+                else:
+                    play.setdefault("search_backend", gns.BACKEND)
+                    cfg = parent.effective_config.config
+                    if cfg.compatibility.get("architecture_id") != MLV_ARCHITECTURE_ID:
+                        raise ValueError("generate_only requires a registered V5 parent")
+                    for size in play["board_mix"]:
+                        _require_five_channel_checkpoint(parent, "Frozen self-play", board_size=int(size))
+                    for key in ("komi", "tree_reuse", "search_mode", "pcr"):
+                        if key in cfg.self_play and not (key == "pcr" and play.get("search_mode") == "fixed"):
+                            play.setdefault(key, cfg.self_play[key])
                 play.setdefault("komi", 1.5)
                 multi_value.check_condition(9, play["komi"])
-                play.setdefault("master_seed", cfg.execution.get("selfplay_master_seed", 2026092901))
+                play.setdefault("master_seed", 2026092901 if external else cfg.execution.get("selfplay_master_seed", 2026092901))
                 play.update({k: job["training"][k] for k in ("games_per_iteration", "mcts_simulations")})
                 step = {"step_id": "collection", "action": "frozen_collection",
-                        "config": {"run_id": job["run_id"], "parent": parent.ref.to_dict(),
+                        "config": {"run_id": job["run_id"], "parent": None if external else parent.ref.to_dict(),
                                    "lineage_topology": collection_topology(play["board_mix"]),
                                    "iterations": job["training"]["iterations"], "self_play": play,
                                    "execution": job["execution"]}}
@@ -1281,6 +1329,17 @@ def _compile_workflow(job, resolver, execution_commit):
                 raise ValueError("Simple jobs cannot launch retired 6-channel training")
             if training_requested:
                 main_config = _effective(base, job["training"], arena, job.get("self_play"))
+                if "replay_sources" in job:
+                    from .replay_sources import references, schedule
+                    if main_config["compatibility"]["architecture_id"] != MLV_ARCHITECTURE_ID:
+                        raise ValueError("replay_sources requires V5")
+                    spec = job["replay_sources"]
+                    for source in spec["datasets"]:
+                        list(references(resolver.runs_root, source))
+                    from ..torus9_five_channel_training import board_mix
+                    schedule(spec, job["training"]["updates_per_iteration"],
+                             board_mix(EffectiveConfig.from_dict(main_config)))
+                    main_config["extensions"]["replay_sources"] = spec
             parent_ref = parent.ref.to_dict()
         if training_requested:
             config = {
@@ -1406,6 +1465,12 @@ def _compile_workflow(job, resolver, execution_commit):
     for item in job["arenas"]:
         candidate = resolve_checkpoint(item["candidate"], resolver=resolver)
         _require_five_channel_checkpoint(candidate, "Arena candidate", rules=item.get("referee"), board_size=item.get("board_size", 9))
+        if "external_player" in item:
+            player = DaoqiPlayer.resolve(DaoqiOptions.from_dict(item["external_player"]))
+            step = _arena_step(job, item, candidate, player, previous, execution_commit=execution_commit)
+            steps.append(step)
+            previous = step["step_id"]
+            continue
         dynamic = item["reference"] == "previous_winner"
         if not dynamic:
             possible_winners = [resolve_checkpoint(item["reference"], resolver=resolver)]

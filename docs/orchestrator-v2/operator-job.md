@@ -17,7 +17,8 @@ JSON и передаёт исполнение существующим continuou
 оставляет обе исходные модели в Torus9. Размер периодической Arena задаёт
 `arena.board_size`. На больших досках по умолчанию используется Golden-2, коми 1,5.
 
-Старый Golden запрещён. MCTS и Golden-2 применяются по умолчанию.
+Старый Golden запрещён. GNS v1 и Golden-2 применяются по умолчанию. Для старого Python MCTS нужны явный выбор, `allow_legacy_mcts: true` и `override_reason`.
+Примеры для [Daoqi](../../configs/operator/daoqi-collection-v2.json) и [нескольких источников V5](../../configs/operator/v5-replay-sources.json) требуют подстановки путей, селекторов и SHA.
 Для другого поддерживаемого судьи согласуйте изменение и задайте `override_reason`.
 Все сравнения задаются через [arenas](ORCHESTRATOR_V2_LAUNCH_GUIDE.md#выбор-соперника-в-arenas).
 Для явного указания [Golden-2](ORCHESTRATOR_V2_LAUNCH_GUIDE.md#golden-2-в-self-play-replay-и-arena)

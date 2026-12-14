@@ -76,3 +76,27 @@ def test_discard_refuses_referenced_checkpoint(tmp_path: Path, monkeypatch: pyte
             useful_result="none",
         )
     assert active.exists()
+
+
+@pytest.mark.parametrize("operation", ["archive", "discard"])
+def test_lifecycle_excludes_writer_and_live_descendants(tmp_path, monkeypatch, operation):
+    import fcntl
+    import os
+    root = _lineage(tmp_path, monkeypatch)
+
+    def act():
+        if operation == "archive":
+            return archive_lineage(repo_root=tmp_path, lineage_id=root.name)
+        return discard_lineage(repo_root=tmp_path, lineage_id=root.name, reason="fixture", useful_result="none")
+
+    directory = tmp_path / "runs/cube4/orchestration/workflows/.lineage-locks"
+    directory.mkdir(parents=True)
+    with (directory / (root.name + ".lock")).open("a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with pytest.raises(RuntimeError, match="locked"):
+            act()
+    (root / "runtime/active-child.json").write_text(json.dumps({"process_group": os.getpgrp()}))
+    with pytest.raises(RuntimeError, match="child"):
+        act()
+    assert json.loads((root / "manifest.json").read_text())["status"] == "ACTIVE"
+    assert not (tmp_path / "docs").exists()

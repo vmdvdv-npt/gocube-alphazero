@@ -285,7 +285,7 @@ def _standalone_arena_request(raw: Mapping[str, object], resolver: ArtifactResol
         reference = resolver.checkpoint(reference_raw)  # type: ignore[arg-type]
     transfer = (isinstance(external_raw, Mapping) and reference.topology == "torus16"
                 and candidate.topology == "torus9" and raw.get("profile") == "torus16")
-    if candidate.topology != reference.topology and not transfer:
+    if candidate.topology != reference.topology and external_raw is None:
         raise ValueError("Arena candidate/reference topologies differ")
     binding = get_topology_binding(candidate.topology)
     raw_config = raw.get("arena_config", raw.get("config"))
@@ -884,8 +884,8 @@ def launch_operator_job(payload: Mapping[str, object], *, runs_root: str | Path 
         if registered is not None and (registered != resolved or normalized != load_v2_config(plan_root / "parameters.json")):
             raise ValueError("different parameters or resolved plan for registered job")
     policy = resolved["execution_policy"]
-    if policy["experimental_gns"]:
-        print("ЭКСПЕРИМЕНТАЛЬНЫЙ GNS: " + json.dumps(policy, ensure_ascii=False), file=sys.stderr)
+    if policy["legacy_mcts"]:
+        print("РАЗРЕШЁН УСТАРЕВШИЙ PYTHON MCTS: " + json.dumps(policy, ensure_ascii=False), file=sys.stderr)
     if policy["referee_overrides"]:
         print("ОТКЛОНЕНИЕ ОТ GOLDEN-2: " + json.dumps(policy, ensure_ascii=False), file=sys.stderr)
     configured = load_config() is not None
@@ -1106,7 +1106,7 @@ def run_workflow_from_config(
     def dataset_action(*, config, resume, **_):
         from .frozen_collection import collect
         with _authority(mode="generate-only", topology="torus9", run_id=config["run_id"]):
-            return collect({**config, "workflow_id": spec.workflow_id}, resolver=workflow_resolver, resume=resume)
+            return collect({**config, "workflow_id": spec.workflow_id}, resolver=workflow_resolver, resume=resume, supervised=True)
 
     handlers.setdefault("wait_until", wait_until)
     handlers.setdefault("frozen_collection", dataset_action)

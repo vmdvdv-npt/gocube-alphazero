@@ -134,6 +134,8 @@ class _Torus9CooperativeGame:
             contract = {"search": fingerprint, "referee": self.context.referee}
             if self.context.search_backend == gns.BACKEND:
                 contract["backend"] = gns.semantics(self.context.contract.tree_reuse)
+            if self.context.search_backend == "daoqi-analysis":
+                contract["backend"] = self.context.search_backend
             fingerprint = sha256_fingerprint(contract)
         record = _t9.Torus9SelfPlayGameRecord(
             run_id=self.context.run_id,
@@ -209,8 +211,11 @@ class _Torus9CooperativeGame:
                         self.technical = "TRUNCATED_MOVE_LIMIT"
                         self.error = f"{self.context.board.name} self-play watchdog reached {self.context.contract.watchdog} actions"
                         return GameFinished(self._finish())
+                    if self.context.search_backend == "daoqi-analysis":
+                        self._nn_evaluations += 1
+                        return InferenceNeed(tuple(self.trace))
                     self._start_search()
-                step = self._session.advance()
+                step = self._session if isinstance(self._session, _t9.SearchResult) else self._session.advance()
                 if isinstance(step, SearchEvaluationRequest):
                     self._nn_evaluations += 1
                     return InferenceNeed((step.state, step.legal_context))
@@ -278,6 +283,13 @@ class _Torus9CooperativeGame:
 
     def resume(self, evaluation: Evaluation) -> None:
         if self.technical is not None or self.formal is not None:
+            return
+        if self.context.search_backend == "daoqi-analysis":
+            actions = _t9.prepare_legal_actions(self.state).actions
+            total = sum(evaluation)
+            self._session = _t9.SearchResult(actions[0], actions, evaluation,
+                                             tuple(n / total for n in evaluation),
+                                             self._search_simulations, 1)
             return
         if self._session is None:
             raise InferenceTransportError("Torus9 cooperative game is not waiting for inference")

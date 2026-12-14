@@ -182,7 +182,8 @@ def _child_execution_permit(
     authority = active_authority()
     if authority is None:
         raise RuntimeError("Production execution cannot mint a permit outside Orchestrator V2.")
-    if authority.mode == "generate-only":
+    if authority.mode == "generate-only" and (
+            action_type != "collection" or run_id != authority.run_id or code_identity != authority.code_identity):
         raise RuntimeError("frozen_collection cannot launch child actions")
     if (action_type == "arena" and authority.mode != "test"
             and _ANNOUNCED.get() != (authority.launch_id, run_id)):

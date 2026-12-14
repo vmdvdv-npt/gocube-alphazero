@@ -1,5 +1,7 @@
 """Frozen V5 self-play publishes replay generations without creating model checkpoints."""
 import json
+from pathlib import Path
+import sys
 from itertools import count
 import logging
 import shutil
@@ -21,14 +23,16 @@ from .production_lineage import ProductionLineage
 from .workflow import _WorkflowStopped, current_arena_boundary, operation_boundary
 
 
-def collect(plan, *, resolver, resume):
+def collect(plan, *, resolver, resume, supervised=False, heartbeat=None, boundary=operation_boundary):
     owner = active_authority()
     run_id = plan["run_id"]
     if (owner is None or owner.mode != "generate-only" or owner.run_id != run_id
             or owner.topology != "torus9"):
         raise RuntimeError("generate_only requires a registered workflow")
-    parent = resolver.checkpoint(CheckpointRef.from_dict(plan["parent"]))
-    source = parent.path
+    external = plan["self_play"].get("external_player")
+    parent = None if external else resolver.checkpoint(CheckpointRef.from_dict(plan["parent"]))
+    source = Path(external["weights"]["path"]) if external else parent.path
+    parent_ref = None if external else parent.ref.to_dict()
     topology = collection_topology(plan["self_play"]["board_mix"])
     if topology != plan["lineage_topology"]:
         raise ValueError("Collection topology differs from registered plan")
@@ -60,8 +64,8 @@ def collect(plan, *, resolver, resume):
     catalog = ArtifactCatalog.load(catalog_path, root=output)
     if catalog.payload["lineage_id"] != run_id:
         raise ValueError("Collection catalog owner mismatch")
-    provenance = {"parent_checkpoint": parent.ref.to_dict(), "effective_config": resolved.ref.to_dict()}
-    state = dict(lineage_id=run_id, topology=topology, parent_checkpoint=parent.ref.to_dict(),
+    provenance = {"parent_checkpoint": parent_ref, **({"external_player": external} if external else {}), "effective_config": resolved.ref.to_dict()}
+    state = dict(lineage_id=run_id, topology=topology, parent_checkpoint=parent_ref,
                  effective_config_fingerprint=effective.fingerprint, training_updates=0,
                  last_committed_generation=len(catalog.payload["generations"]))
 
@@ -75,12 +79,21 @@ def collect(plan, *, resolver, resume):
 
     persist("RUNNING")
     try:
+        if supervised:
+            result = supervise(plan, output, runs, owner)
+            if result.get("interrupted"):
+                operation_boundary()
+                raise RuntimeError("Missing collection control request")
+            return result
         sink = create_telegram_dispatcher(output)
         try:
-            games = _run(plan, source, provenance, output, sink, catalog, commit)
+            games = _run(plan, source, provenance, output, sink, catalog, commit, heartbeat, boundary)
         finally:
             sink.close()
+    except _Interrupted:
+        raise
     except _WorkflowStopped:
+        state["last_committed_generation"] = len(ArtifactCatalog.load(catalog_path, root=output).payload["generations"])
         persist(current_arena_boundary().state["state"])
         raise
     except BaseException:
@@ -96,13 +109,18 @@ def _identity(root, path):
             "size_bytes": path.stat().st_size}
 
 
-def _run(plan, source, provenance, output, sink, catalog, commit):
+def _run(plan, source, provenance, output, sink, catalog, commit, heartbeat, boundary):
     run_id = plan["run_id"]
     owner = active_authority()
-    raw = torch.load(source, map_location="cpu", weights_only=True)
-    original = load_model(raw, device=plan["execution"]["device"]).eval().requires_grad_(False)
-    if original.architecture_id != MLV_ARCHITECTURE_ID:
-        raise ValueError("This collection mode requires a V5 source")
+    external = plan["self_play"].get("external_player")
+    if external:
+        from tools.arena_daoqi import DaoqiPlayer
+        original = DaoqiPlayer.verify(external)
+    else:
+        raw = torch.load(source, map_location="cpu", weights_only=True)
+        original = load_model(raw, device=plan["execution"]["device"]).eval().requires_grad_(False)
+        if original.architecture_id != MLV_ARCHITECTURE_ID:
+            raise ValueError("This collection mode requires a V5 source")
 
     settings = plan["self_play"]
     caps = resolve_search_mode(settings)
@@ -171,9 +189,16 @@ def _run(plan, source, provenance, output, sink, catalog, commit):
         referee = golden2.referee_contract(komi)
 
         def progress(done, total):
+            if heartbeat:
+                heartbeat.mark(batch_id, done, total)
             print(f"{batch_id} {done}/{total}", flush=True)
 
-        result = generate_shard(selfplay, original, actor, play=settings, run_id=run_id,
+        engine = selfplay
+        if external:
+            from functools import partial
+            from .daoqi_collection import play_games
+            engine = partial(play_games, log_dir=output / "runtime/daoqi" / batch_id)
+        result = generate_shard(engine, original, actor, play=settings, run_id=run_id,
                                 generation=generation, offset=offset, number=number, checkpoint=source,
                                 seed=settings["master_seed"], workers=workers, device=plan["execution"]["device"],
                                 referee_options={"referee": referee}, progress=progress)
@@ -205,7 +230,7 @@ def _run(plan, source, provenance, output, sink, catalog, commit):
     for generation in count(1) if plan["iterations"] is None else range(1, plan["iterations"] + 1):
         committed = catalog.payload["generations"].get(str(generation))
         if committed is not None:
-            operation_boundary()
+            boundary()
             if any(committed["transaction"].get(k) != v for k, v in provenance.items()):
                 raise ValueError("Collection generation provenance mismatch")
             catalog.verify(committed["artifact_paths"])
@@ -214,9 +239,13 @@ def _run(plan, source, provenance, output, sink, catalog, commit):
         artifacts = []
         games = 0
         for wave in mix.waves():
-            operation_boundary()
-            actors = {board: shared_board_model(original, board).eval().requires_grad_(False) for _, _, board, _ in wave}
-            if any(actor.board != board or any(p.requires_grad for p in actor.parameters())
+            boundary()
+            if external:
+                from .daoqi_collection import ExternalBoard
+                actors = {board: ExternalBoard(board) for _, _, board, _ in wave}
+            else:
+                actors = {board: shared_board_model(original, board).eval().requires_grad_(False) for _, _, board, _ in wave}
+            if not external and any(actor.board != board or any(p.requires_grad for p in actor.parameters())
                    for board, actor in actors.items()):
                 raise RuntimeError("Actor is not frozen on the requested board")
             for n, shard, report in run_wave(batch, wave, plan["execution"]["workers"]):
@@ -224,5 +253,89 @@ def _run(plan, source, provenance, output, sink, catalog, commit):
                 artifacts.extend((shard, report))
         # Only the controller writes the catalog, after all parallel groups have joined.
         commit(generation, artifacts, games)
+        if heartbeat:
+            heartbeat.mark("generation", generation, plan["iterations"])
         total += games
     return total
+
+
+def supervise(plan, output, runs, owner):
+    from .production_generation import launch_signed_worker
+    from .immutable_runtime import ImmutableRuntimeManager
+    from .supervisor import SupervisorV2
+    from ..provenance import sha256_fingerprint
+
+    runtime = ImmutableRuntimeManager(Path(__file__).resolve().parents[2]).ensure(owner.code_identity)
+    request = {"plan": plan, "runs": str(runs), "commit": runtime.commit}
+    path = output / "runtime/requests/collection.json"
+    result = output / "runtime/results/collection.json"
+    token = sha256_fingerprint(request)
+    if path.exists() and json.loads(path.read_text()) != request:
+        raise ValueError("Collection request changed")
+    atomic_write_json(path, request, strict=True)
+    command = [sys.executable, "-m", "gocube_golden.orchestrator_v2.frozen_collection", str(path), token]
+    heartbeat = output / "runtime/heartbeats/collection.json"
+
+    def launch(child):
+        result.unlink(missing_ok=True)
+        return launch_signed_worker(command=command, runtime=runtime, output=output,
+                                    run_id=owner.run_id, attempt=child.attempt, action="collection")
+
+    supervisor = SupervisorV2(output, execution_id=owner.run_id + ":collection",
+                              liveness_path=heartbeat, progress_path=heartbeat, launcher=launch,
+                              wait_for_descendants=True, command=command, cwd=runtime.path)
+    outcome = supervisor.run_once()
+    if not outcome.success:
+        raise RuntimeError(f"Collection worker stopped: {outcome.reason}")
+    saved = json.loads(result.read_text())
+    if saved["request"] != token:
+        raise ValueError("Collection worker result mismatch")
+    return saved["result"]
+
+
+class _Interrupted(BaseException):
+    pass
+
+
+def worker(path, token):
+    from .execution_permit import require_child_execution_permit, _AUTHORITY, OrchestratorAuthority
+    from .immutable_runtime import validate_runtime_head
+    from .artifact_resolver import ArtifactResolver
+    from .workflow import pending_control
+    from ..torus9_five_channel_training import TrainingHeartbeat
+    from ..provenance import sha256_fingerprint
+
+    permit = require_child_execution_permit(__name__, action_type="collection", topology="torus9")
+    request = json.loads(path.read_text())
+    plan = request["plan"]
+    runs = Path(request["runs"])
+    output = runs / plan["lineage_topology"] / "active" / plan["run_id"]
+    if (sha256_fingerprint(request) != token or request["commit"] != permit["code_identity"]
+            or plan["run_id"] != permit["run_id"] or path != output / "runtime/requests/collection.json"):
+        raise ValueError("Collection worker identity mismatch")
+    validate_runtime_head(Path.cwd(), request["commit"])
+    workflow = runs / "torus9/orchestration/workflows" / plan["workflow_id"]
+
+    def boundary():
+        if pending_control(workflow, json.loads((workflow / "state.json").read_text())):
+            raise _Interrupted()
+
+    heartbeat = TrainingHeartbeat(output / "runtime/heartbeats/collection.json", 0)
+    heartbeat.start()
+    scope = _AUTHORITY.set(OrchestratorAuthority(permit["launch_id"], "generate-only", "torus9",
+                                                 plan["run_id"], request["commit"]))
+    try:
+        try:
+            result = collect(plan, resolver=ArtifactResolver(runs), resume=True,
+                             heartbeat=heartbeat, boundary=boundary)
+        except _Interrupted:
+            result = {"interrupted": True}
+        atomic_write_json(output / "runtime/results/collection.json",
+                          {"request": token, "result": result}, strict=True)
+    finally:
+        _AUTHORITY.reset(scope)
+        heartbeat.close()
+
+
+if __name__ == "__main__":
+    worker(Path(sys.argv[1]), sys.argv[2])

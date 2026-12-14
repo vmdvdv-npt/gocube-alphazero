@@ -554,7 +554,7 @@ def _run_locked(config, output, identities, dispatcher, trainer_factory):
 def run_supervised(config):
     """Controller adapter: use the existing process supervisor and child permit."""
     import sys
-    from .production_generation import launch_learning_curve_worker
+    from .production_generation import launch_signed_worker
     from .immutable_runtime import ImmutableRuntimeManager
     from .supervisor import SupervisorV2
 
@@ -587,7 +587,7 @@ def run_supervised(config):
     heartbeat = output / ('runtime/heartbeats/generation-%04d.json' % config['replay']['generation'])
 
     def launch(child_request):
-        return launch_learning_curve_worker(command=command, runtime=runtime, output=output,
+        return launch_signed_worker(command=command, runtime=runtime, output=output,
                                             run_id=config['run_id'], attempt=int(child_request.attempt))
 
     supervisor = SupervisorV2(output, execution_id=config['run_id'] + ':learning-curve',

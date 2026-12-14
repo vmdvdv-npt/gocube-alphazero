@@ -21,7 +21,7 @@ def external_report(records, *, wall_time, simulations, go_rows, daoqi, gpu_memo
     changes = 0
     for game in valid:
         paired_wins[game["pair_id"]].append(game["mapped_result"] == "A_WIN")
-        gold = game["golden_rescore"]
+        gold = game.get("golden_rescore")
         if gold is not None:
             candidate_color = "BLACK" if game["candidate_black"] else "WHITE"
             mapped = "DRAW" if gold == "DRAW" else "A_WIN" if gold == candidate_color else "B_WIN"
@@ -37,7 +37,6 @@ def external_report(records, *, wall_time, simulations, go_rows, daoqi, gpu_memo
     visits = sum(step["visits"] for step in moves)
     return {
         "protocol": "Equal nominal MCTS budgets can have different compute costs",
-        "search_scoring_limitation": "GoCube retains Golden territory scoring during search",
         "games_per_hour": len(valid) * 3600 / wall_time,
         "mean_game_seconds": mean(row["wall_time_sec"] for row in valid) if valid else None,
         "mean_game_moves_including_start": mean(
@@ -56,10 +55,10 @@ def external_report(records, *, wall_time, simulations, go_rows, daoqi, gpu_memo
         "gocube_score_rate": score,
         "gocube_elo_vs_daoqi": elo,
         "technical_games": len(records) - len(valid),
-        "golden_rescore": {
+        **({"golden_rescore": {
             "games": len(rescored), "changed_winners": changes, "wld": _wld(rescored),
             "wld_delta": {key: value - counts[key] for key, value in _wld(rescored).items()},
-        },
+        }} if rescored else {}),
         "gpu_peak_memory_mib": gpu_memory.get("max"),
         "gpu_mean_utilization_percent": gpu_utilization.get("mean"),
         "gocube": {"moves": go_moves, "simulations_per_second": go_moves * simulations / wall_time,

@@ -118,6 +118,8 @@ def _generation_and_reload(tmp_path, architecture, golden2, weights, arena_size=
     job["arena"]["board_size"] = arena_size
     if backend:
         job["self_play"]["search_backend"] = backend
+        if backend == gns.PYTHON:
+            job["allow_legacy_mcts"] = True
         job["override_reason"] = "Test Torus16 self-play with synthetic weights"
     settings = dict(job["training"], games_per_iteration=8, updates_per_iteration=4,
                     mcts_simulations=1, batch_size=2, replay_generations=2)
@@ -190,10 +192,6 @@ def _generation_and_reload(tmp_path, architecture, golden2, weights, arena_size=
         for split in ("validation_buckets", "replay_buckets"):
             assert [b["generation"] for b in saved[split]] == [3]
     base = operator_job._base_config(parent)
-    if backend == gns.BACKEND:
-        with pytest.raises(ValueError, match="explicitly select"):
-            operator_job._effective(base, settings, job["arena"])
-        return
     with pytest.raises(ValueError, match="explicit mix"):
         operator_job._effective(base, settings, job["arena"])
     with pytest.raises(ValueError, match="fresh scratch"):

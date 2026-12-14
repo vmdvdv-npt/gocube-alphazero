@@ -226,6 +226,7 @@ def test_new_standalone_arenas_default_to_golden2_and_reject_legacy_golden(monke
     with pytest.raises(ValueError, match="override_reason"):
         job.compile_job(raw, resolver=SimpleNamespace())
     raw["override_reason"] = "Compare scoring with the Daoqi oracle"
+    raw["allow_legacy_mcts"] = True
     first, second, third = job.compile_job(raw, resolver=SimpleNamespace())["workflow"]["steps"]
     assert first["config"]["execution_code_commit"] == "a" * 40
     profile = _torus_profile_with_search(first["config"]["profile"], {})

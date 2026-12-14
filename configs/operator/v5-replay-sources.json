@@ -1,0 +1,47 @@
+{
+  "schema": "gocube-operator-job-v1",
+  "run_id": "v5-replay-sources",
+  "profile": "historical-v1",
+  "parent": "example/M1",
+  "training": {
+    "iterations": 1,
+    "updates_per_iteration": 120,
+    "games_per_iteration": 16,
+    "replay_generations": 1
+  },
+  "replay_sources": {
+    "online": 3,
+    "datasets": [
+      {
+        "id": "history",
+        "weight": 2,
+        "lineage_id": "past",
+        "topology": "torus9",
+        "board_size": 9,
+        "komi": 1.5,
+        "target": "historical",
+        "shards": [
+          {
+            "path": "replay/g0001-0000.pt",
+            "sha256": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          }
+        ]
+      },
+      {
+        "id": "dao16",
+        "weight": 1,
+        "lineage_id": "daoqi-collection-v2",
+        "topology": "torus9",
+        "board_size": 16,
+        "komi": 6.5,
+        "target": "golden-2",
+        "shards": [
+          {
+            "path": "replay/shard-g0001-0012-torus16-k6.5.pt",
+            "sha256": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          }
+        ]
+      }
+    ]
+  }
+}

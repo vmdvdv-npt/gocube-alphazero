@@ -91,8 +91,6 @@ class _WorkerGame:
     formal: str | None = None
     technical: str | None = None
     error: str | None = None
-    golden_result: str | None = None
-    golden_margin_black: float | None = None
     search_timing: dict[str, float] | None = None
 
 
@@ -180,9 +178,6 @@ def _finish_game(game: _WorkerGame, *, referee: str = "golden") -> dict[str, obj
         row["referee"] = task["referee"]
         if score is not None:
             row["formal_area"] = list(score.ownership)
-    if task.get("external_reference"):
-        row["golden_rescore"] = game.golden_result
-        row["golden_rescore_margin_black"] = game.golden_margin_black
     if score is not None:
         row.update(
             {
@@ -671,10 +666,6 @@ class Torus9ArenaProfile:
             if next_state.is_terminal:
                 if self.referee == "golden":
                     game.formal = result_from_terminal(next_state).winner.value
-                if game.task.get("external_reference"):
-                    golden = result_from_terminal(next_state)
-                    game.golden_margin_black = golden.margin_black
-                    game.golden_result = golden.winner.value
                 return True
             start_plies = len(game.task["trace"]) if game.task.get("external_reference") else 0
             if game.ply + start_plies >= self.watchdog:

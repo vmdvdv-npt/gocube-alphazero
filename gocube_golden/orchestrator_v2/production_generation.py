@@ -381,11 +381,11 @@ def run_generation_worker(request_path: str | Path, result_path: str | Path) -> 
 __all__ = ["ProductionTrainOne", "TRAIN_ONE_REQUEST_SCHEMA", "TRAIN_ONE_RESULT_SCHEMA", "run_generation_worker"]
 
 
-def launch_learning_curve_worker(*, command, runtime, output, run_id, attempt):
+def launch_signed_worker(*, command, runtime, output, run_id, attempt, action='training'):
     import subprocess
     from ..process_supervision import start_owned_child
 
-    with _child_execution_permit(action_type='training', topology='torus9', run_id=run_id,
+    with _child_execution_permit(action_type=action, topology='torus9', run_id=run_id,
                                  code_identity=runtime.commit, attempt=attempt):
         env = runtime.environment(os.environ)
         with (output / 'worker.log').open('ab') as log:

@@ -64,7 +64,7 @@ class DaoqiOptions:
         if precision not in ("fp32", "fp16"):
             raise ValueError("Daoqi precision must be fp32 or fp16")
         size = raw.get("board_size", 9)
-        if type(size) is not int or size not in (9, 16):
+        if type(size) is not int or size not in (9, 13, 16, 19):
             raise ValueError("Unsupported Daoqi board size")
         return cls(Path(location).resolve(), visits, precision, capacity, workers, float(timeout), size)
 
@@ -168,7 +168,7 @@ class DaoqiPlayer:
         return player
 
 
-COLUMNS = "ABCDEFGHJKLMNOPQ"
+COLUMNS = "ABCDEFGHJKLMNOPQRST"
 
 
 def _vertex(action, size):
@@ -179,12 +179,12 @@ def _vertex(action, size):
     return f"{COLUMNS[action % size]}{size - action // size}"
 
 
-def analysis_query(request_id: str, actions: Sequence[int | str], visits: int, size: int = 9) -> dict[str, object]:
+def analysis_query(request_id: str, actions: Sequence[int | str], visits: int, size: int = 9, komi: float = KOMI) -> dict[str, object]:
     return {
         "id": request_id,
         "moves": colored(_vertex(action, size) for action in actions),
         "initialPlayer": "B", "boardXSize": size, "boardYSize": size,
-        "rules": RULES, "komi": KOMI, "maxVisits": visits,
+        "rules": RULES, "komi": komi, "maxVisits": visits,
         "analyzeTurns": [len(actions)],
     }
 
@@ -211,19 +211,41 @@ def selected_action(reply: object, query: Mapping[str, object]) -> tuple[int | s
     if len(choices) != 1:
         raise DaoqiPlayerError("Daoqi returned no unique rank-zero MCTS move")
     move = choices[0]
+    return _action(move, query["boardXSize"]), visits
+
+
+def _action(move, size):
     if move == "pass":
-        return PASS, visits
-    size = query["boardXSize"]
-    if (not isinstance(move, str) or not re.fullmatch(r"[A-HJ-Q][1-9][0-9]?", move)
+        return PASS
+    if (not isinstance(move, str) or not re.fullmatch(r"[A-HJ-T][1-9][0-9]?", move)
             or move[0] not in COLUMNS[:size] or int(move[1:]) > size):
         raise DaoqiPlayerError(f"Daoqi returned an invalid vertex: {move!r}")
-    return (size - int(move[1:])) * size + COLUMNS.index(move[0]), visits
+    return (size - int(move[1:])) * size + COLUMNS.index(move[0])
+
+
+def visit_target(reply, query):
+    """KataGo counts one root expansion separately from child visits."""
+    _, visits = selected_action(reply, query)
+    size = query["boardXSize"]
+    counts = [0] * (size * size + 1)
+    seen = set()
+    for item in reply["moveInfos"]:
+        action = _action(item.get("move"), size)
+        count = item.get("visits")
+        if action in seen or type(count) is not int or count < 0:
+            raise DaoqiPlayerError("Invalid MCTS child visits")
+        seen.add(action)
+        counts[-1 if action == PASS else action] = count
+    if sum(counts) != visits - 1:
+        raise DaoqiPlayerError("Incomplete Daoqi MCTS visit distribution")
+    return counts
 
 
 class DaoqiAnalysis:
     """Own one engine and multiplex one outstanding request per Arena lane."""
 
-    def __init__(self, player: DaoqiPlayer, log_dir: Path):
+    def __init__(self, player: DaoqiPlayer, log_dir: Path, *, komi=KOMI, targets=False):
+        self.komi, self.targets = komi, targets
         self.player = player
         self.log_dir = log_dir
         self.loop = asyncio.new_event_loop()
@@ -280,7 +302,7 @@ class DaoqiAnalysis:
         if self.failure is not None:
             raise DaoqiPlayerError(self.failure)
         options = self.player.options
-        query = analysis_query(request_id, actions, options.visits, options.board_size)
+        query = analysis_query(request_id, actions, options.visits, options.board_size, self.komi)
         pending = self.loop.create_future()
         self.pending[request_id] = pending
         async def exchange() -> object:
@@ -290,7 +312,7 @@ class DaoqiAnalysis:
 
         try:
             reply = await asyncio.wait_for(exchange(), timeout=options.timeout_seconds)
-            return selected_action(reply, query)
+            return visit_target(reply, query) if self.targets else selected_action(reply, query)
         except (asyncio.TimeoutError, OSError) as exc:
             self.pending.pop(request_id, None)
             self._fail(f"Daoqi Analysis transport failure ({type(exc).__name__}): {request_id}")

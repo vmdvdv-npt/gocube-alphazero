@@ -129,7 +129,7 @@ class ArenaRunner(_core.ArenaRunner):
         if not isinstance(request.reference, DaoqiPlayer):
             return {}
         return {"reference_visits": request.reference.options.visits,
-                "reference_precision": request.reference.options.precision, "referee": "Daoqi"}
+                "reference_precision": request.reference.options.precision, "referee": get_profile(request.profile).referee}
 
     def _notify_start(self, request: ArenaRunRequest, evaluation_id: str):
         # Old injected send_now fakes predate structured start events.  The
@@ -250,8 +250,6 @@ class ArenaRunner(_core.ArenaRunner):
                 from .game_policy import require_current_referee, require_mcts
                 require_mcts()
                 require_current_referee(getattr(get_profile(request.profile), "referee", None))
-                if isinstance(request.reference, DaoqiPlayer):
-                    raise ValueError("External Daoqi performs a legacy GOLDEN rescore. Execution blocked.")
             evaluation_id = self._evaluation_id(request)
             code_identity = request.execution_code_commit or execution_commit_from_lineage(request.candidate.owner_root)
             announcement = self._notify_start(request, evaluation_id)

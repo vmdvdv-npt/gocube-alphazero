@@ -83,6 +83,9 @@ def torus_profile(*, size, komi, simulations, five_channel, referee, reuse=False
     """Serialize one Torus Arena contract, including the referee used for search."""
     if type(reuse) is not bool:
         raise ValueError("arena.tree_reuse must be a boolean")
+    if backends is None and five_channel and referee == "golden-2":
+        from .. import gns
+        backends = dict.fromkeys(("candidate", "reference"), gns.BACKEND)
     if watchdog is None:
         watchdog = arena_move_limit(size)
     return (

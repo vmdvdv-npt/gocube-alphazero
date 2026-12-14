@@ -9,13 +9,16 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import os
+import fcntl
+from contextlib import ExitStack
+from functools import wraps
 from pathlib import Path
 import shutil
 import subprocess
 from typing import Mapping
 
 from .process_supervision import atomic_write_json, atomic_write_text, read_json
-from .run_storage import archived_lineage_dir
+from .process_supervision import process_group_exists
 
 
 RUNNING_STATES = frozenset({"RUNNING", "SOFT_STOP_REQUESTED"})
@@ -58,6 +61,40 @@ def _assert_not_running(lineage_root: Path) -> dict[str, object]:
     return state
 
 
+def _exclusive(operation):
+    @wraps(operation)
+    def guarded(*, repo_root, lineage_id, **kwargs):
+        root = Path(repo_root).resolve()
+        source = discover_active_lineage(root, lineage_id)
+        topology = source.parent.parent.name
+        if source.resolve() != source or (source / "manifest.json").is_symlink():
+            raise ValueError("Unsafe lineage path")
+        with ExitStack() as locks:
+            # Single-size collections are controlled by a Torus9 workflow.
+            for name in sorted({topology, "torus9"}):
+                directory = root / "runs" / name / "orchestration/workflows/.lineage-locks"
+                directory.mkdir(parents=True, exist_ok=True)
+                handle = locks.enter_context((directory / (lineage_id + ".lock")).open("a+"))
+                try:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError as exc:
+                    raise RuntimeError("Lineage is locked by a running operation") from exc
+            if discover_active_lineage(root, lineage_id) != source:
+                raise RuntimeError("Lineage moved while acquiring lock")
+            manifest = read_json(source / "manifest.json")
+            if (manifest.get("lineage_id") != lineage_id or manifest.get("topology") != topology
+                    or manifest.get("status") != "ACTIVE"):
+                raise ValueError("Expected matching ACTIVE lineage manifest")
+            child = source / "runtime/active-child.json"
+            if child.exists():
+                group = read_json(child).get("process_group")
+                if type(group) is not int or group <= 1 or process_group_exists(group):
+                    raise RuntimeError("Unresolved supervised child")
+            return operation(repo_root=root, lineage_id=lineage_id, **kwargs)
+    return guarded
+
+
+@_exclusive
 def archive_lineage(*, repo_root: str | Path, lineage_id: str) -> Path:
     root = Path(repo_root).resolve()
     lineage_root = discover_active_lineage(root, lineage_id)
@@ -66,7 +103,9 @@ def archive_lineage(*, repo_root: str | Path, lineage_id: str) -> Path:
     if manifest.get("status") != "ACTIVE":
         raise ValueError(f"Only ACTIVE lineage may be archived: {manifest.get('status')}")
     topology = str(manifest["topology"])
-    target = archived_lineage_dir(topology, lineage_id)
+    target = root / "runs" / topology / "archive" / lineage_id
+    if target.resolve() != target:
+        raise ValueError("Unsafe archive path")
     if target.exists():
         raise FileExistsError(f"Archive target already exists: {target}")
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -88,7 +127,15 @@ def _external_references(
     runs_root = repo_root / "runs"
     if not runs_root.exists():
         return findings
-    for path in runs_root.rglob("*.json"):
+    catalog = lineage_root / "runtime/artifact-catalog.json"
+    if catalog.is_file():
+        for entry in read_json(catalog)["entries"].values():
+            needles.add(entry["sha256"])
+    for path in runs_root.rglob("*"):
+        if path.is_symlink() and lineage_root in path.resolve().parents and lineage_root not in path.parents:
+            findings.append(str(path.relative_to(repo_root)))
+        if path.suffix not in {".json", ".jsonl"} or not path.is_file():
+            continue
         try:
             path.resolve().relative_to(lineage_root.resolve())
             continue
@@ -96,13 +143,14 @@ def _external_references(
             pass
         try:
             text = path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            continue
+        except (OSError, UnicodeDecodeError) as exc:
+            raise RuntimeError(f"Cannot check references in {path}") from exc
         if any(needle and needle in text for needle in needles):
             findings.append(str(path.relative_to(repo_root)))
     return sorted(set(findings))
 
 
+@_exclusive
 def discard_lineage(
     *,
     repo_root: str | Path,
@@ -140,7 +188,6 @@ def discard_lineage(
     manifest["status"] = "DISCARDED"
     manifest["discarded_at"] = now.isoformat()
     manifest["discard_reason"] = reason
-    atomic_write_json(lineage_root / "manifest.json", manifest)
     text = "\n".join(
         [
             f"# Discarded training lineage `{lineage_id}`",
@@ -157,6 +204,7 @@ def discard_lineage(
         ]
     )
     atomic_write_text(record, text)
+    atomic_write_json(lineage_root / "manifest.json", manifest, strict=True)
     shutil.rmtree(lineage_root)
     return record
 

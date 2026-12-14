@@ -116,12 +116,12 @@ class ArenaRunRequest:
                     or self.reference.options.visits != 64 or self.reference.options.precision != "fp32"
                     or self.scientific_contract is not None):
                 raise ValueError("Torus16 requires a Torus9 source and Daoqi16")
-        elif self.candidate.topology != self.reference.topology:
+        elif not isinstance(self.reference, DaoqiPlayer) and self.candidate.topology != self.reference.topology:
             raise ValueError("Arena players must share topology")
         if self.profile != "torus16" and self.evaluation_topology in LARGE_TORI:
-            if isinstance(self.reference, DaoqiPlayer):
-                raise ValueError("Large-board Golden Arena requires two checkpoints")
             for player in (self.candidate, self.reference):
+                if isinstance(player, DaoqiPlayer):
+                    continue
                 binding = get_topology_binding(player.topology)
                 binding.validate_arena_profile(self.profile, player.effective_config.config)
             if self.startset != _paired_starts(self.evaluation_topology, self.master_seed, self.config.games):
@@ -130,9 +130,9 @@ class ArenaRunRequest:
                 raise ValueError("Large-board Arena scientific contract mismatch")
         if isinstance(self.reference, DaoqiPlayer):
             profile = get_profile(self.profile)
-            if (self.output_dir is not None or profile.referee != "daoqi" or profile.komi != 1.5
-                    or profile.watchdog != (3160 if self.profile == "torus16" else 1000) or self.config.device not in ("cuda", "cuda:0")):
-                raise ValueError("External Daoqi requires canonical CUDA Arena with Daoqi referee, komi 1.5 and profile move limit")
+            if (self.output_dir is not None or profile.referee not in ("daoqi", "golden-2")
+                    or self.reference.topology != self.evaluation_topology or self.config.device not in ("cuda", "cuda:0")):
+                raise ValueError("External Daoqi requires canonical CUDA Arena with matching board and supported referee")
         if int(self.config.games) <= 0 or int(self.config.games) % 2:
             raise ValueError("Arena games must be a positive even number")
         if self.output_dir is not None:

@@ -137,7 +137,4 @@ class Torus16ArenaProfile(Torus9ArenaProfile):
         ) if valid else None
         if records and records[0].get("candidate_model_hash") == M313_MODEL_HASH:
             summary["mean_margin_m313"] = summary["mean_margin_candidate"]
-        summary["golden_margin_disagreements"] = sum(
-            row["margin_black"] != row["golden_rescore_margin_black"] for row in valid
-        )
         return summary
