@@ -59,7 +59,10 @@ def format_training_started(*, topology: str, lineage_id: str, parent_label: str
     else:
         if games is not None:
             lines.append(f"games/generation={games}")
-        if selfplay_sims is not None or self_play.get('search_mode') == 'pcr':
+        if "mcts_mix" in self_play:
+            lines.append("Fixed MCTS mix (sims × weight) " + ", ".join(
+                f"{k} × {w}" for k, w in sorted(self_play["mcts_mix"].items(), key=lambda row: int(row[0]))))
+        elif selfplay_sims is not None or self_play.get('search_mode') == 'pcr':
             lines.append(search_description(self_play))
         _line(lines, "Tree reuse", "ON" if self_play.get("tree_reuse", False) else "OFF")
         _line(lines, "Workers", _pick(execution, "workers"))
@@ -70,6 +73,8 @@ def format_training_started(*, topology: str, lineage_id: str, parent_label: str
     if lr is not None:
         lines.append(f"LR={lr}")
     _line(lines, "Training seed", _pick(execution, "training_master_seed"))
+    _line(lines, "Parameter mode", training.get("parameter_mode"))
+    _line(lines, "Trainable parameters", training.get("trainable_parameters"))
     _line(lines, "Steps", steps)
     _line(lines, "Batch", batch)
     _line(lines, "Gradient clip", gradient_clip)

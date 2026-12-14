@@ -836,6 +836,12 @@ class ContinuousTrainingRunnerV2:
             "arena_every_generations": self.config.arena_cadence,
             "arena_compare_to_parent": self.config.arena_reference_parent,
         }
+        for key in ("parameter_mode", "trainable_parameters"):
+            if key in training:
+                operator_tunables[key] = training[key]
+        if "mcts_mix" in self_play:
+            operator_tunables.update(self_play_mcts_simulations=None, self_play_search_mode="fixed",
+                                     mcts_mix=dict(self_play["mcts_mix"]))
         continuous = {
             "schema": CONTINUOUS_TRAINING_SCHEMA,
             "parent_checkpoint": parent.ref.to_dict(),

@@ -124,17 +124,21 @@ def _run(plan, source, provenance, output, sink, catalog, commit, heartbeat, bou
 
     settings = plan["self_play"]
     caps = resolve_search_mode(settings)
-    simulations = caps.full_simulations if caps else settings["mcts_simulations"]
+
     mix = BoardMix.parse(settings["board_mix"], settings["games_per_iteration"], None,
-                         referee=golden2.referee_contract(settings["komi"]), komi_mix=settings.get("komi_mix"))
+                         referee=golden2.referee_contract(settings["komi"]), komi_mix=settings.get("komi_mix"),
+                         mcts_mix=settings.get("mcts_mix"))
 
     def batch(item, workers):
         offset, number, board, _ = item
         komi = board.komi
+        simulations = caps.full_simulations if caps else mix.shard_budgets[offset] or settings["mcts_simulations"]
         batch_id = f"shard-g{generation:04d}-{offset:04d}-{board.name}-k{komi}"
         report = output / "metrics" / (batch_id + ".json")
         shard = output / "replay" / (batch_id + ".pt")
         metadata = {**provenance, "batch_komi": komi, "board_size": board.width}
+        if mix.mcts_mix:
+            metadata["mcts_simulations"] = simulations
         info = dict(profile="generate_only / frozen self-play", candidate=source.name,
                     reference=source.name, games=number, simulations=simulations,
                     referee="golden-2", seed=settings["master_seed"], komi=komi)
@@ -151,6 +155,7 @@ def _run(plan, source, provenance, output, sink, catalog, commit, heartbeat, bou
         if report.exists():
             detail = json.loads(report.read_text())
             if (detail["batch"] != batch_id or not shard.is_file()
+                    or (mix.mcts_mix and detail["simulations"] != simulations)
                     or detail["artifact"] != _identity(output, shard)):
                 raise ValueError("Missing or inconsistent committed dataset shard")
             # An interruption between commit and publication must not replay the games.
@@ -185,6 +190,8 @@ def _run(plan, source, provenance, output, sink, catalog, commit, heartbeat, bou
 
     def play(board, offset, number, batch_id, workers, shard, metadata):
         actor = actors[board]
+        budget = metadata.get("mcts_simulations")
+        search = {"mcts_simulations": budget} if budget else {}
         komi = board.komi
         referee = golden2.referee_contract(komi)
 
@@ -199,26 +206,26 @@ def _run(plan, source, provenance, output, sink, catalog, commit, heartbeat, bou
             from .daoqi_collection import play_games
             engine = partial(play_games, log_dir=output / "runtime/daoqi" / batch_id)
         result = generate_shard(engine, original, actor, play=settings, run_id=run_id,
-                                generation=generation, offset=offset, number=number, checkpoint=source,
+                                generation=generation, offset=offset, number=number, checkpoint=source, budget=budget,
                                 seed=settings["master_seed"], workers=workers, device=plan["execution"]["device"],
                                 referee_options={"referee": referee}, progress=progress)
         rows, diagnostics = [], []
         for r in result.records:
             d = dict(id=r.game_id, moves=len(r.final_action_trace), formal=r.formal_result,
-                     technical=r.technical_termination, error=r.error, komi=komi)
+                     technical=r.technical_termination, error=r.error, komi=komi, **search)
             diagnostics.append(d)
             if r.technical_termination or not r.formal_result:
                 continue
             g = game_targets(r, board=board)
             if not g:
                 continue
-            g["komi"] = komi
+            g.update(komi=komi, **search)
             validate_game(g, board=board, contract=board.target_fingerprint(referee))
             if g["observation"].shape[1:] != board.observation_shape:
                 raise RuntimeError("Unexpected observation shape in collection")
             rows.append((g, list(r.final_action_trace)))
         detail = dict(batch=batch_id, games=len(rows), positions=sum(len(x[0]["z"]) for x in rows),
-                      simulations=simulations, records=diagnostics)
+                      simulations=budget or (caps.full_simulations if caps else settings["mcts_simulations"]), records=diagnostics)
         print(json.dumps(detail), flush=True)
         if len(result.records) != number or len(rows) < max(1, (number * 3 + 3) // 4):
             raise RuntimeError(f"Quality gate failed for {batch_id}")

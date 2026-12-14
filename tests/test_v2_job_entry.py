@@ -56,8 +56,8 @@ def test_arena_permit_bound_to_recorded_event(tmp_path):
             pytest.fail()
 
 
-@pytest.mark.parametrize("broken", [True, False])
-def test_dataset_notifications_and_resume(tmp_path, monkeypatch, broken):
+@pytest.mark.parametrize("broken,mixed", [(True, False), (False, False), (False, True)])
+def test_dataset_notifications_and_resume(tmp_path, monkeypatch, broken, mixed):
     import torch
     from gocube_golden import run_storage
     from gocube_golden.artifact_catalog import ArtifactCatalog
@@ -79,6 +79,8 @@ def test_dataset_notifications_and_resume(tmp_path, monkeypatch, broken):
                 self_play={"generate_only": True, "board_mix": {"16": 1}, "komi": 1.5,
                            "komi_mix": {"1.5": 1, "4.5": 2}, "master_seed": 4,
                            "games_per_iteration": 12, "mcts_simulations": 128})
+    if mixed:
+        plan["self_play"]["mcts_mix"] = {"32": 1, "64": 1}
     from threading import Barrier
     barrier = Barrier(2, timeout=10)
     messages, calls = [], []
@@ -117,7 +119,8 @@ def test_dataset_notifications_and_resume(tmp_path, monkeypatch, broken):
         calls.append(len(kwargs["ids"]))
         if broken:
             raise ValueError("fake failure")
-        return SimpleNamespace(records=[SimpleNamespace(game_id=name, final_action_trace=list(range(50)),
+        position = SimpleNamespace(search_mode="fixed", search_simulations=kwargs["simulations"], training_eligible=True)
+        return SimpleNamespace(records=[SimpleNamespace(game_id=name, positions=[position], final_action_trace=list(range(50)),
             formal_result=True, technical_termination=False, error=None) for name in kwargs["ids"]])
     monkeypatch.setattr(frozen_collection, "selfplay", play)
     with operator_entry(), permits._production_authority(
@@ -158,17 +161,24 @@ def test_dataset_notifications_and_resume(tmp_path, monkeypatch, broken):
         record = catalog.payload["generations"]["1"]
         assert record["transaction"]["effective_config"] == manifest["effective_config"]
         assert record["transaction"]["parent_checkpoint"] == ref.to_dict()
-        assert len(catalog.verify(record["artifact_paths"])) == 4
-        assert len(list((archived / "replay").glob("*.pt"))) == 2
-        assert len(list((archived / "metrics").glob("*.json"))) == 2
+        count = 4 if mixed else 2
+        assert len(catalog.verify(record["artifact_paths"])) == 2 * count
+        shards = list((archived / "replay").glob("*.pt"))
+        assert len(shards) == len(list((archived / "metrics").glob("*.json"))) == count
+        if mixed:
+            rows = [load(path, weights_only=True) for path in shards]
+            assert sorted(row["detail"]["simulations"] for row in rows) == [32, 32, 64, 64]
+            for row in rows:
+                assert all(g["mcts_simulations"] == row["metadata"]["mcts_simulations"]
+                           == row["detail"]["simulations"] for g in row["games"])
         with pytest.raises(ValueError, match="archived"):
             frozen_collection.collect(plan, resolver=resolver, resume=True)
         with pytest.raises(RuntimeError, match="torus16/archive/frozen/manifest.json"):
             discard_lineage(repo_root=tmp_path, lineage_id=ref.lineage_id,
                             reason="synthetic test", useful_result="none")
-    assert sorted(calls) == [4, 8]
-    assert len(messages) == 4
-    assert sum("ARENA COMPLETED" in m for m in messages) == 2
+    assert sorted(calls) == ([2, 2, 4, 4] if mixed else [4, 8])
+    assert len(messages) == 2 * count
+    assert sum("ARENA COMPLETED" in m for m in messages) == count
     assert all("generate_only" in m and "W/L/D" not in m for m in messages)
 
 
