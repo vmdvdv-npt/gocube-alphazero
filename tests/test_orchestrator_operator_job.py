@@ -647,8 +647,24 @@ def test_parent_profile_preserves_budgets_and_explicit_overrides(parent, tmp_pat
     assert "tree_reuse=true" in step["arena_profile"]
     inherited["replay"]["cap"] = 300
     parent.effective_config.config = EffectiveConfig.from_dict(inherited)
-    with pytest.raises(ValueError, match="uncapped replay"):
-        entry.launch_operator_job(raw, runs_root=tmp_path, check_only=True)
+    checked = entry.launch_operator_job(raw, runs_root=tmp_path, check_only=True)
+    assert checked["parameters"]["training"]["replay_cap"] == 300
+    raw["training"].update(replay_cap=None, training_seed=0)
+    raw["arena"] = {"master_seed": 0, "execution": {"games_per_worker": 5, "inference_batch_rows": 51}}
+    step = entry.launch_operator_job(raw, runs_root=tmp_path, check_only=True)["resolved"]["workflow"]["steps"][0]["config"]
+    assert step["effective_config"]["replay"]["cap"] is None
+    assert step["effective_config"]["execution"]["training_master_seed"] == 0
+    assert step["arena_master_seed"] == step["effective_config"]["arena"]["master_seed"] == 0
+    assert step["arena_config"]["games_per_worker"] == 5
+    assert step["arena_config"]["inference_batch_rows"] == 51
+
+
+@pytest.mark.parametrize("invalid", [False, 0, -1, 2.5, "42"])
+def test_invalid_cap(invalid):
+    raw = parameters()
+    raw["training"]["replay_cap"] = invalid
+    with pytest.raises(ValueError, match="replay_cap"):
+        job.parse_job(raw)
 
 
 def test_registration_commit_is_last_and_resume_never_recompiles(parent, tmp_path, monkeypatch):

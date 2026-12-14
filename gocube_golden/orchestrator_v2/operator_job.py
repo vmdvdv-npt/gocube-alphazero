@@ -85,9 +85,14 @@ def _tree_reuse(value, label):
 
 
 def _training(value, *, defaults=TRAINING_DEFAULTS, allow_iterations=True):
-    allowed = (set(TRAINING_DEFAULTS) | {"replay_sampling"}) - (set() if allow_iterations else {"iterations"})
+    allowed = (set(TRAINING_DEFAULTS) | {"replay_sampling", "replay_cap", "training_seed"}) - (set() if allow_iterations else {"iterations"})
     result = {**defaults, **_object(value, allowed, "training")}
     for key, number in result.items():
+        if key == "replay_cap" and number is None:
+            continue
+        if key == "training_seed":
+            _integer(number, key, minimum=0)
+            continue
         if key == "replay_sampling":
             from ..policy_surprise import sampling_setting
             result[key] = sampling_setting(number)
@@ -114,8 +119,11 @@ def _board_size(value):
 
 
 def _arena(value, *, defaults=ARENA_DEFAULTS):
-    result = {**defaults, **_object(value, {*ARENA_DEFAULTS, "tree_reuse", "compare_to_parent", "board_size"}, "arena")}
+    result = {**defaults, **_object(value, {*ARENA_DEFAULTS, "execution", "master_seed", "tree_reuse", "compare_to_parent", "board_size"}, "arena")}
     for key, number in result.items():
+        if key == "execution":
+            result[key] = _match_execution(number, defaults.get("execution", {}))
+            continue
         if key == "board_size":
             _board_size(number)
             continue
@@ -126,7 +134,7 @@ def _arena(value, *, defaults=ARENA_DEFAULTS):
             if type(number) is not bool:
                 raise ValueError("arena.compare_to_parent must be a boolean")
             continue
-        _integer(number, "arena." + key)
+        _integer(number, "arena." + key, minimum=0 if key == "master_seed" else 1)
     if result["games"] % 2 or result["games"] < 64:
         raise ValueError("Production arena requires an even games count >= 64")
     return result
@@ -143,6 +151,18 @@ def _execution_settings(value):
         raise ValueError("Arena inference_batch_wait_ms must be finite and non-negative")
     if result["games_per_worker"] > result["inference_batch_rows"]:
         raise ValueError("Arena batch cap must cover one worker's lanes")
+    return result
+
+
+def _match_execution(value, defaults, *, diagnostic=False):
+    settings = {"workers": 16, "games_per_worker": 4, "inference_batch_rows": 64,
+                "inference_batch_wait_ms": 1.0, **defaults}
+    result = _execution_settings({**settings, **_object(value, set(settings), "Arena execution")})
+    if not diagnostic:
+        from tools.arena_profiles.torus9 import PRODUCTION_MIN_BATCH_ROWS, PRODUCTION_WORKERS
+        if result["workers"] != PRODUCTION_WORKERS or result["inference_batch_rows"] < PRODUCTION_MIN_BATCH_ROWS:
+            raise ValueError(f"production Arena requires {PRODUCTION_WORKERS} workers and "
+                             f"inference_batch_rows >= {PRODUCTION_MIN_BATCH_ROWS}")
     return result
 
 
@@ -195,13 +215,9 @@ def _arena_runs(value, *, defaults):
         else:
             if "startset" in item:
                 raise ValueError("startset overrides require external_player")
-            if "execution" in item:
-                base = _arena_execution(defaults)
-                keys = ("workers", "games_per_worker", "inference_batch_rows", "inference_batch_wait_ms")
-                execution = _execution_settings({**{k: base[k] for k in keys},
-                                                 **_object(item["execution"], set(keys), "Arena execution")})
-                if execution["workers"] != 16 and not item.get("small_diagnostic"):
-                    raise ValueError("production Arena requires 16 workers")
+            if "execution" in item or "execution" in defaults:
+                execution = _match_execution(item.get("execution", {}), defaults.get("execution", {}),
+                                             diagnostic=item.get("small_diagnostic", False))
             reference = item.get("reference")
             if reference == "previous_winner":
                 if not normalized or not normalized[-1].get("select_winner"):
@@ -219,7 +235,7 @@ def _arena_runs(value, *, defaults):
             f"arenas[{index}].mcts_simulations",
         )
         seed = _integer(
-            item.get("master_seed", ARENA_RUN_MASTER_SEED),
+            item.get("master_seed", defaults.get("master_seed", ARENA_RUN_MASTER_SEED)),
             f"arenas[{index}].master_seed",
             minimum=0,
         )
@@ -310,16 +326,20 @@ def new_parameters(value, runs_root):
                      "mcts_simulations": play.get("mcts_simulations"),
                      "updates_per_iteration": train.get("optimizer_steps_per_iteration"),
                      "replay_generations": cfg["replay"].get("generations"),
+                     "replay_cap": cfg["replay"].get("cap"),
+                     **({"replay_sampling": cfg["replay"]["sampling"]} if "sampling" in cfg["replay"] else {}),
                      **{k: train.get(k) for k in ("learning_rate", "batch_size", "gradient_clip")}}
         raw["training"] = {**inherited, **raw["training"]}
         raw["arena"] = {"games": arena.get("games"), "mcts_simulations": arena.get("simulations"),
                         "every_iterations": arena.get("every_generations"),
-                        **{k: arena[k] for k in ("tree_reuse", "board_size", "compare_to_parent") if k in arena},
+                        **{k: arena[k] for k in ("tree_reuse", "board_size", "compare_to_parent", "master_seed", "execution") if k in arena},
                         **raw.get("arena", {})}
         raw["execution"] = {**{k: cfg["execution"][k] for k in EXECUTION_DEFAULTS}, **raw.get("execution", {})}
         settings = {k: play[k] for k in ("rules", "board_mix", "komi_mix", "search_backend", "komi", "tree_reuse") if k in play}
         if "search_mode" not in raw.get("self_play", {}):
             settings.update({k: play[k] for k in ("search_mode", "pcr") if k in play})
+        if "selfplay_master_seed" in cfg["execution"]:
+            settings["master_seed"] = cfg["execution"]["selfplay_master_seed"]
         raw["self_play"] = {**settings, **raw.get("self_play", {})}
     elif profile not in (None, "historical-v1"):
         raise ValueError("profile must be parent or historical-v1")
@@ -505,7 +525,7 @@ def _parse_job(value):
     winner_selection = None
     if raw.get("winner_selection") is not None:
         selection = _object(raw["winner_selection"],
-                            {"candidate", "reference", "games", "mcts_simulations", "master_seed", "tree_reuse", "board_size"},
+                            {"candidate", "reference", "games", "mcts_simulations", "master_seed", "tree_reuse", "board_size", "execution"},
                             "winner_selection")
         winner_selection = _arena_runs(
             [{"id": "winner-selection", **selection}], defaults=arena)[0]
@@ -591,11 +611,13 @@ def _parse_job(value):
         }
         for arm in arms.values():
             arm.pop("iterations")
+            if offline is not None and "training_seed" in arm:
+                raise ValueError("offline arm: unknown fields: training_seed, use ab_tests[].training_seed")
             if arm.get("replay_sampling", {}).get("mode") == "policy_surprise" and offline is None:
                 raise ValueError("replay_sampling is supported only for offline experiments")
         test_arena = _object(
             item.get("arena", {}),
-            {"games", "mcts_simulations", "tree_reuse", "master_seed", "reference", "board_size"},
+            {"games", "mcts_simulations", "tree_reuse", "master_seed", "reference", "board_size", "execution"},
             "ab_test.arena",
         )
         arena_reference = test_arena.pop("reference", None)
@@ -672,7 +694,7 @@ def _parse_job(value):
     if 'final_arena' in raw:
         if not isinstance(training['iterations'], int) or training['iterations'] <= 0 or normalized_tests or winner_selection or raw.get('replay_budget'):
             raise ValueError('final_arena requires finite ordinary training without A/B, selection or replay_budget')
-        item = _object(raw['final_arena'], {'reference', 'games', 'mcts_simulations', 'master_seed', 'tree_reuse', 'board_size'}, 'final_arena')
+        item = _object(raw['final_arena'], {'reference', 'games', 'mcts_simulations', 'master_seed', 'tree_reuse', 'board_size', 'execution'}, 'final_arena')
         final_arena = {k: v for k, v in _arena_runs([{'id': 'final', 'candidate': parent, **item}], defaults=arena)[0].items() if k not in ('id', 'candidate', 'referee')}
     if self_play and "rules" in self_play and any(
         item.get("board_size", 9) != 9 for item in (arena, final_arena or {}, winner_selection or {})
@@ -787,7 +809,7 @@ def _base_config(parent, *, historical_replay=True, board_sizes=None, komi=None)
                 raise ValueError("Checkpoint disagrees with board_mix targets")
             _check_board_models(learner, board_sizes, komi)
         # Offline replay is an experiment input, never an inherited training mode.
-        for key in ("scratch_parent", "offline_ab_replay", "policy_surprise_spec", "policy_surprise_cache", "replay_budget"):
+        for key in ("scratch_parent", "online_seed_override", "offline_training_seed_override", "offline_ab_replay", "policy_surprise_spec", "policy_surprise_cache", "replay_budget"):
             config["extensions"].pop(key, None)
         return config
     root = parent.owner_root
@@ -918,6 +940,13 @@ def _effective(base, training, arena, self_play=None, offline=None):
         optimizer_steps_per_iteration=training["updates_per_iteration"],
         gradient_clip=training["gradient_clip"],
     )
+    if "training_seed" in training:
+        if offline is not None:
+            raise ValueError("use ab_tests[].training_seed for offline replay")
+        cfg["execution"]["training_master_seed"] = training["training_seed"]
+        cfg["extensions"]["online_seed_override"] = True
+    if "replay_cap" in training:
+        cfg["replay"]["cap"] = training["replay_cap"]
     if "replay_sampling" in training:
         cfg["replay"]["sampling"] = training["replay_sampling"]
     cfg["replay"]["generations"] = training["replay_generations"]
@@ -927,6 +956,7 @@ def _effective(base, training, arena, self_play=None, offline=None):
         "komi": cfg["self_play"]["komi"],
         "games": arena["games"],
         "simulations": arena["mcts_simulations"],
+        **{k: arena[k] for k in ("master_seed", "execution") if k in arena},
         "every_generations": arena["every_iterations"],
         "reference_gap": arena["every_iterations"],
         "cpuct": 1.25,
@@ -1025,6 +1055,7 @@ def _arena_execution(arena):
         "inference_batch_rows": 64,
         "inference_batch_wait_ms": 1.0,
         "device": "cuda",
+        **arena.get("execution", {}),
         "strict_production": not arena.get("small_diagnostic", False),
         "monitoring_acceptance": False,
         "min_mean_inference_batch_rows": 0.0,
@@ -1075,7 +1106,6 @@ def _arena_step(job, item, candidate, reference, previous, *, execution_commit):
             "arena_id": item["id"],
         },
     }
-    config["arena_config"].update(item.get("execution", {}))
     if "search_backends" in item:
         config["workload"]["search_backends"] = item["search_backends"]
         for role in ("candidate", "reference"):
@@ -1264,7 +1294,7 @@ def _compile_workflow(job, resolver, execution_commit):
                 "arena_config": _arena_execution(arena),
                 "arena_profile": _arena_profile(dict(arena, komi=next(iter(komis)) if selection else main_config["self_play"]["komi"]),
                                                 rules=job.get("self_play", {}).get("rules") or job.get("self_play", {}).get("referee")),
-                "arena_master_seed": ARENA_RUN_MASTER_SEED,
+                "arena_master_seed": arena.get("master_seed", ARENA_RUN_MASTER_SEED),
                 "arena_workload": {
                     "mode": "diagnostic-only",
                     "gating": "off",
@@ -1299,6 +1329,9 @@ def _compile_workflow(job, resolver, execution_commit):
             weights = {arm["replay_sampling"]["weight"] for arm in test.get("arms", {key:test[key] for key in ("A", "B") if key in test}).values()
                        if arm.get("replay_sampling", {}).get("mode") == "policy_surprise"}
             if weights:
+                variants = test.get("arms") or {name: test[name] for name in ("A", "B")}
+                if any(arm.get("replay_cap", base["replay"].get("cap")) is not None for arm in variants.values()):
+                    raise ValueError("replay_cap conflicts with full-window policy surprise telemetry")
                 if len(weights) != 1:
                     raise ValueError("One historical surprise weight per experiment is supported")
                 from ..policy_surprise import resolve_spec

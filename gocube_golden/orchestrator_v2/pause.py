@@ -38,6 +38,22 @@ class PausePaths:
     def request(self):
         return self.lineage / "control" / "pause.json"
 
+    def boundary_request(self):
+        """Read durable intent at admission, independent of the worker poll timer."""
+        try:
+            return json.loads(self.request.read_text())
+        except FileNotFoundError:
+            return None
+
+    def training_request(self):
+        request = self.boundary_request()
+        if request is not None:
+            return dict(request, operation="pause")
+        try:
+            return dict(json.loads(self.request.with_name("soft-stop.json").read_text()), operation="stop")
+        except FileNotFoundError:
+            return None
+
     @property
     def resume(self):
         return self.request.with_name("resume.json")

@@ -220,7 +220,7 @@ class OrdinaryTrainer(AdaptationTrainer):
             for row in range(self.batch_size):
                 if strata:
                     window = strata[(row + update) % len(strata)]
-                    index = rng.randrange(window.positions)
+                    index = window.draw(rng)
                     game = bisect.bisect_right(window.cumulative, index)
                     indices.append((window[game], index - (window.cumulative[game - 1] if game else 0)))
                     continue
@@ -230,7 +230,7 @@ class OrdinaryTrainer(AdaptationTrainer):
                         raise ValueError("policy_surprise sampling requires verified historical cache")
                     indices.append(self.sampling_telemetry.draw(rng, games))
                     continue
-                index = rng.randrange(count)
+                index = games.draw(rng) if isinstance(games, OrdinaryReplayWindow) else rng.randrange(count)
                 game = bisect.bisect_right(cumulative, index)
                 indices.append((games[game], index - (cumulative[game - 1] if game else 0)))
         if getattr(self, "sampling_telemetry", None) is not None:
@@ -381,6 +381,12 @@ class OrdinaryReplayWindow(Sequence):
     games: tuple
     cumulative: tuple
     positions: int
+    eligible: tuple | None = None
+    rule_windows: tuple = ()
+
+    def draw(self, rng):
+        index = rng.randrange(self.positions)
+        return index if self.eligible is None else self.eligible[index]
 
     @classmethod
     def from_games(cls, games):
@@ -407,6 +413,8 @@ class OrdinaryReplayWindow(Sequence):
 
     @cached_property
     def strata(self):
+        if self.rule_windows:
+            return self.rule_windows
         if not self.games or "profile" not in self.games[0]:
             return ()
         from .torus9_rules import PROFILES
@@ -426,6 +434,26 @@ def read_replay_shard(path, sha, *, contract=FINGERPRINT):
     if raw['contract'] != contract:
         raise ValueError('Replay target contract mismatch')
     return raw
+
+
+def capped_windows(windows, cap, seed, generation):
+    """Limit learner support, preserving the independent board/rule samplers."""
+    total = sum(window.positions for window in windows)
+    if cap is None or cap >= total:
+        return windows
+    if type(cap) is not int or cap < len(windows) or any(not w.positions for w in windows):
+        raise ValueError("replay_cap must cover every nonempty training pool")
+    # Reserve one position per pool, then allocate by largest remainder.
+    capacity = total - len(windows)
+    shares = [(w.positions - 1) * (cap - len(windows)) for w in windows]
+    quotas = [1 + share // capacity for share in shares]
+    order = sorted(range(len(windows)), key=lambda i: -(shares[i] % capacity))
+    for i in order[:cap - sum(quotas)]:
+        quotas[i] += 1
+    rng = random.Random(f"replay-cap-v1/{seed}/{generation}")
+    return tuple(OrdinaryReplayWindow(w.games, w.cumulative, n,
+                                      tuple(sorted(rng.sample(range(w.positions), n))))
+                 for w, n in zip(windows, quotas))
 
 
 def load_replay(buckets, *, split, contract=None, board=TORUS9, mix=None):
@@ -526,9 +554,8 @@ def validate_config(config):
     board = BoardSpec(**config.compatibility['board_spec']) if 'board_spec' in config.compatibility else TORUS9
     if (config.compatibility.get('input_channels') != board.input_channels
             or config.topology != board.name or config.self_play.get('komi') != board.komi
-            or config.replay.get('cap') is not None
             or tuple(config.compatibility.get('observation_shape', board.observation_shape)) != board.observation_shape):
-        raise ValueError('Ordinary training requires a matching topology, komi, observation and uncapped replay')
+        raise ValueError('Ordinary training requires a matching topology, komi and observation')
     if config.compatibility.get('architecture_id') == MLV_ARCHITECTURE_ID:
         multi_value.check_condition(board.width, board.komi)
         multi_value.check_condition(config.arena.get('board_size', 9), config.arena.get('komi', board.komi))
@@ -599,7 +626,15 @@ def validate_config(config):
     for values, expected_values in ((config.self_play, search), (config.execution, execution)):
         if any(values.get(k, v) != v for k, v in expected_values.items()):
             raise ValueError('Unsupported 5CH search/execution override')
-    board_mix(config)
+    mix = board_mix(config)
+    cap = config.replay.get("cap")
+    if cap is not None:
+        pools = len(mix.games) if mix else (2 if config.self_play.get("rules") == "mixed" else 1)
+        if type(cap) is not int or cap < pools:
+            raise ValueError(f"replay_cap must be an integer >= {pools} or null")
+        if (config.extensions.get("policy_surprise_spec") or config.extensions.get("replay_budget")
+                or (config.replay.get("sampling") or {}).get("mode") == "policy_surprise"):
+            raise ValueError("replay_cap requires uniform sampling without full-window diagnostics")
     if config.training.get('lr_scheduler') is not None:
         raise ValueError('Ordinary block requires a fixed LR')
     return board
@@ -768,13 +803,19 @@ def run_generation(resolved):
     first_offline_generation = min((int(row['generation']) for row in offline_rows), default=None)
     # Only the first candidate starts from a checkpoint saved with the old seed.
     allow_seed_change = offline_seed_override and generation == first_offline_generation
+    if cfg.extensions.get("online_seed_override") is True and offline is None:
+        allow_seed_change = parent.ref.lineage_id != root.name
+    load_seed = seed
+    if allow_seed_change and "scratch_parent" in cfg.extensions:
+        load_seed = parent.effective_config.config.training["training_seed"]
     trainer = OrdinaryTrainer(parent.path, learning_rate=cfg.training['learning_rate'],
                                gradient_clip=cfg.training.get('gradient_clip', 1.0),
                                batch_size=cfg.training['batch_size'],
-                               seed=seed, device=device, replay_sampling=cfg.replay.get("sampling"),
+                               seed=load_seed, device=device, replay_sampling=cfg.replay.get("sampling"),
                                allow_seed_change=allow_seed_change,
                                transfer_to=board if cfg.compatibility.get('architecture_id') in KOMI_ARCHITECTURE_IDS else None,
                                allow_size_s0=mix is not None and 'scratch_parent' in cfg.extensions)
+    trainer.seed = seed
     raw_parent = torch.load(parent.path, map_location='cpu', weights_only=True)
     if board == TORUS9_RULES:
         trainer.enable_rule_inputs()
@@ -947,6 +988,19 @@ def run_generation(resolved):
                 totals["mean_moves"] = totals["moves"] / totals["games"]
                 fresh_stats[key] = totals
             baseline_rules = evaluate_rules(trainer, validation, profiles)
+        available = games.positions
+        cap = cfg.replay.get("cap")
+        if cap is not None:
+            if mix:
+                keys = sorted(windows)
+                limited = capped_windows([windows[k] for k in keys], cap, seed, generation)
+                windows = dict(zip(keys, limited))
+            elif games.strata:
+                limited = capped_windows(games.strata, cap, seed, generation)
+                games = OrdinaryReplayWindow(games.games, games.cumulative, sum(w.positions for w in limited),
+                                             rule_windows=limited)
+            else:
+                games, = capped_windows((games,), cap, seed, generation)
         rolling_path = root / 'replay' / f'rolling-after-{generation:02d}.jsonl'
         atomic_write_text(rolling_path, ''.join(json.dumps(b,sort_keys=True)+'\n' for b in buckets))
         if cfg.extensions.get('policy_surprise_spec') is not None:
@@ -1093,7 +1147,8 @@ def run_generation(resolved):
         summary_path = root / f'iter-{generation:02d}-summary.json'
         summary = {'status':'COMPLETED','generation':generation,'games':games_count,'updates':updates,
                    'learning_rate':cfg.training['learning_rate'],'replay_generations':len(buckets),
-                   'replay_positions':sum(len(g['score']) for g in games),
+                   'replay_positions': min(cap, available) if cap is not None else available,
+                   'replay_available_positions': available, 'replay_cap': cap,
                    'validation':result_validation,'checkpoint_reload_verified':True}
         summary.update(performance, offline_replay=offline is not None)
         if mix:
@@ -1106,12 +1161,13 @@ def run_generation(resolved):
             } for key, window in windows.items()}
         if board == TORUS9_RULES:
             summary['rule_sampling'] = 'equal-rules-uniform-positions-v1'
+            profile_counts = {w[0]['profile']: w.positions for w in games.strata or (games,)}
             summary['rules'] = {key: {
                 'fresh': fresh_stats[key],
                 'baseline_validation': baseline_rules[key],
                 'validation': validation_rules[key],
                 'replay_games': sum(g['profile'] == key for g in games),
-                'replay_positions': sum(len(g['score']) for g in games if g['profile'] == key),
+                'replay_positions': profile_counts[key],
                 'validation_games': sum(g['profile'] == key for g in validation),
             } for key in referee['profiles']}
         if caps and offline is None:

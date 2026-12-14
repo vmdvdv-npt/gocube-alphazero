@@ -37,7 +37,6 @@ from .execution_permit import (
     require_child_execution_permit,
 )
 from .experiment_plan import ExperimentConfig
-from ..scenarios.calibration import CalibrationArm, CalibrationRunner
 from ..scenarios.experiment.runner import ExperimentRunnerV2
 from .immutable_runtime import execution_commit_from_lineage, resolve_execution_commit
 from .supervisor import supervision_policy_for
@@ -109,7 +108,6 @@ _ARENA_CONTROLLER_MODES = frozenset({
     "workflow",
     "continuous",
     "experiment",
-    "calibration",
     "performance-tuning",
     "test",
 })
@@ -406,145 +404,6 @@ def run_arena_from_config(payload: Mapping[str, object], *, runs_root: str | Pat
             return runner.run(request)  # type: ignore[attr-defined]
     finally:
         flush_all()
-
-
-def _calibration_result_record(
-    result: object,
-    *,
-    request: ArenaRunRequest,
-    arm: Mapping[str, object],
-    arm_index: int,
-) -> dict[str, object]:
-    """Persist the small, JSON-only result contract used by workflow refs."""
-    if isinstance(result, Mapping):
-        summary_value = result.get("summary", result)
-        summary = dict(summary_value) if isinstance(summary_value, Mapping) else {}
-        identity_value = result.get("identity", request.identity if hasattr(request, "identity") else {})
-        evaluation_id = result.get("evaluation_id", arm.get("evaluation_id", f"calibration-arm-{arm_index}"))
-        evaluation_fingerprint = result.get("evaluation_fingerprint")
-        validity = str(result.get("validity", summary.get("validity", "INVALID"))).upper()
-    else:
-        summary_value = getattr(result, "summary", {})
-        summary = dict(summary_value) if isinstance(summary_value, Mapping) else {}
-        raw_identity = getattr(result, "identity", None)
-        identity_value = raw_identity.to_dict() if hasattr(raw_identity, "to_dict") else raw_identity
-        evaluation_id = getattr(result, "evaluation_id", f"calibration-arm-{arm_index}")
-        evaluation_fingerprint = getattr(result, "evaluation_fingerprint", None)
-        validity = str(getattr(result, "validity", summary.get("validity", "INVALID"))).upper()
-    if not isinstance(identity_value, Mapping):
-        identity_value = {}
-    if evaluation_fingerprint is None:
-        evaluation_fingerprint = identity_value.get("fingerprint")
-    scientific = dict(request.scientific_contract or {})
-    if not scientific:
-        from tools.arena_profiles import get_profile
-        scientific = dict(get_profile(request.profile).scientific_contract(request.config))
-    komi = scientific.get("komi", arm.get("komi"))
-    wld = summary.get("W/L/D")
-    if isinstance(wld, (list, tuple)) and len(wld) == 3:
-        black_wins, white_wins, draws = (int(wld[0]), int(wld[1]), int(wld[2]))
-    else:
-        black_wins = int(summary.get("black_wins", summary.get("candidate_wins", 0)))
-        white_wins = int(summary.get("white_wins", summary.get("reference_wins", 0)))
-        draws = int(summary.get("draws", 0))
-    valid_games = int(summary.get("valid_games", summary.get("games_valid", black_wins + white_wins + draws)))
-    black_win_rate = (black_wins / valid_games) if valid_games else float("nan")
-    if not math.isfinite(black_win_rate):
-        metrics: dict[str, object] = {"valid_games": valid_games}
-    else:
-        metrics = {
-            "games": int(summary.get("games", summary.get("games_requested", valid_games))),
-            "valid_games": valid_games,
-            "black_wins": black_wins,
-            "white_wins": white_wins,
-            "draws": draws,
-            "black_win_rate": black_win_rate,
-            "bias": abs(black_win_rate - 0.5),
-        }
-    return {
-        "schema": "gocube-orchestrator-v2-calibration-result-v1",
-        "arm_index": arm_index,
-        "arm_id": arm.get("id", arm_index),
-        "parameters": scientific,
-        "komi": komi,
-        "evaluation_id": str(evaluation_id),
-        "result_id": str(evaluation_id),
-        "evaluation_fingerprint": evaluation_fingerprint,
-        "identity": dict(identity_value),
-        "validity": validity,
-        "metrics": metrics,
-        "summary": summary,
-        # This is a compact config contract, never a model/replay artifact.
-        "effective_config": request.candidate.effective_config.config.to_dict(),
-    }
-
-
-def run_calibration_from_config(payload: Mapping[str, object], *, runs_root: str | Path | None = None, arena_runner: object | None = None) -> list[dict[str, object]]:
-    _require_file_backed_entrypoint()
-    _require_workflow_owner()
-    raw = payload.get("calibration", payload)
-    if not isinstance(raw, Mapping):
-        raise ValueError("calibration config must be an object")
-    arms = raw.get("arms")
-    if not isinstance(arms, list) or not arms:
-        raise ValueError("calibration run-spec requires a non-empty arms list")
-    calibration_id = str(raw.get("calibration_id", "calibration"))
-    scenario_arms: list[CalibrationArm] = []
-    for index, arm in enumerate(arms):
-        if not isinstance(arm, Mapping):
-            raise ValueError("each calibration arm must be an object")
-        scenario_arms.append(CalibrationArm(str(arm.get("id", index)), dict(arm)))
-
-    def execute_arm(scenario_arm: CalibrationArm, index: int) -> dict[str, object]:
-        arm = scenario_arm.request
-        merged = dict(raw)
-        merged.pop("arms", None)
-        merged.update(arm)
-        merged.setdefault("comparison", f"{calibration_id}:arm:{index}")
-        resolver = ArtifactResolver(runs_root)
-        request = _standalone_arena_request(merged, resolver)
-        runner = arena_runner or ArenaRunnerV2()
-        if hasattr(runner, "supervisor_policy"):
-            setattr(runner, "supervisor_policy", supervision_policy_for(raw, "calibration"))
-        evaluation_id = runner._evaluation_id(request) if isinstance(runner, ArenaRunnerV2) else f"{calibration_id}-arm-{index}"
-        root = resolver.runs_root / request.evaluation_topology / "evaluations" / evaluation_id
-        notifier = TelegramNotifier(_notification_paths(root))
-        if hasattr(runner, "notifier"):
-            setattr(runner, "notifier", notifier)
-        if hasattr(runner, "event_sink"):
-            setattr(runner, "event_sink", notifier)
-        try:
-            try:
-                coerce_event_sink(notifier).publish(
-                    operator_event(
-                        "CALIBRATION_STARTED",
-                        topology=request.candidate.topology,
-                        owner_type="experiment",
-                        owner_id=calibration_id,
-                        action_id=f"{calibration_id}:arm:{evaluation_id}",
-                        payload={
-                            "calibration_id": calibration_id,
-                            "arm": arm.get("id", index),
-                            "profile": request.profile,
-                            "games": request.config.games,
-                        },
-                        correlation_id=calibration_id,
-                    )
-                )
-            except Exception:
-                pass
-            with _authority(mode="calibration", topology=request.candidate.topology, run_id=evaluation_id):
-                result = runner.run(request)  # type: ignore[attr-defined]
-                return _calibration_result_record(
-                    result,
-                    request=request,
-                    arm=arm,
-                    arm_index=index,
-                )
-        finally:
-            flush_all()
-
-    return CalibrationRunner(scenario_arms, execute_arm).run()
 
 
 def run_continuous_from_config(payload: Mapping[str, object], *, runs_root: str | Path | None = None, allow_code_rollover: bool | None = None, **runner_kwargs: Any) -> object:
@@ -870,18 +729,11 @@ def _launch_durable_workflow_controller(
     payload = load_v2_config(config_path)
     spec = _workflow_spec_from_payload(payload)
     root = runs_root.resolve() / spec.topology / "orchestration" / "workflows" / spec.workflow_id
-    controller_path = root / "runtime" / "controller.json"
-    if controller_path.is_file():
-        try:
-            current = json.loads(controller_path.read_text(encoding="utf-8"))
-            pid = int(current["pid"])
-            process_group = int(current["process_group"])
-            if os.getpgid(pid) == process_group:
-                raise RuntimeError(
-                    f"workflow {spec.workflow_id!r} already has a live controller {pid}"
-                )
-        except (OSError, KeyError, TypeError, ValueError, ProcessLookupError):
-            pass
+    # The lease PID can be reused. The kernel lock and READY handshake
+    # decide admission, including a worker orphaned before publication.
+    from .operator_pause import workflow_busy
+    if (root / "workflow.lock").exists() and workflow_busy(root):
+        raise RuntimeError(f"workflow {spec.workflow_id!r} already has a live controller or worker")
     root.mkdir(parents=True, exist_ok=True)
     log_path = root / "controller.log"
     command = [
@@ -984,6 +836,14 @@ def _require_committed_job_code() -> None:
         raise ValueError("Operator jobs require committed implementation code and launch guide; commit/review changes before launching")
 
 
+def require_writer_runtime(runtime, spec):
+    """Never silently upgrade or start an unfenced historical writer."""
+    if any(step.action in {"continuous_training", "experiment", "frozen_collection"} for step in spec.steps):
+        source = runtime.path / "gocube_golden/orchestrator_v2/workflow.py"
+        if not source.is_file() or "WRITER_LOCK_PROTOCOL = 1" not in source.read_text().splitlines():
+            raise ValueError("pinned runtime lacks writer lock protocol, execution pin unchanged")
+
+
 def launch_operator_job(payload: Mapping[str, object], *, runs_root: str | Path | None = None,
                         check_only: bool = False, resume_only: bool = False,
                         recover_runtime: bool = False) -> dict[str, object]:
@@ -1077,8 +937,17 @@ def launch_operator_job(payload: Mapping[str, object], *, runs_root: str | Path 
         workflow_state = plan_root.parent.parent / "workflows" / normalized["run_id"] / "state.json"
         if registered is not None and workflow_state.is_file() and not resume_only:
             state = load_v2_config(workflow_state)
-            if state["state"] == "PAUSED" and state.get("boundary_control"):
-                raise ValueError("workflow is paused, use resume")
+            if state["state"] == "SOFT_STOPPED" or (state["state"] == "PAUSED" and state.get("boundary_control")):
+                raise ValueError("workflow is paused or soft-stopped, use resume")
+        resolved_spec = _workflow_spec_from_payload(resolved)
+        if recover_runtime:
+            from .operator_recovery import recover_generation_runtime
+
+            runtime = recover_generation_runtime(spec=resolved_spec, runs_root=root, repo_root=_repo_root(), commit=commit)
+        else:
+            runtime = ImmutableRuntimeManager(_repo_root()).ensure(commit)
+        if not new_registration and hasattr(runtime, "path"):
+            require_writer_runtime(runtime, resolved_spec)
         if resume_only and arena_workflow:
             from .operator_pause import arena_control
             status = arena_control(payload, root)
@@ -1096,13 +965,6 @@ def launch_operator_job(payload: Mapping[str, object], *, runs_root: str | Path 
                 raise ValueError("operator pause is pending or confirmed; use resume")
             # Recover the existing request after controller loss. The request
             # remains in place while the supervisor reconciles its owned child.
-        resolved_spec = _workflow_spec_from_payload(resolved)
-        if recover_runtime:
-            from .operator_recovery import recover_generation_runtime
-
-            runtime = recover_generation_runtime(spec=resolved_spec, runs_root=root, repo_root=_repo_root(), commit=commit)
-        else:
-            runtime = ImmutableRuntimeManager(_repo_root()).ensure(commit)
         if new_registration:
             atomic_write_text(plan_root / "operator-guide.json", canonical_json(guide) + "\n", strict=True)
         # Publish the pin last. Until then there is no launchable registration.
@@ -1209,11 +1071,6 @@ def run_workflow_from_config(
         )
         return _workflow_arena_result(result, resolver=workflow_resolver)
 
-    def calibration_action(*, config, **_):
-        return run_calibration_from_config(
-            {"calibration": action_config(config)}, runs_root=runs_root, **arena_kwargs
-        )
-
     def training_action(*, config, **_):
         if "offline_scratch" in config:
             from .scratch_run import run
@@ -1255,9 +1112,8 @@ def run_workflow_from_config(
     handlers.setdefault("frozen_collection", dataset_action)
     handlers.setdefault("learning_curve", learning_curve_action)
     # These adapters intentionally call the already-existing entrypoints.  A
-    # workflow is not a second implementation of Arena/training/calibration.
+    # workflow is not a second implementation of Arena/training.
     handlers.setdefault("arena", arena_action)
-    handlers.setdefault("calibration", calibration_action)
     handlers.setdefault("continuous_training", training_action)
     handlers.setdefault(
         "experiment",
@@ -1461,6 +1317,6 @@ if __name__ == "__main__":
 
 
 __all__ = [
-    "load_v2_config", "run_arena_from_config", "run_calibration_from_config", "run_continuous_from_config",
+    "load_v2_config", "run_arena_from_config", "run_continuous_from_config",
     "run_experiment_from_config", "run_workflow_from_config", "drain_notifications",
 ]

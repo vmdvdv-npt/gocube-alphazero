@@ -25,6 +25,7 @@ import uuid
 
 from ..process_supervision import atomic_write_json
 from ..provenance import sha256_fingerprint
+from .pause import PausePaths
 
 
 WORKFLOW_SCHEMA = "gocube-orchestrator-v2-workflow-v1"
@@ -488,6 +489,16 @@ def pending_control(root, state):
     return None if request == state.get("consumed_control") else request
 
 
+def recovering_training_stop(path):
+    """Replay a lineage receipt lost before its workflow state was committed."""
+    boundary = current_arena_boundary()
+    if boundary is None or not path.is_file():
+        return False
+    request = json.loads(path.read_text())
+    return (request.get("id") is not None
+            and request["id"] != boundary.state.get("resumed_request_id"))
+
+
 def operation_boundary():
     """Called only between committed units, never while a child may be live."""
     boundary = current_arena_boundary()
@@ -519,7 +530,7 @@ class ArenaBoundary:
         if request is None:
             return
         status = "PAUSED" if request["operation"] == "pause" else "SOFT_STOPPED"
-        self.state.update(state=status, consumed_control=request, boundary_control=True)
+        self.state.update(state=status, consumed_control=request, acknowledged_request=request, boundary_control=True)
         record = self.state["steps"][self.step.step_id]
         if record["status"] == "RUNNING":
             record["status"] = status
@@ -548,7 +559,7 @@ class ArenaBoundary:
             completed = self.state.setdefault("completed_arenas", {})
             completed.setdefault(match["step"], {})[match["name"]] = valid
             if request:
-                self.state["consumed_arena_stop"] = request
+                self.state["consumed_arena_stop"] = self.state["acknowledged_request"] = request
             if request and valid and not match["last"]:
                 self.state["state"] = "SOFT_STOPPED"
                 owner = self.state["steps"][match["step"]]
@@ -574,6 +585,36 @@ def embedded_arenas(boundary):
 
 def current_arena_boundary():
     return _active_boundary.get()
+
+
+# flock belongs to the open file description. Keep it across exec even
+# when the controller dies between Popen and active-child publication.
+WRITER_LOCK_PROTOCOL = 1
+_writer_fds = ContextVar("workflow_writer_fds", default=())
+
+
+@contextmanager
+def evaluation_lock(output):
+    """Serialize identity checks, recovery and publication across workflows."""
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with (output.parent / f".{output.name}.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise WorkflowError(f"evaluation {output.name} is already running") from exc
+        token = _writer_fds.set((*_writer_fds.get(), lock.fileno()))
+        try:
+            yield
+        finally:
+            _writer_fds.reset(token)
+
+
+def supervised_popen(*args, **kwargs):
+    import subprocess
+    descriptors = _writer_fds.get()
+    if descriptors:
+        kwargs["pass_fds"] = (*kwargs.get("pass_fds", ()), *descriptors)
+    return subprocess.Popen(*args, **kwargs)
 
 
 class WorkflowRunner:
@@ -608,9 +649,11 @@ class WorkflowRunner:
                 for arm in step.config.get("arms", ()):
                     if isinstance(arm, Mapping):
                         owners.add(arm.get("lineage_id"))
+        descriptors = []
         with ExitStack() as locks:
             def acquire(path):
                 handle = locks.enter_context(path.open("a+"))
+                descriptors.append(handle.fileno())
                 try:
                     fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError as exc:
@@ -622,6 +665,15 @@ class WorkflowRunner:
                 directory.mkdir(exist_ok=True)
                 for name in sorted(owners - {None}):
                     acquire(directory / (_component(name, "lineage") + ".lock"))
+                    # Older workers did not inherit the lineage lock.
+                    active = self.root.parents[2] / "active" / name / "runtime/active-child.json"
+                    if active.is_file():
+                        from ..process_supervision import process_group_exists
+                        group = json.loads(active.read_text())["process_group"]
+                        if type(group) is not int or group <= 1 or process_group_exists(group):
+                            raise WorkflowError(f"{name} has an unresolved supervised child")
+            token = _writer_fds.set(tuple(descriptors))
+            locks.callback(_writer_fds.reset, token)
             with WorkflowControllerLease(self.root, self.spec.workflow_id) if controller else nullcontext():
                 yield
 
@@ -849,6 +901,15 @@ class WorkflowRunner:
         return (isinstance(exc, WorkflowDecisionRequired)
                 or "supervisor-stop.json" in text or "durable supervisor stop" in text)
 
+    def _acknowledge_training(self, state):
+        if len(self.spec.steps) != 1 or self.spec.steps[0].action != "continuous_training":
+            return
+        outputs = state["steps"][self.spec.steps[0].step_id].get("outputs") or {}
+        if outputs.get("lineage_root"):
+            request = PausePaths(Path(outputs["lineage_root"])).training_request()
+            if request and request.get("id"):
+                state["acknowledged_request"] = request
+
     def run(self, *, on_acquired=None) -> Mapping[str, object]:
         from .execution_permit import require_job_entry
         require_job_entry()
@@ -863,7 +924,11 @@ class WorkflowRunner:
             state["state"] = "RUNNING"
             state["arena_stop_protocol"] = 2
             state["control_protocol"] = 1
+            state["writer_lock_protocol"] = WRITER_LOCK_PROTOCOL
             state.pop("boundary_control", None)
+            receipt = state.pop("acknowledged_request", None)
+            if receipt:
+                state["resumed_request_id"] = receipt.get("id")
             self._persist(state, strict=True)
             if on_acquired is not None:
                 on_acquired()
@@ -983,8 +1048,10 @@ class WorkflowRunner:
                                 raise WorkflowError("training returned an unfinished or failed state")
                         if (step.action == "continuous_training" and isinstance(result, Mapping)
                                 and result.get("state") in ("PAUSED", "SOFT_STOPPED")):
-                            record["status"] = state["state"] = result["state"]
-                            self._persist(state, strict=True)
+                            with arena_boundary_lock(self.root):
+                                record["status"] = state["state"] = result["state"]
+                                self._acknowledge_training(state)
+                                self._persist(state, strict=True)
                             return state
                         record["status"] = "COMPLETED"
                         completed_at = _now()
@@ -1094,7 +1161,8 @@ class WorkflowRunner:
                     with arena_boundary_lock(self.root):
                         request = pending_control(self.root, state)
                         if request:
-                            state["consumed_control"] = request
+                            state["consumed_control"] = state["acknowledged_request"] = request
+                        self._acknowledge_training(state)
                         state["state"] = "COMPLETED"
                         state["completed_at"] = state.get("completed_at", _now())
                         self._persist(state, strict=True)

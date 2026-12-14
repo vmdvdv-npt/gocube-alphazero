@@ -16,6 +16,7 @@ import subprocess
 import sys
 import time
 
+from .workflow import supervised_popen
 from ..artifact_graph import validate_generation_commit
 from ..process_supervision import atomic_write_text
 from ..process_supervision import start_owned_child
@@ -154,7 +155,7 @@ class ProductionTrainOne:
                                      attempt=attempt) as permit:
             env["AZ_V2_EXECUTION_PERMIT"] = canonical_json(dict(permit))
             env["AZ_V2_EXECUTION_PERMIT_KEY"] = os.environ["AZ_V2_EXECUTION_PERMIT_KEY"]
-            return start_owned_child(command, cwd=runtime.path, env=env, popen=subprocess.Popen)
+            return start_owned_child(command, cwd=runtime.path, env=env, popen=supervised_popen)
 
     def prepare_replay_cache(self, **kwargs):
         from .replay_preparation import prepare_replay_cache
@@ -244,7 +245,7 @@ class ProductionTrainOne:
                     command,
                     cwd=runtime.path,
                     env=env,
-                    popen=subprocess.Popen,
+                    popen=supervised_popen,
                 )
 
         def paused_child_completed():
@@ -389,5 +390,5 @@ def launch_learning_curve_worker(*, command, runtime, output, run_id, attempt):
         env = runtime.environment(os.environ)
         with (output / 'worker.log').open('ab') as log:
             def popen(*args, **kwargs):
-                return subprocess.Popen(*args, stdout=log, stderr=subprocess.STDOUT, **kwargs)
+                return supervised_popen(*args, stdout=log, stderr=subprocess.STDOUT, **kwargs)
             return start_owned_child(command, cwd=runtime.path, env=env, popen=popen)

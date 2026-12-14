@@ -93,8 +93,13 @@ def test_hidden_workflow_controller_requires_operator_job_permit(monkeypatch: py
         production_entrypoint._require_operator_workflow_controller({})
 
 
-@pytest.mark.parametrize("action", ["continuous", "experiment", "calibration"])
+@pytest.mark.parametrize("action", ["continuous", "experiment"])
 def test_direct_action_cannot_mint_its_own_authority(tmp_path, action):
     with pytest.raises(RuntimeError, match="workflow controller"):
         getattr(production_entrypoint, f"run_{action}_from_config")({}, runs_root=tmp_path)
     assert not list(tmp_path.iterdir())
+
+
+
+def test_removed_calibration_cannot_mint_authority():
+    assert not hasattr(production_entrypoint, "run_calibration_from_config")

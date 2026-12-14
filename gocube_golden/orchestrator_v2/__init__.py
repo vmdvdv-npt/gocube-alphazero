@@ -71,20 +71,6 @@ from .arena_runner import (  # noqa: F401
     ArenaRunnerV2,
     torus9_startset_ref,
 )
-from ..performance_tuning import (  # noqa: F401,E402
-    Decision,
-    DecisionType,
-    FailureCategory,
-    MeasurementBudget,
-    Mode,
-    Observation,
-    PerformanceTuningRunner,
-    Plan,
-    SelectedProfile,
-    assess_observation,
-    choose_next,
-    select_profile,
-)
 from .workflow import (  # noqa: F401
     WORKFLOW_SCHEMA,
     WORKFLOW_STATE_SCHEMA,

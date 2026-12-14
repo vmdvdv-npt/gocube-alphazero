@@ -130,7 +130,11 @@ def test_operator_stop_commits_result_and_resumes_once(monkeypatch, tmp_path, ca
     def arena(config, **kwargs):
         seen.append((config["candidate_label"], config["reference_label"]))
         if len(seen) == 1:
-            assert command("stop-after-arena")["stop_requested"]
+            pending = command("stop-after-arena")
+            assert pending["stop_requested"] and not pending["safe_to_shutdown"]
+            assert command("stop-after-arena")["request_id"] == pending["request_id"]
+            with pytest.raises(ValueError, match="another operator request"):
+                command("pause")
             assert command("stop-after-arena")["last_started"] == "arena-1"
         elif len(seen) == 2:
             assert not command("status")["stop_requested"]
@@ -148,7 +152,9 @@ def test_operator_stop_commits_result_and_resumes_once(monkeypatch, tmp_path, ca
     if chain:
         assert stopped["steps"]["winner-1"]["outputs"]["selected"]["checkpoint_id"] == "S3"
     assert stopped["steps"]["arena-2"]["attempts"] == 0
-    assert command("status")["controller_active"] is False
+    status = command("status")
+    assert not status["controller_active"] and status["safe_to_shutdown"]
+    assert status["acknowledged_request_id"] == stopped["consumed_arena_stop"]["id"]
     assert command("stop-after-arena")["state"] == "SOFT_STOPPED"
     assert command("resume")["runtime"] == "a" * 40
     assert run()["state"] == "COMPLETED"

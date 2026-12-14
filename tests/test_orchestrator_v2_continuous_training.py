@@ -891,3 +891,20 @@ def test_technical_arena_blocks_next_generation(tmp_path, monkeypatch):
     with pytest.raises((ValueError, RuntimeError), match="invalid Arena|validity"):
         runner.run()
     assert train.calls == [21]
+
+
+def test_pause_at_generation_commit_precedes_arena_without_poll_delay(tmp_path):
+    import time
+    from gocube_golden.process_supervision import atomic_write_json
+    from gocube_golden.orchestrator_v2.pause import PausePaths
+
+    runner, train, arena, _, _ = _runner(tmp_path, generations=2, cadence=1)
+
+    def pause_at_commit(*, parent, config, output_lineage):
+        child = train(parent=parent, config=config, output_lineage=output_lineage)
+        atomic_write_json(PausePaths(output_lineage.root).request, {"id": "now", "requested_at": time.time()})
+        return child
+
+    runner.train_one = pause_at_commit
+    assert runner.run().state == "PAUSED"
+    assert train.calls == [21] and not arena.requests

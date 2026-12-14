@@ -680,3 +680,22 @@ def test_successful_generation_waits_for_descendants_without_termination(tmp_pat
     process = None if reattached else SimpleNamespace(poll=lambda: 0)
     assert runner._monitor(child, process) == 0
     assert waits == [runner.policy.poll_interval_seconds] * 2
+
+
+@pytest.mark.parametrize("birth", ["prior-boot:42", None])
+def test_reused_pid_or_legacy_identity_never_signalled(tmp_path, birth):
+    supervisor = _supervisor(tmp_path, command=[sys.executable, "-c", "import time; time.sleep(15)"])
+    process, child = supervisor._start(1)
+    try:
+        assert child.birth
+        record = child.to_dict(tmp_path)
+        record["birth"] = birth
+        atomic_write_json(supervisor.active_child_path, record)
+        assert supervisor.plan().action == SupervisorAction.STOP
+        assert not supervisor.run_once().success
+        with pytest.raises(SupervisorIntegrityError):
+            supervisor.reconcile_completed_execution()
+        assert process.poll() is None
+    finally:
+        process.terminate()
+        process.wait(timeout=5)

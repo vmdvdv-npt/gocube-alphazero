@@ -136,6 +136,9 @@ def run(plan, resolver, *, sink_factory, arena_action, worker=supervised):
 
     if state["state"] == "SOFT_STOPPED":
         resolver.checkpoint(state["checkpoint"])
+        from .workflow import recovering_training_stop
+        if recovering_training_stop(stop_path):
+            return result()
         stop_path.unlink(missing_ok=True)
         persist(state="RUNNING")
     if state["state"] == "PAUSED":

@@ -596,3 +596,21 @@ def test_nested_arena_stop_reuses_committed_result(tmp_path, action):
     assert workflow.run()["state"] == "COMPLETED"
     assert calls == ["engine", "after"]
     assert arena_control(payload, tmp_path)["completed_comparisons"] == 1
+
+
+def test_same_evaluation_excludes_second_writer_before_result(tmp_path):
+    from gocube_golden.orchestrator_v2.workflow import WorkflowError
+
+    request = _request(tmp_path)
+    calls = []
+
+    def engine(**kwargs):
+        calls.append(kwargs["run_id"])
+        with pytest.raises(WorkflowError, match="already running"):
+            other.run(request)
+        return _fake_engine(**kwargs)
+
+    other = ArenaRunner(engine=lambda **kw: pytest.fail("duplicate evaluation"), runs_root=tmp_path)
+    first = ArenaRunner(engine=engine, runs_root=tmp_path).run(request)
+    assert other.run(request).evaluation_id == first.evaluation_id
+    assert calls == [first.evaluation_id]

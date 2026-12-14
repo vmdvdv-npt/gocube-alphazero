@@ -51,7 +51,7 @@ def format_training_started(*, topology: str, lineage_id: str, parent_label: str
     _line(lines, "Network", network)
     _line(lines, "Arena komi" if "komi_mix" in self_play else "Komi", _pick(self_play, "komi"))
     if not offline:
-        _line(lines, "Судья", _pick(_pick(self_play, "referee"), "name") or "Golden GoCube")
+        _line(lines, "Судья", _pick(_pick(self_play, "referee"), "name", "id") or "Golden GoCube")
     _line(lines, "Mode", "offline replay" if offline else "online training")
     lines.extend(["", "Self-play:"])
     if offline:
@@ -62,16 +62,21 @@ def format_training_started(*, topology: str, lineage_id: str, parent_label: str
         if selfplay_sims is not None or self_play.get('search_mode') == 'pcr':
             lines.append(search_description(self_play))
         _line(lines, "Tree reuse", "ON" if self_play.get("tree_reuse", False) else "OFF")
+        _line(lines, "Workers", _pick(execution, "workers"))
+        _line(lines, "Search backend", _pick(self_play, "search_backend"))
+        _line(lines, "Self-play seed", _pick(execution, "selfplay_master_seed"))
         _line(lines, "Contexts", contexts)
     lines.extend(["", "Training:"])
     if lr is not None:
         lines.append(f"LR={lr}")
+    _line(lines, "Training seed", _pick(execution, "training_master_seed"))
     _line(lines, "Steps", steps)
     _line(lines, "Batch", batch)
     _line(lines, "Gradient clip", gradient_clip)
     lines.extend(["", "Replay:"])
     if offline:
         lines.append("Historical replay manifests (no new self-play)")
+        _line(lines, "Position cap", replay_cap)
     elif replay_generations is not None or replay_cap is not None:
         cap_text = "no position cap" if replay_cap is None else f"{replay_cap} positions"
         lines.append(f"replay={replay_generations} generations / {cap_text}")
@@ -107,6 +112,7 @@ def format_training_started(*, topology: str, lineage_id: str, parent_label: str
             size = arena["board_size"]
             _line(lines, "Board", f"{size}×{size}")
         _line(lines, "Games", getattr(arena_config, "games", None))
+        _line(lines, "Arena seed", _pick(arena, "master_seed"))
         _line(lines, "MCTS", arena_sims, " sims")
     return "\n".join(lines).rstrip()
 
