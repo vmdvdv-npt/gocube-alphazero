@@ -11,7 +11,6 @@ from unittest.mock import patch
 import pytest
 import torch
 
-from conftest import operator_entry
 from gocube_golden import torus9_adaptation as adapter
 from gocube_golden.orchestrator_v2.execution_permit import _test_authority
 from gocube_golden.orchestrator_v2 import pause
@@ -21,6 +20,7 @@ from gocube_golden.provenance import sha256_fingerprint
 from gocube_golden.selfplay_engine import SharedMemorySpec
 from gocube_golden.torus9_selfplay import (Torus9SelfPlayAdapter, _decode_torus9_shared_output,
                                            _make_torus9_cooperative_game)
+from conftest import operator_entry
 from test_torus9_pcr import CAPS, context
 
 
@@ -57,8 +57,6 @@ class CPUAdapter(Torus9SelfPlayAdapter):
         return policy, torch.full((len(batch), 3), 1 / 3)
 
 
-# Spawn starts a fresh interpreter without the parent pytest fixture.
-@operator_entry()
 def _batch_owner(root, mode, oracle=None):
     torch.set_num_threads(1)
     paths = PausePaths(root)
@@ -78,8 +76,9 @@ def _batch_owner(root, mode, oracle=None):
             scientific.requested = time.monotonic()
             scientific.await_signal()
 
-    # Each owner and its worker pool exit before another owner is started.
-    with ExitStack() as stack, _test_authority(), patch.object(adapter, "AdaptationSelfPlayAdapter", return_value=scientific), \
+    # Spawn starts a fresh interpreter without the parent pytest context.
+    with operator_entry(), _test_authority(), ExitStack() as stack, \
+            patch.object(adapter, "AdaptationSelfPlayAdapter", return_value=scientific), \
             patch.object(adapter, "SelfPlayEngineConfig",
                          side_effect=lambda **kw: replace(config(**kw), process_start_method=start_method)):
         pause_signal = None

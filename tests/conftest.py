@@ -157,7 +157,6 @@ def _internal_job_entry(request):
         "test_five_channel_boards.py",
         "test_offline_scratch.py",
         "test_operator_pause_commands.py",
-        "test_operator_pause_selfplay.py",
         "test_orchestrator_learning_curve.py",
         "test_orchestrator_operator_job.py",
         "test_orchestrator_replay_preparation.py",
