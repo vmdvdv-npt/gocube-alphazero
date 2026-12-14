@@ -2,13 +2,14 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
+import logging
 from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Mapping
 
 from . import _arena_runner_core as _core
 from .contracts import EvaluationIdentity
-from .execution_permit import _child_execution_permit
+from .execution_permit import _child_execution_permit, active_authority, announced_arena
 from .immutable_runtime import execution_commit_from_lineage
 from ..notifications import EventType, OperatorEvent, coerce_event_sink
 from .version import require_v2_process
@@ -130,12 +131,13 @@ class ArenaRunner(_core.ArenaRunner):
         return {"reference_visits": request.reference.options.visits,
                 "reference_precision": request.reference.options.precision, "referee": "Daoqi"}
 
-    def _notify_start(self, request: ArenaRunRequest, evaluation_id: str) -> None:
+    def _notify_start(self, request: ArenaRunRequest, evaluation_id: str):
         # Old injected send_now fakes predate structured start events.  The
         # real compatibility facade opts in explicitly; structured sinks
         # receive the event without any transport/class inspection.
-        if hasattr(self.event_sink, "notifier") and not getattr(self.event_sink, "supports_starts", False):
-            return
+        owner = active_authority()
+        if owner and owner.mode == "test" and not getattr(self.event_sink, "structured", False):
+            return nullcontext()
         profile = get_profile(request.profile)
         scientific = dict(request.scientific_contract or {})
         simulations = getattr(profile, "simulations", scientific.get("simulations"))
@@ -172,10 +174,7 @@ class ArenaRunner(_core.ArenaRunner):
             execution_code_commit=request.execution_code_commit,
             identity={"evaluation_identity": self._identity(request).to_dict(), "phase": "started"},
         )
-        try:
-            self.event_sink.publish(event)
-        except Exception:
-            pass
+        return announced_arena(self.event_sink, event)
 
     def _notify_completed(self, request: ArenaRunRequest, result: ArenaRunResult) -> None:
         summary = dict(result.summary)
@@ -227,7 +226,7 @@ class ArenaRunner(_core.ArenaRunner):
                 event.to_dict(),
             )
         except Exception:
-            pass  # Notification failures cannot invalidate completed Arena work.
+            logging.getLogger(__name__).exception("Could not record Arena completion %s", result.evaluation_id)
 
     def run(self, request: ArenaRunRequest) -> ArenaRunResult:
         def execute() -> ArenaRunResult:
@@ -244,7 +243,7 @@ class ArenaRunner(_core.ArenaRunner):
         boundary = current_arena_boundary()
         if boundary is not None:
             boundary.begin(self._evaluation_id(request))
-        permit = nullcontext()
+        announcement = permit = nullcontext()
         if self.engine is _core.production_arena:
             require_v2_process("gocube_golden.orchestrator_v2.ArenaRunnerV2")
             if request.candidate.topology == "torus9":
@@ -255,7 +254,7 @@ class ArenaRunner(_core.ArenaRunner):
                     raise ValueError("External Daoqi performs a legacy GOLDEN rescore. Execution blocked.")
             evaluation_id = self._evaluation_id(request)
             code_identity = request.execution_code_commit or execution_commit_from_lineage(request.candidate.owner_root)
-            self._notify_start(request, evaluation_id)
+            announcement = self._notify_start(request, evaluation_id)
             permit = _child_execution_permit(
                 action_type="arena",
                 topology=request.candidate.topology,
@@ -263,7 +262,7 @@ class ArenaRunner(_core.ArenaRunner):
                 code_identity=code_identity,
             )
         try:
-            with permit:
+            with announcement, permit:
                 result = execute()
         except Exception as exc:
             evaluation_id = self._evaluation_id(request)
@@ -290,7 +289,7 @@ class ArenaRunner(_core.ArenaRunner):
                     )
                 )
             except Exception:
-                pass
+                logging.getLogger(__name__).exception("Could not record Arena failure %s", evaluation_id)
             raise
         self._notify_completed(request, result)
         if boundary is not None:

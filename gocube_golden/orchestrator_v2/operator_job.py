@@ -29,7 +29,7 @@ from ..board_spec import TORUS9, TORUS9_RULES
 from ..torus9_rules import MODES, contract as rule_contract
 from ..torus9_five_channel_training import SCHEMA as DRIVER, validate_config
 from .game_policy import require_current_referee, require_mcts
-from .board_mix import BOARDS, BoardMix
+from .board_mix import BOARDS, BoardMix, collection_topology
 from .continuous_training import ContinuousTrainingConfig
 from .experiment_plan import ExperimentConfig
 from .immutable_runtime import resolve_execution_commit
@@ -290,6 +290,8 @@ def registered_parameters(value, runs_root):
 
 def new_parameters(value, runs_root):
     """Production admission. Keep legacy normalization separate for old registrations."""
+    if "sequence" in value:
+        return _sequence(value, lambda item: new_parameters(item, runs_root))
     raw = dict(value)
     profile = raw.pop("profile", None)
     if profile == "parent":
@@ -315,7 +317,7 @@ def new_parameters(value, runs_root):
                         **{k: arena[k] for k in ("tree_reuse", "board_size", "compare_to_parent") if k in arena},
                         **raw.get("arena", {})}
         raw["execution"] = {**{k: cfg["execution"][k] for k in EXECUTION_DEFAULTS}, **raw.get("execution", {})}
-        settings = {k: play[k] for k in ("rules", "board_mix", "search_backend", "komi", "tree_reuse") if k in play}
+        settings = {k: play[k] for k in ("rules", "board_mix", "komi_mix", "search_backend", "komi", "tree_reuse") if k in play}
         if "search_mode" not in raw.get("self_play", {}):
             settings.update({k: play[k] for k in ("search_mode", "pcr") if k in play})
         raw["self_play"] = {**settings, **raw.get("self_play", {})}
@@ -330,7 +332,10 @@ def new_parameters(value, runs_root):
         match_fields = {"games", "mcts_simulations"}
         if job["training"]["iterations"] != 0:
             missing = set(TRAINING_DEFAULTS) - training_keys
-            missing.update(set(ARENA_DEFAULTS) - arena_keys)
+            if job.get("self_play", {}).get("generate_only"):
+                missing &= {"iterations", "games_per_iteration", "mcts_simulations"}
+            else:
+                missing.update(set(ARENA_DEFAULTS) - arena_keys)
             if missing:
                 raise ValueError("choose a profile or specify " + ", ".join(sorted(missing)))
         for test in raw.get("ab_tests", []):
@@ -351,7 +356,42 @@ def new_parameters(value, runs_root):
     return job
 
 
+def _sequence(value, normalize):
+    from datetime import datetime, timezone
+
+    _object(value, {"schema", "run_id", "topology", "sequence"}, "sequence job")
+    if value.get("schema") != SCHEMA or value.get("topology", "torus9") != "torus9":
+        raise ValueError("sequence requires a Torus9 operator job")
+    owner = _name(value.get("run_id"), "run_id")
+    items = value["sequence"]
+    if not isinstance(items, list) or not items:
+        raise ValueError("sequence requires a non-empty list")
+    stages = []
+    names = {owner}
+    for index, item in enumerate(items):
+        stage = _object(item, {"job", "not_before"}, "sequence stage")
+        raw = stage.get("job")
+        if not isinstance(raw, Mapping) or "sequence" in raw:
+            raise ValueError("each stage requires a non-nested operator job")
+        job = normalize(raw)
+        if job["run_id"] in names:
+            raise ValueError("sequence run_id values must be unique")
+        names.add(job["run_id"])
+        if index + 1 < len(items) and job.get("training", {}).get("iterations", 0) is None:
+            raise ValueError("only the last stage can be unbounded")
+        entry = {"job": job}
+        if "not_before" in stage:
+            date = datetime.fromisoformat(str(stage["not_before"]).replace("Z", "+00:00"))
+            if date.tzinfo is None:
+                raise ValueError("not_before requires an explicit timezone")
+            entry["not_before"] = date.astimezone(timezone.utc).isoformat()
+        stages.append(entry)
+    return {"schema": SCHEMA, "topology": "torus9", "run_id": owner, "sequence": stages}
+
+
 def parse_job(value):
+    if isinstance(value, Mapping) and "sequence" in value:
+        return _sequence(value, parse_job)
     if isinstance(value, Mapping) and value.get("profile") == "historical-v1":
         value = dict(value)
         del value["profile"]
@@ -367,6 +407,11 @@ def parse_job(value):
 def execution_policy(job):
     """Review actual scientific defaults before resolving artifacts or launching."""
     implementation = require_mcts()
+    if "sequence" in job:
+        policies = {stage["job"]["run_id"]: execution_policy(stage["job"]) for stage in job["sequence"]}
+        return {"referee_default": golden2.ID, "stages": policies,
+                "experimental_gns": any(p["experimental_gns"] for p in policies.values()),
+                "referee_overrides": {k: p["referee_overrides"] for k, p in policies.items() if p["referee_overrides"]}}
     if "replay_budget" in job:
         raise ValueError("replay_budget requires legacy GOLDEN targets and cannot run with Golden-2")
     choices = {}
@@ -433,13 +478,19 @@ def _parse_job(value):
 
     self_play = None
     if 'self_play' in raw:
-        self_play = _object(raw['self_play'], {'search_mode', 'pcr', 'master_seed', 'tree_reuse', 'search_backend', 'rules', 'board_mix', 'referee', 'komi'}, 'self_play')
+        self_play = _object(raw['self_play'], {'search_mode', 'pcr', 'master_seed', 'tree_reuse', 'search_backend', 'rules', 'board_mix', 'komi_mix', 'generate_only', 'referee', 'komi'}, 'self_play')
         require_current_referee(self_play.get('referee', golden2.ID))
         if 'search_backend' in self_play:
             from .. import gns
             if self_play['search_backend'] not in (gns.PYTHON, gns.BACKEND) or 'rules' in self_play:
                 raise ValueError('Explicit self_play.search_backend requires golden-2')
             self_play.setdefault('referee', golden2.ID)
+        if type(self_play.get("generate_only", False)) is not bool:
+            raise ValueError("self_play.generate_only must be a boolean")
+        if "komi_mix" in self_play and self_play["komi_mix"] is None:
+            raise ValueError("komi_mix requires weights")
+        if self_play.get("generate_only") or "komi_mix" in self_play:
+            self_play.setdefault("board_mix", {"9": 1})
         if 'komi' in self_play:
             self_play['komi'] = _golden2_komi(self_play['komi'], self_play.get('referee', golden2.ID))
         if 'rules' in self_play and self_play['rules'] not in MODES:
@@ -592,7 +643,13 @@ def _parse_job(value):
         if (not training_requested or normalized_tests or winner_selection
                 or "replay_budget" in raw or "rules" in self_play):
             raise ValueError("board_mix requires ordinary online training without rules or A/B")
-        BoardMix.parse(self_play["board_mix"], training["games_per_iteration"], training["updates_per_iteration"])
+        if self_play.get("generate_only") and (arenas or "final_arena" in raw):
+            raise ValueError("generate_only cannot run arenas")
+        BoardMix.parse(self_play["board_mix"], training["games_per_iteration"],
+                       None if self_play.get("generate_only") else training["updates_per_iteration"],
+                       komi_mix=self_play.get("komi_mix"))
+        if execution["workers"] < len(self_play.get("komi_mix", {})):
+            raise ValueError("komi_mix requires at least one worker per komi")
     if self_play and "rules" in self_play:
         if not training_requested or normalized_tests or winner_selection or "replay_budget" in raw:
             raise ValueError("self_play.rules requires ordinary online training with an explicit parent")
@@ -845,6 +902,7 @@ def _effective(base, training, arena, self_play=None, offline=None):
             raise ValueError("explicitly select self_play.search_backend for a native parent")
     if self_play is not None:
         settings = copy.deepcopy(self_play)
+        settings.pop("generate_only", None)
         if 'master_seed' in settings:
             # The engine already owns this seed in the execution contract.
             # Keep the learner seed and inherited Adam state unchanged.
@@ -907,15 +965,19 @@ def _effective(base, training, arena, self_play=None, offline=None):
                 or "board_mix" not in (self_play or {})):
             raise ValueError("board_mix requires an explicit mix and online 5CH scratch parent")
         mix = BoardMix.parse(self_play["board_mix"], training["games_per_iteration"], training["updates_per_iteration"],
-                             referee=local_referee)
+                             referee=local_referee, komi_mix=self_play.get("komi_mix"))
+        if mix.komi_mix and cfg["compatibility"]["architecture_id"] != MLV_ARCHITECTURE_ID:
+            raise ValueError("komi_mix requires V5")
+        if "komi_mix" in base["self_play"] and not mix.komi_mix:
+            raise ValueError("Specify komi_mix explicitly when continuing a mixed parent")
         if cfg["compatibility"]["architecture_id"] == MLV_ARCHITECTURE_ID:
-            for size in mix.games:
+            for size in self_play["board_mix"]:
                 multi_value.check_condition(int(size), board.komi)
-        if "board_mix" in base["self_play"] and set(base["self_play"]["board_mix"]) != set(mix.games):
+        if "board_mix" in base["self_play"] and set(base["self_play"]["board_mix"]) != set(self_play["board_mix"]):
             raise ValueError("Changing the set of board_mix sizes requires a fresh scratch parent")
-        if "board_mix" not in base["self_play"] and "scratch_parent" not in cfg["extensions"]:
+        if "board_mix" not in base["self_play"] and "scratch_parent" not in cfg["extensions"] and not mix.komi_mix:
             raise ValueError("Start board_mix from a trained offline scratch checkpoint or a V3/V4/V5 S0")
-        if "board_mix" in base["self_play"] and base["replay"]["board_targets"] != mix.targets and not komi_change:
+        if "board_mix" in base["self_play"] and base["replay"]["board_targets"] != mix.targets and not komi_change and not mix.komi_mix:
             raise ValueError("Changing board_mix referee requires a fresh scratch parent")
         cfg["replay"]["board_targets"] = mix.targets
     elif mode is not None:
@@ -1036,10 +1098,50 @@ def compile_job(value, *, runs_root=None, resolver=None, execution_commit=None):
     job = parse_job(value)
     policy = execution_policy(job)
     plan = _compile_workflow(job, resolver or ArtifactResolver(runs_root), execution_commit)
-    return {**plan, "referee_default": policy["referee_default"], "execution_policy": policy}
+    allocations = {}
+    for step in plan["workflow"]["steps"]:
+        config = step["config"]
+        if step["action"] == "continuous_training":
+            config = config.get("effective_config", {})
+        play = config.get("self_play", {})
+        if "komi_mix" in play:
+            mix = BoardMix.parse(play["board_mix"], play["games_per_iteration"], None,
+                                 komi_mix=play["komi_mix"])
+            allocations[step["step_id"]] = mix.games
+    return {**plan, "referee_default": policy["referee_default"], "execution_policy": policy,
+            **({"games_per_iteration_by_condition": allocations} if allocations else {})}
+
+
+def _prefix_refs(value, prefix):
+    if isinstance(value, dict):
+        if set(value) == {"$ref"}:
+            return {"$ref": prefix + value["$ref"]}
+        return {key: _prefix_refs(item, prefix) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_prefix_refs(item, prefix) for item in value]
+    return value
 
 
 def _compile_workflow(job, resolver, execution_commit):
+    if "sequence" in job:
+        steps = []
+        for index, stage in enumerate(job["sequence"], 1):
+            prefix = f"s{index}-"
+            if "not_before" in stage:
+                steps.append({"step_id": prefix + "wait", "action": "wait_until",
+                              "dependencies": [steps[-1]["step_id"]] if steps else [],
+                              "config": {"not_before": stage["not_before"]}})
+            plan = _compile_workflow(stage["job"], resolver, execution_commit)
+            for step in plan["workflow"]["steps"]:
+                dependencies = [prefix + name for name in step.get("dependencies", [])]
+                if steps and steps[-1]["step_id"] not in dependencies:
+                    dependencies.append(steps[-1]["step_id"])
+                steps.append({**step, "step_id": prefix + step["step_id"], "dependencies": dependencies,
+                              "config": _prefix_refs(step["config"], prefix)})
+        workflow = {"workflow_id": job["run_id"], "topology": "torus9", "steps": steps}
+        WorkflowSpec.from_dict(workflow)
+        return {"schema": "gocube-orchestrator-v2-run-spec-v1", "mode": "workflow", "workflow": workflow}
+
     def configured_parent(node, **options):
         base = _base_config(node, **options)
         base["execution"].update(job["execution"])
@@ -1117,6 +1219,28 @@ def _compile_workflow(job, resolver, execution_commit):
                 parent = validation_winner(job["parent"].split("/")[0], resolver)
             else:
                 parent = resolve_parent(job["parent"], resolver=resolver)
+            if job.get("self_play", {}).get("generate_only"):
+                cfg = parent.effective_config.config
+                if cfg.compatibility.get("architecture_id") != MLV_ARCHITECTURE_ID:
+                    raise ValueError("generate_only requires a registered V5 parent")
+                play = dict(job["self_play"])
+                for size in play["board_mix"]:
+                    _require_five_channel_checkpoint(parent, "Frozen self-play", board_size=int(size))
+                for key in ("komi", "tree_reuse", "search_mode", "pcr"):
+                    if key in cfg.self_play and not (key == "pcr" and play.get("search_mode") == "fixed"):
+                        play.setdefault(key, cfg.self_play[key])
+                play.setdefault("komi", 1.5)
+                multi_value.check_condition(9, play["komi"])
+                play.setdefault("master_seed", cfg.execution.get("selfplay_master_seed", 2026092901))
+                play.update({k: job["training"][k] for k in ("games_per_iteration", "mcts_simulations")})
+                step = {"step_id": "collection", "action": "frozen_collection",
+                        "config": {"run_id": job["run_id"], "parent": parent.ref.to_dict(),
+                                   "lineage_topology": collection_topology(play["board_mix"]),
+                                   "iterations": job["training"]["iterations"], "self_play": play,
+                                   "execution": job["execution"]}}
+                workflow = {"workflow_id": job["run_id"], "topology": "torus9", "steps": [step]}
+                WorkflowSpec.from_dict(workflow)
+                return {"schema": "gocube-orchestrator-v2-run-spec-v1", "mode": "workflow", "workflow": workflow}
             need_history = any("offline_replay" in test for test in job["ab_tests"])
             if mixed_boards:
                 base = configured_parent(parent, historical_replay=False, board_sizes=job["self_play"]["board_mix"],

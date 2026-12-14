@@ -53,6 +53,8 @@ def _verify_checkpoint(root, ref, config):
 
 
 def rollover_legacy_job(validated, *, runs_root, repo_root, from_commit, check_only):
+    from .execution_permit import require_job_entry
+    require_job_entry()
     job = validated["parameters"]
     spec = WorkflowSpec.from_dict(validated["resolved"]["workflow"])
     if (len(spec.steps) != 1 or spec.steps[0].action != "continuous_training"

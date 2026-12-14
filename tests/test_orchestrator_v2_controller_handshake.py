@@ -54,8 +54,18 @@ def _permit_context(workflow_id: str):
 
 
 def test_real_controller_subprocess_sends_ready_before_stop_workflow(tmp_path):
-    config = _workflow_config(tmp_path / "workflow.json")
+    from gocube_golden.provenance import sha256_fingerprint
     workflow_id = "handshake-workflow"
+    plan = tmp_path / "runs/torus9/orchestration/jobs" / workflow_id
+    plan.mkdir(parents=True)
+    config = _workflow_config(plan / "resolved.json")
+    parameters = {"schema": "gocube-operator-job-v1", "run_id": workflow_id, "topology": "torus9"}
+    (plan / "parameters.json").write_text(json.dumps(parameters))
+    submitted = sha256_fingerprint(parameters)
+    commit = entry._entrypoint_code_identity()
+    digest = sha256_fingerprint([commit, submitted, parameters, json.loads(config.read_text())])
+    (plan / "execution-commit.json").write_text(json.dumps(
+        {"commit": commit, "submission_sha256": submitted, "registration_sha256": digest}))
     authority, permit, _ = _permit_context(workflow_id)
     with authority:
         with permit:

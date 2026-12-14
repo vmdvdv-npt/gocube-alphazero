@@ -628,6 +628,7 @@ def run_supervised(config):
 def run_worker(request_path, result_path):
     from .execution_permit import require_child_execution_permit
     from .immutable_runtime import validate_runtime_head
+    require_child_execution_permit(__name__, action_type="training")
     request = json.loads(Path(request_path).read_text())
     if request.get('schema') != SCHEMA:
         raise ValueError('Expected learning curve worker request')

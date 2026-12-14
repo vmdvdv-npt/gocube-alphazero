@@ -29,6 +29,8 @@ from .continuous_training import ContinuousTrainingConfig, ContinuousTrainingRun
 from .contracts import StartsetRef
 from .pause import PausePaths
 from .execution_permit import (
+    _JOB_ENTRY,
+    require_job_entry,
     _child_execution_permit,
     _production_authority,
     active_authority,
@@ -864,6 +866,7 @@ def _launch_durable_workflow_controller(
     _startup_grace_seconds: float = CONTROLLER_STARTUP_GRACE_SECONDS,
 ) -> dict[str, object]:
     """Start a detached controller which owns the workflow until completion."""
+    require_job_entry()
     payload = load_v2_config(config_path)
     spec = _workflow_spec_from_payload(payload)
     root = runs_root.resolve() / spec.topology / "orchestration" / "workflows" / spec.workflow_id
@@ -993,6 +996,8 @@ def launch_operator_job(payload: Mapping[str, object], *, runs_root: str | Path 
     from .operator_guide import announce_guide
 
     guide = announce_guide()
+    if not check_only:
+        require_job_entry()
     root = Path(runs_root or RUNS_ROOT).resolve()
     plan_root = registration_root(payload, root)
     pin_path = plan_root / "execution-commit.json"
@@ -1033,7 +1038,7 @@ def launch_operator_job(payload: Mapping[str, object], *, runs_root: str | Path 
     pause_paths = PausePaths(root / normalized["topology"] / ACTIVE / owner)
     from .operator_pause import arena_control_active
     steps = resolved["workflow"]["steps"]
-    arena_workflow = (len(steps) != 1 or steps[0]["action"] != "continuous_training"
+    arena_workflow = ("sequence" in normalized or len(steps) != 1 or steps[0]["action"] != "continuous_training"
                       or (registered is not None and arena_control_active(payload, root)))
     recovering_training = (not arena_workflow and pin_path.is_file()
                            and (resume_only or pause_paths.request.is_file()))
@@ -1178,6 +1183,8 @@ def run_workflow_from_config(
         / "workflows"
         / spec.workflow_id
     )
+    if owner.mode != "test" and (workflow_handlers or runner_kwargs):
+        raise RuntimeError("registered jobs cannot override workflow handlers")
     handlers = dict(workflow_handlers or {})
 
     def action_config(config: Mapping[str, object]) -> dict[str, object]:
@@ -1228,6 +1235,24 @@ def run_workflow_from_config(
         from .learning_curve import run_supervised
         return run_supervised(config)
 
+    def wait_until(*, config, **_):
+        from datetime import datetime
+        from .workflow import operation_boundary
+        deadline = datetime.fromisoformat(config["not_before"]).timestamp()
+        while True:
+            operation_boundary()
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                return {"not_before": config["not_before"]}
+            time.sleep(min(1.0, remaining))
+
+    def dataset_action(*, config, resume, **_):
+        from .frozen_collection import collect
+        with _authority(mode="generate-only", topology="torus9", run_id=config["run_id"]):
+            return collect({**config, "workflow_id": spec.workflow_id}, resolver=workflow_resolver, resume=resume)
+
+    handlers.setdefault("wait_until", wait_until)
+    handlers.setdefault("frozen_collection", dataset_action)
     handlers.setdefault("learning_curve", learning_curve_action)
     # These adapters intentionally call the already-existing entrypoints.  A
     # workflow is not a second implementation of Arena/training/calibration.
@@ -1255,6 +1280,7 @@ def run_workflow_from_config(
 
 def drain_notifications(root: str | Path, *, timeout: float = 7.0) -> dict[str, int]:
     """Retry one owner root without starting training, Arena, or a workflow."""
+    require_job_entry()
     dispatcher = create_telegram_dispatcher(Path(root).resolve())
     legacy = migrate_legacy_storage(Path(root).resolve(), dispatcher.store)
     requeued = dispatcher.requeue_blocked()
@@ -1267,67 +1293,64 @@ def drain_notifications(root: str | Path, *, timeout: float = 7.0) -> dict[str, 
 
 
 def main(argv: list[str] | None = None) -> int:
-    from .operator_guide import GUIDE_PATH, announce_guide, read_guide
+    from .operator_guide import GUIDE_PATH
 
-    parser = argparse.ArgumentParser(description=__doc__,
-        epilog=f"Read {GUIDE_PATH} before launching. Show it with: production_entrypoint guide")
-    subparsers = parser.add_subparsers(dest="command", required=True)
-    guide = subparsers.add_parser("guide", help="show the versioned guide to all supported V2 modes")
-    guide.set_defaults(kind="guide")
-    telegram = subparsers.add_parser("telegram-test", help="send one explicit transport test")
-    telegram.set_defaults(kind="telegram")
-    drain = subparsers.add_parser("notifications-drain", help="retry one saved notification root")
-    drain.add_argument("root", type=Path)
-    drain.add_argument("--timeout", type=float, default=7.0)
-    drain.set_defaults(kind="drain")
-    summary = subparsers.add_parser('experiment-summary', help='publish a saved cross-job conclusion through the standard outbox')
-    summary.add_argument('config', type=Path)
-    summary.add_argument('--runs-root', type=Path, default=RUNS_ROOT)
-    summary.add_argument('--check', action='store_true')
-    summary.set_defaults(kind='experiment-summary')
-    diagnostic = subparsers.add_parser("register-diagnostic-checkpoint", help="register a pinned diagnostic snapshot for Arena only")
-    diagnostic.add_argument("config", type=Path)
-    diagnostic.add_argument("--runs-root", type=Path, default=RUNS_ROOT)
-    diagnostic.add_argument("--check", action="store_true")
-    diagnostic.set_defaults(kind="register-diagnostic-checkpoint")
-    job = subparsers.add_parser("job", help="launch a strict, simple operator parameter file")
-    job.add_argument("config", type=Path)
-    job.add_argument("--runs-root", type=Path, default=RUNS_ROOT)
-    job.add_argument("--check", action="store_true", help="validate and show the resolved plan without writes or computation")
-    job.add_argument("--recover-runtime", action="store_true", help="repair the pinned Git runtime of an interrupted generation")
-    job.set_defaults(kind="job")
-    for name in ("pause", "resume", "status", "stop", "stop-after-arena"):
-        control = subparsers.add_parser(name, help=f"{name} a registered operator job")
-        control.add_argument("config", type=Path)
-        control.add_argument("--runs-root", type=Path, default=RUNS_ROOT)
-        control.set_defaults(kind=name)
-    rollover = subparsers.add_parser("rollover", help="repin a committed legacy soft-stopped training job")
-    rollover.add_argument("config", type=Path)
-    rollover.add_argument("--runs-root", type=Path, default=RUNS_ROOT)
-    rollover.add_argument("--from-commit", required=True)
-    rollover.add_argument("--check", action="store_true", help="verify the boundary without writing")
-    rollover.set_defaults(kind="rollover")
-    pause_audit = subparsers.add_parser("pause-audit", help="run a bounded CUDA audit on an idle GPU")
-    pause_audit.add_argument("config", type=Path)
-    pause_audit.add_argument("--runs-root", type=Path, default=RUNS_ROOT)
-    pause_audit.add_argument("--output", type=Path, required=True)
-    pause_audit.add_argument("--repeat-capture", type=Path, help="repeat only capture/resume after natural drain")
-    pause_audit.set_defaults(kind="pause-audit")
-    for name in ("dataset-audit", "synthetic-benchmark"):
-        diagnostic = subparsers.add_parser(name, help="offline_scratch diagnostic without publication")
-        diagnostic.add_argument("config", type=Path)
-        if name == "dataset-audit":
-            diagnostic.add_argument("--runs-root", type=Path, default=RUNS_ROOT)
-        diagnostic.set_defaults(kind=name)
     arguments = sys.argv[1:] if argv is None else argv
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False,
+        epilog=f"Read {GUIDE_PATH} before launching. Show it with: production_entrypoint job --guide")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+    job = subparsers.add_parser("job", allow_abbrev=False, help="submit or manage an operator job")
+    job.add_argument("config", nargs="?", type=Path, help="operator JSON or operation-specific input")
+    job.add_argument("--runs-root", type=Path, default=RUNS_ROOT)
+    operations = job.add_mutually_exclusive_group()
+    for name in ("guide", "pause", "resume", "status", "stop", "stop-after-arena", "rollover",
+                 "pause-audit", "dataset-audit", "synthetic-benchmark", "experiment-summary",
+                 "register-diagnostic-checkpoint", "adaptation-status", "notifications-drain", "telegram-test"):
+        operations.add_argument("--" + name, dest="kind", action="store_const", const=name)
+    job.set_defaults(kind="job")
+    job.add_argument("--check", action="store_true", help="validate without launching")
+    job.add_argument("--recover-runtime", action="store_true")
+    job.add_argument("--from-commit")
+    job.add_argument("--output", type=Path)
+    job.add_argument("--repeat-capture", type=Path)
+    job.add_argument("--timeout", type=float)
     if arguments[:1] == ["workflow"] and "--controller" in arguments:
-        controller = subparsers.add_parser("workflow")
+        require_child_execution_permit("internal workflow controller", action_type="workflow-controller")
+        controller = subparsers.add_parser("workflow", allow_abbrev=False)
         controller.add_argument("config", type=Path)
         controller.add_argument("--runs-root", type=Path, required=True)
         controller.add_argument("--controller", action="store_true", required=True)
-        controller.add_argument("--startup-ready-fd", type=int)
+        controller.add_argument("--startup-ready-fd", type=int, required=True)
         controller.set_defaults(kind="workflow")
-    args = parser.parse_args(argv)
+    args = parser.parse_args(arguments)
+    if args.command == "job":
+        if (args.config is None) != (args.kind in {"guide", "telegram-test"}):
+            parser.error("expected one input except for --guide and --telegram-test")
+        if args.check and args.kind not in {"job", "rollover", "experiment-summary", "register-diagnostic-checkpoint"}:
+            parser.error("--check is unsupported for this operation")
+        if args.recover_runtime and args.kind != "job":
+            parser.error("--recover-runtime requires a job launch")
+        if (args.from_commit is not None) != (args.kind == "rollover"):
+            parser.error("--rollover requires --from-commit and only rollover accepts it")
+        if (args.output is not None) != (args.kind == "pause-audit") or (
+                args.repeat_capture is not None and args.kind != "pause-audit"):
+            parser.error("--pause-audit requires --output and owns --repeat-capture")
+        if args.timeout is not None and args.kind != "notifications-drain":
+            parser.error("--timeout requires --notifications-drain")
+    token = _JOB_ENTRY.set(True)
+    try:
+        return _dispatch(args)
+    finally:
+        _JOB_ENTRY.reset(token)
+
+
+def _dispatch(args):
+    require_job_entry()
+    from .operator_guide import announce_guide, read_guide
+    if args.kind == "adaptation-status":
+        from .adaptation import historical_status
+        print(json.dumps(historical_status(args.config.resolve()), indent=2))
+        return 0
     if args.kind == "guide":
         print(read_guide())
         return 0
@@ -1341,15 +1364,15 @@ def main(argv: list[str] | None = None) -> int:
             json.loads(args.config.read_text()), runs_root=args.runs_root, check_only=args.check)
         print(json.dumps(result, indent=2))
         return 0
-    if args.kind == "telegram":
+    if args.kind == "telegram-test":
         try:
             telegram_test()
         except TelegramError as exc:
             raise SystemExit(f"Telegram test failed: {exc}") from None
         print("Telegram test message sent.")
         return 0
-    if args.kind == "drain":
-        print(json.dumps(drain_notifications(args.root, timeout=args.timeout), sort_keys=True))
+    if args.kind == "notifications-drain":
+        print(json.dumps(drain_notifications(args.config, timeout=7.0 if args.timeout is None else args.timeout), sort_keys=True))
         return 0
     payload = load_v2_config(args.config)
     result: object
@@ -1401,15 +1424,22 @@ def main(argv: list[str] | None = None) -> int:
         result = launch_operator_job(payload, runs_root=args.runs_root, check_only=args.check,
                                      recover_runtime=args.recover_runtime)
     elif args.kind == "workflow" and args.controller:
-        startup_ready_fd = getattr(args, "startup_ready_fd", None)
+        startup_ready_fd = args.startup_ready_fd
         try:
             spec = _require_operator_workflow_controller(payload)
             from .operator_rollover import require_completed_rollover
             require_completed_rollover(Path(args.runs_root) / spec.topology / "orchestration" / "jobs" / spec.workflow_id)
-            if startup_ready_fd is None:
-                raise RuntimeError(
-                    "workflow controller requires the internal startup handshake"
-                )
+            plan = Path(args.runs_root).resolve() / spec.topology / "orchestration/jobs" / spec.workflow_id
+            if args.config.resolve() != plan / "resolved.json":
+                raise RuntimeError("controller requires a registered operator job")
+            from .operator_job import registered_parameters
+            parameters = load_v2_config(plan / "parameters.json")
+            identity = load_v2_config(plan / "execution-commit.json")
+            if (identity["commit"] != _entrypoint_code_identity()
+                    or parameters["run_id"] != spec.workflow_id or parameters["topology"] != spec.topology
+                    or registered_parameters(parameters, args.runs_root) != parameters
+                    or payload != load_v2_config(plan / "resolved.json")):
+                raise RuntimeError("controller registration mismatch")
             with _authority(mode="workflow", topology=spec.topology, run_id=spec.workflow_id):
                 result = run_workflow_from_config(
                     payload, runs_root=args.runs_root,

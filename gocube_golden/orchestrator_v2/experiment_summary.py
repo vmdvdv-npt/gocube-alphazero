@@ -36,6 +36,8 @@ def _text(value: object, label: str, limit: int) -> str:
 
 def publish_experiment_summary(config: Mapping, *, runs_root: Path,
                                check_only: bool = False) -> dict:
+    from .execution_permit import require_job_entry
+    require_job_entry()
     guide = guide_metadata()
     if set(config) != {'schema', 'summary_id', 'report'} or config['schema'] != 'gocube-experiment-summary-v1':
         raise ValueError('unsupported experiment summary configuration')

@@ -45,6 +45,34 @@ _AUTHORITY: ContextVar[OrchestratorAuthority | None] = ContextVar(
 )
 
 
+_JOB_ENTRY = ContextVar("operator_job_entry", default=False)
+_ANNOUNCED = ContextVar("announced_arena", default=None)
+
+
+def require_job_entry():
+    if not _JOB_ENTRY.get():
+        raise RuntimeError("Use production_entrypoint job with an operator JSON file")
+
+
+@contextmanager
+def announced_arena(sink, event):
+    """Bind a durable start to this authority and match, including supervised retries."""
+    from ..notifications import EventType, NotificationDispatcher
+
+    owner = active_authority()
+    if owner is None or event.event_type != EventType.ARENA_STARTED.value:
+        raise RuntimeError("Arena requires an authorized start event")
+    if owner.mode != "test":
+        if not isinstance(sink, NotificationDispatcher) or not sink.enabled or sink.transport is None:
+            raise RuntimeError("Arena requires the configured Telegram dispatcher")
+    sink.publish(event)
+    token = _ANNOUNCED.set((owner.launch_id, event.action_id))
+    try:
+        yield
+    finally:
+        _ANNOUNCED.reset(token)
+
+
 def _component(value: object, label: str) -> str:
     text = str(value).strip()
     if not text:
@@ -62,6 +90,7 @@ def _production_authority(
     launch_id: str | None = None,
 ) -> Iterator[OrchestratorAuthority]:
     """Activate the private in-process capability owned by the V2 entrypoint."""
+    require_job_entry()
     authority = OrchestratorAuthority(
         launch_id=_component(launch_id or uuid.uuid4().hex, "launch_id"),
         mode=_component(mode, "mode"),
@@ -153,6 +182,11 @@ def _child_execution_permit(
     authority = active_authority()
     if authority is None:
         raise RuntimeError("Production execution cannot mint a permit outside Orchestrator V2.")
+    if authority.mode == "generate-only":
+        raise RuntimeError("frozen_collection cannot launch child actions")
+    if (action_type == "arena" and authority.mode != "test"
+            and _ANNOUNCED.get() != (authority.launch_id, run_id)):
+        raise RuntimeError("Arena requires a recorded Telegram start event")
     payload, key = _permit_payload(
         authority=authority,
         action_type=action_type,
@@ -284,6 +318,16 @@ def require_engine_execution(entrypoint: str, *, action: str, topology: str | No
         raise ValueError("unsupported engine action")
     authority = active_authority()
     if authority is not None:
+        if authority.mode == "generate-only":
+            receipt = _ANNOUNCED.get()
+            # The adapter checks the board first. The shared engine has no topology argument.
+            engine = topology is None and entrypoint in {
+                "selfplay_engine.py:run", "gocube_golden/selfplay_engine.py:run_cooperative_selfplay",
+            }
+            if (action != "selfplay" or (not engine and topology != authority.topology)
+                    or receipt is None or receipt[0] != authority.launch_id):
+                raise RuntimeError(f"{entrypoint}: dataset collection authorizes only self-play on its declared board")
+            return
         if authority.mode not in {"continuous", "experiment", "workflow",
                                   "performance-tuning", "test"}:
             raise RuntimeError(f"{entrypoint}: Orchestrator V2 authority does not authorize {action}")

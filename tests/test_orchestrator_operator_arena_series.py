@@ -124,7 +124,7 @@ def test_operator_stop_commits_result_and_resumes_once(monkeypatch, tmp_path, ca
     seen = []
 
     def command(name):
-        assert entry.main([name, str(parameters), "--runs-root", str(tmp_path)]) == 0
+        assert entry.main(["job", "--" + name, str(parameters), "--runs-root", str(tmp_path)]) == 0
         return json.loads(capsys.readouterr().out)
 
     def arena(config, **kwargs):

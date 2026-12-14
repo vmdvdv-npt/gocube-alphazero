@@ -41,7 +41,7 @@ heartbeat, generation publication и Arena. Производственный п�
 | M137, два фиксированных коми и handoff | Новый job не создавал такой action. Удалены оба координатора, прокси и экспорт состояний. Сохранены расчёты статистики для исторических результатов, общий calibration handler и стандартные матчи с произвольным допустимым коми. Скалярный override поверх готового effective config отклоняется. |
 | policy_target_mix, D270, B64 | Первая реализация допускала только D270, 640 обновлений, смесь 56/8 и фиксированные checkpoints. Удалена вместе с action и шаблоном. CLI D270 был ограничен проверкой, B64 отдельно создавал subprocess. Оба убраны из production. Вне V2 остались модули диагностики, анализа старых материалов и используемые тестами функции. |
 | learning_curve, scratch_audit, scratch_benchmark, operator_pause_audit | Сохранены. Первая — supervised job с независимыми snapshots и проверкой источников. Остальные — явные диагностики датасета, синтетики и ограниченной проверки pause. Они не являются способом зарегистрировать произвольный план обучения. |
-| replay_budget и adaptation_phase | Первая заблокирована execution_policy для несовместимых старых targets. Чтение сведений о снимках сохранено. Вторая имеет собственные review gates и историческую публикацию графа. У standalone adaptation оставлен только status. Новые operator jobs не порождают такую фазу. |
+| replay_budget и adaptation_phase | Первая заблокирована execution_policy для несовместимых старых targets. Чтение сведений о снимках сохранено. Вторая имеет собственные review gates и историческую публикацию графа. Статус доступен через job ROOT --adaptation-status. Новые operator jobs не порождают такую фазу. |
 | LegacyConcurrencyAdapter, performance_tuning | Сохранены нормализация и состояние sweep в continuous, измерения и выбор режима, baseline recovery, scientific fingerprint и проверка execution overrides. Удаление адаптера изменило бы восстановление старого sweep. Нет публичного диспетчера tuning. |
 | rollover, recover-runtime, allow_code_rollover | Разные операции. Первая переводит согласованную остановленную границу по журналу и меняет pin. Вторая восстанавливает тот же Git runtime при узкой подтверждённой ошибке. Последняя разрешает смену кода только в явном внутреннем контракте. Автоматического переноса нет. |
 
@@ -166,7 +166,7 @@ JOB=configs/operator/parent-profile-example.json
 .venv/bin/python -m "$V2" job "$JOB" --runs-root /absolute/path/runs --check
 # После проверки параметров и разрешения на запуск
 .venv/bin/python -m "$V2" job "$JOB" --runs-root /absolute/path/runs
-.venv/bin/python -m "$V2" status "$JOB" --runs-root /absolute/path/runs
+.venv/bin/python -m "$V2" job --status "$JOB" --runs-root /absolute/path/runs
 ```
 
 | Цель | Пример в configs/operator или действие |

@@ -71,7 +71,7 @@ def test_permit_is_refreshed_for_each_attempt_after_legacy_ttl(monkeypatch) -> N
     clock = iter((0.0, DEFAULT_PERMIT_TTL_SECONDS + 1.0))
     monkeypatch.setattr(execution_permit.time, "time", lambda: next(clock))
     with _production_authority(
-        mode="arena", topology="torus9", run_id="evaluation", code_identity="commit"
+        mode="test", topology="torus9", run_id="evaluation", code_identity="commit"
     ):
         with _child_execution_permit(
             action_type="arena",

@@ -64,6 +64,7 @@ def prepare_replay_cache(adapter, *, spec, experiment_root, experiment_id, devic
 
 
 def run_worker(request_path, result_path):
+    require_child_execution_permit(__name__, action_type="generation")
     require_engine_execution("offline replay preparation worker", action="training")
     request = _read_json(Path(request_path))
     if request.get("schema") != REQUEST_SCHEMA:

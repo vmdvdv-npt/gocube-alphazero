@@ -1,0 +1,55 @@
+{
+  "schema": "gocube-operator-job-v1",
+  "run_id": "example-schedule",
+  "sequence": [
+    {
+      "not_before": "2027-01-10T09:00:00+04:00",
+      "job": {
+        "schema": "gocube-operator-job-v1",
+        "run_id": "example-ladder",
+        "arenas": [
+          {
+            "id": "first",
+            "candidate": "example/S3000",
+            "reference": "example/S2000",
+            "games": 192,
+            "mcts_simulations": 128,
+            "master_seed": 101,
+            "select_winner": true
+          },
+          {
+            "id": "second",
+            "candidate": "example/S4000",
+            "reference": "previous_winner",
+            "games": 192,
+            "mcts_simulations": 128,
+            "master_seed": 102,
+            "select_winner": true
+          }
+        ]
+      }
+    },
+    {
+      "job": {
+        "schema": "gocube-operator-job-v1",
+        "run_id": "example-dataset",
+        "parent": "example/S4000",
+        "override_reason": "Collect frozen Torus16 games with GNS v1",
+        "self_play": {
+          "generate_only": true,
+          "master_seed": 103,
+          "board_mix": {"16": 1},
+          "komi_mix": {"1.5": 2, "2.5": 4, "3.5": 8, "4.5": 55, "5.5": 76, "6.5": 55},
+          "search_backend": "daoqi-native-v1",
+          "tree_reuse": true
+        },
+        "training": {
+          "iterations": 1, "games_per_iteration": 200, "mcts_simulations": 128,
+          "updates_per_iteration": 200, "batch_size": 64, "learning_rate": 0.000025,
+          "gradient_clip": 1.0, "replay_generations": 6
+        },
+        "arena": {"every_iterations": 1, "games": 192, "mcts_simulations": 128, "board_size": 16}
+      }
+    }
+  ]
+}

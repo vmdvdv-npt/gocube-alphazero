@@ -22,6 +22,8 @@ from .operator_job import _name, _selector, resolve_checkpoint
 
 
 def register_diagnostic_checkpoint(raw, *, runs_root, check_only=False):
+    from .execution_permit import require_job_entry
+    require_job_entry()
     required = {"schema", "lineage_id", "parent", "report", "arm", "updates"}
     if not isinstance(raw, dict) or set(raw) != required:
         raise ValueError("Diagnostic registration requires exactly " + ", ".join(sorted(required)))

@@ -96,8 +96,9 @@ def test_public_commands_pause_at_arena_boundary_and_resume_same_workflow(
         def continuous(**kwargs):
             out = runner.run()
             return {"lineage_root": str(out.lineage_root), "state": out.state}
+        from conftest import operator_entry
         from gocube_golden.orchestrator_v2.execution_permit import _test_authority
-        with _test_authority():
+        with operator_entry(), _test_authority():
             return entry.run_workflow_from_config(
                 entry.load_v2_config(launched[-1]), runs_root=resolver.runs_root,
                 workflow_handlers={"continuous_training": continuous})
@@ -107,16 +108,16 @@ def test_public_commands_pause_at_arena_boundary_and_resume_same_workflow(
         assert entered.wait(10)
         control = RegisteredTraining(params, resolver.runs_root)
         assert control.status()["stage"] == "arena"
-        assert entry.main(["resume", *args]) == 0  # Already running.
+        assert entry.main(["job", "--resume", *args]) == 0  # Already running.
         assert len(launched) == 1
         if late or controller_loss:
             age = pause.MAX_PAUSE_SECONDS + 1 if late else 0
             atomic_write_json(paths.request, {"id": "operator", "requested_at": time.time() - age})
             if late:
-                assert entry.main(["pause", *args]) == 0
+                assert entry.main(["job", "--pause", *args]) == 0
         else:
             start = time.monotonic()
-            assert entry.main(["pause", *args]) == 0
+            assert entry.main(["job", "--pause", *args]) == 0
             measured = time.monotonic() - start
         if controller_loss:
             with pytest.raises(SystemExit, match="lost controller"):
@@ -130,8 +131,8 @@ def test_public_commands_pause_at_arena_boundary_and_resume_same_workflow(
     assert len(arena.requests) == 1
     assert state["deadline_exceeded"] == late
     assert "error" not in state
-    assert entry.main(["pause", *args]) == 0
-    assert entry.main(["status", *args]) == 0
+    assert entry.main(["job", "--pause", *args]) == 0
+    assert entry.main(["job", "--status", *args]) == 0
     notices = [e for e in events.events if e.action_id.startswith("pause:")]
     assert len(notices) == 1 and "Safe to shut down" in notices[0].payload["reason"]
     assert ("30-minute pause window" in notices[0].payload["reason"]) == late
@@ -141,7 +142,7 @@ def test_public_commands_pause_at_arena_boundary_and_resume_same_workflow(
         capsys.readouterr()
         print("CPU pause CLI seconds", measured)
     monkeypatch.setattr(telegram, "load_config", lambda: None)
-    assert entry.main(["resume", *args]) == 0
+    assert entry.main(["job", "--resume", *args]) == 0
     assert len(launched) == 2
     assert control.status()["state"] == "RESUMING"
     assert run_workflow()["state"] == "COMPLETED"

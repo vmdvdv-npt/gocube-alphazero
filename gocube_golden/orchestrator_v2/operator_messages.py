@@ -49,7 +49,7 @@ def format_training_started(*, topology: str, lineage_id: str, parent_label: str
         _line(lines, "Next generation", f"M{int(generation) + 1}")
     _line(lines, "Parent training seed", _pick(parent_training, "seed"))
     _line(lines, "Network", network)
-    _line(lines, "Komi", _pick(self_play, "komi"))
+    _line(lines, "Arena komi" if "komi_mix" in self_play else "Komi", _pick(self_play, "komi"))
     if not offline:
         _line(lines, "Судья", _pick(_pick(self_play, "referee"), "name") or "Golden GoCube")
     _line(lines, "Mode", "offline replay" if offline else "online training")
@@ -79,11 +79,15 @@ def format_training_started(*, topology: str, lineage_id: str, parent_label: str
     sampling_text = str(sampling["mode"]) + (" (offline)" if offline else " (online)")
     if "board_mix" in self_play:
         from .board_mix import BoardMix
-        mix = BoardMix.parse(self_play["board_mix"], games, steps)
-        sampling_text = ", ".join(f"{size}×{size} {mix.games[size]} games / {mix.updates[size]} updates"
-                                  for size in mix.games)
+        mix = BoardMix.parse(self_play["board_mix"], games, steps, komi_mix=self_play.get("komi_mix"))
+        entries = []
+        for key in mix.games:
+            board = mix.board(key)
+            komi = f" komi={board.komi}" if mix.komi_mix else ""
+            entries.append(f"{board.width}×{board.width}{komi} {mix.games[key]} games / {mix.updates[key]} updates")
         size = arena.get("board_size", 9)
-        sampling_text += f" (uniform positions per size, Arena {size}×{size})"
+        group = "size and komi" if mix.komi_mix else "size"
+        sampling_text = ", ".join(entries) + f" (uniform positions per {group}, Arena {size}×{size})"
     if self_play.get("rules") == "mixed":
         sampling_text = "50% chinese / 50% japanese, uniform positions within each profile"
     parent_sampling = _pick(parent_training, "sampling")

@@ -5,7 +5,6 @@ Telegram delivery and retries do not authorize another phase.
 """
 from __future__ import annotations
 
-import argparse
 import copy
 from collections import defaultdict
 from contextlib import contextmanager
@@ -656,14 +655,10 @@ def retry_phase(root, destination, scale):
         atomic_write_json(destination / 'state.json', start)
 
 
-def main():
-    parser = argparse.ArgumentParser(description="Inspect a historical adaptation run")
-    parser.add_argument("command", choices=["status"])
-    parser.add_argument("--root", type=Path, required=True)
-    root = parser.parse_args().root.resolve()
+def historical_status(root):
     heartbeat = root / "heartbeat.json"
-    print(json.dumps({"state": read(root / "state.json"),
-                      "heartbeat": read(heartbeat) if heartbeat.is_file() else None}, indent=2))
+    return {"state": read(root / "state.json"),
+            "heartbeat": read(heartbeat) if heartbeat.is_file() else None}
 
 
 def run_workflow_phase(config, *, runs_root):
@@ -712,4 +707,4 @@ def run_workflow_phase(config, *, runs_root):
 
 
 if __name__ == '__main__':
-    main()
+    raise SystemExit("Use production_entrypoint job ROOT --adaptation-status")

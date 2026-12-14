@@ -6,7 +6,7 @@ job**, проверьте реальные артефакты и выполни�
 из примеров в production без проверки фактической lineage.
 
 Файл хранится в Git вместе с реализацией. `AGENTS.md` требует его прочитать;
-публичная точка запуска выводит путь и ссылку на GitHub. Команда `guide` показывает
+публичная точка запуска выводит путь и ссылку на GitHub. Команда `job --guide` показывает
 текст. CI и `job` сверяют fingerprint проверенных интерфейсов с маркером в конце
 файла: изменения поддерживаемых режимов требуют пересмотра инструкции. При
 регистрации нового job сохраняется `operator-guide.json` с SHA256 инструкции.
@@ -36,7 +36,7 @@ MCTS (последовательный PUCT). Строка `golden-sequential-pu
 проекта; ниже `.venv/bin/python` означает фактический доступный интерпретатор.
 
 ```bash
-.venv/bin/python -m gocube_golden.orchestrator_v2.production_entrypoint guide
+.venv/bin/python -m gocube_golden.orchestrator_v2.production_entrypoint job --guide
 .venv/bin/python -m gocube_golden.orchestrator_v2.production_entrypoint job configs/operator/my-job.json --runs-root /absolute/path/runs --check
 .venv/bin/python -m gocube_golden.orchestrator_v2.production_entrypoint job configs/operator/my-job.json --runs-root /absolute/path/runs
 ```
@@ -51,6 +51,122 @@ MCTS (последовательный PUCT). Строка `golden-sequential-pu
 Восстановление зарегистрированного job после запроса паузы доступно при
 недоступности Telegram.
 Не отправляйте тестовое сообщение без запроса.
+
+### План из нескольких задач
+
+Единственная публичная команда V2 — `production_entrypoint job`. Для управления
+используйте тот же файл с `--status`, `--pause`, `--stop` или `--resume`.
+Список операций доступен через `job --help`. Запуск отдельных модулей,
+передача своего workflow, Python-кода, команд, обработчиков и отключение
+Telegram через JSON запрещены. Служебные процессы запускает контроллер.
+Архивный статус адаптации доступен через `job ROOT --adaptation-status`.
+
+Поле `sequence` содержит упорядоченный список этапов. В каждом поле `job`
+находится полный обычный JSON задания с уникальным `run_id`. Все входные
+checkpoint должны быть зарегистрированы до проверки. Вложенные списки
+запрещены. Неограниченное задание допустимо только в конце. `not_before`
+задаёт самое раннее время начала в ISO 8601 с обязательным часовым поясом.
+Контроллер ждёт и времени, и завершения предыдущего этапа. Пропущенное
+время означает старт сразу после предыдущего этапа. Контроллер должен
+оставаться запущенным. При паузе во время ожидания срок сохраняется.
+
+В пределах одного списка `arenas` задайте `select_winner: true` и укажите
+`reference: "previous_winner"` в следующем матче. Контроллер сопоставляет
+победы по проверенному полному результату без технических партий. При
+равенстве остаётся reference. Ошибка останавливает цепочку. Выбранный
+checkpoint сохраняется до запуска следующего матча. Выбор родителя для
+обучения через `winner_selection` сохраняет отдельное правило остановки при ничьей.
+
+[Пример плана](../../configs/operator/sequence-example.json) содержит два
+этапа. Замените идентификаторы на реальные зарегистрированные сети, задайте
+свои бюджеты, время и seed. Проверьте через `job FILE --check`.
+
+### Общая генерация self-play для V5
+
+В обычном задании с родителем V5 переключатель `self_play.generate_only`
+выбирает результат. При `false` (по умолчанию) после генерации выполняются
+обновления весов и предусмотренные планом арены. При `true` все итерации
+играет одна замороженная модель. Сохраняются партии и ходы без обновлений
+Adam, создания линии и запуска арен. Для другого запуска задайте новый
+`run_id`. Старый вход `dataset_only` удалён вместе с отдельным пилотом
+и фиксированным расписанием коми.
+
+Пример секции для обоих вариантов задания V5 с Golden-2 и MCTS.
+
+```json
+{
+  "self_play": {
+    "generate_only": true,
+    "board_mix": {"16": 1},
+    "komi_mix": {"1.5": 1, "2.5": 2, "5.5": 5},
+    "komi": 1.5,
+    "master_seed": 42
+  },
+  "execution": {"workers": 6}
+}
+```
+
+При 80 партиях за итерацию параллельно запускаются группы на 10, 20 и
+50 партий. Запись `"komi_mix": {"1.5": 12.5, "2.5": 25, "5.5": 62.5}`
+задаёт те же доли в процентах. Сумма весов произвольная. Для 81 партии
+получится 10, 20 и 51. В выводе `job FILE --check` проверьте
+`resolved.games_per_iteration_by_condition` для каждого этапа со смесью
+коми. Счётчики показывают план до отбраковки технических партий.
+У каждой группы свой судья Golden-2 с указанным коми и два
+worker. Общее число worker делится между активными группами, остаток
+получают первые группы по возрастанию коми. Требуется не меньше одного
+worker на коми. Размеры досок обрабатываются последовательно, пакеты до
+128 партий для разных коми одного размера выполняются одновременно.
+Следующая группа пакетов стартует после завершения предыдущей.
+
+Веса `komi_mix` — положительные конечные числа для двух или более ключей
+из `"1.5"`, `"2.5"`, `"3.5"`, `"4.5"`, `"5.5"`, `"6.5"`.
+Сначала бюджет делится по `board_mix` (по умолчанию 9×9 для смеси коми),
+затем внутри каждого размера по `komi_mix` методом наибольших остатков.
+При равных остатках приоритет получает больший размер или большее коми.
+На каждую пару размера и коми нужна хотя бы одна партия при сборе,
+при обучении минимум две партии и одно обновление. Обновления делятся
+по тем же весам. В replay, validation и отчёте пары разделены, например
+`16@4.5`. При смене набора коми в дочерней линии V5 сохраняются веса
+и Adam, а обе выборки набираются заново. В периодической и финальной
+Arena действует скалярное `self_play.komi` либо коми родителя.
+
+Для одного сбора достаточно полей `training.iterations`,
+`training.games_per_iteration` и `training.mcts_simulations` помимо
+`schema`, `run_id`, `parent` и `self_play`. Значение `iterations: null`
+означает сбор до остановки. Для переключения на обучение задайте полный
+обычный набор параметров или профиль. Параметры оптимизатора и периодической
+Arena при сборе не используются. Отдельные арены, A/B и выбор победителя
+в этом же задании сбора недоступны. Их можно оформить другими этапами
+`sequence`. Пример сбора с явно выбранным GNS находится во втором этапе
+[плана](../../configs/operator/sequence-example.json).
+
+Для сбора нужны CUDA и не менее 10 ГиБ свободного места. В `job FILE --check`
+проверьте `lineage_topology` в конфигурации шага сбора. Для одного размера
+линия принадлежит этому тору, например `ROOT/torus16/active/RUN_ID/`.
+Если размеров несколько, они используют общую линию V5 в `ROOT/torus9/active/RUN_ID/`.
+Топология родительского checkpoint и задания остаётся `torus9`.
+
+Владелец создаётся через ProductionLineage. В `manifest.json` зарегистрированы
+родительский checkpoint и конфигурация. Веса родителя не копируются.
+Партии находятся в `replay/`, отчёты в `metrics/`. После каждой итерации
+`runtime/artifact-catalog.json` фиксирует относительные пути, размеры,
+SHA-256 и связь с родителем. При возобновлении проверяется целостность
+зарегистрированных файлов. Состояние хранится в `runtime/state.json`.
+Архивируйте всю завершённую линию штатной командой. Зависимость от
+родителя сохраняется и в архиве. Для нового сбора нужен свободный `run_id`.
+
+Проверка качества требует не менее 75% пригодных партий в каждом пакете. Пауза и
+остановка проверяются между группами пакетов. После возобновления
+сохранённые пакеты используются повторно без запуска игр.
+
+До запуска каждой Arena и каждого пакета self-play коллектора V2 записывает
+`ARENA_STARTED` в штатную очередь Telegram. Без настроенного диспетчера
+или при ошибке записи запуск блокируется. Итог — `ARENA_COMPLETED` или
+`ARENA_FAILED`. Пакеты отмечаются как generate_only без счёта W/L/D.
+Состояние доставки хранится в `notifications/` владельца. Наличие события
+не гарантирует доступность сети. Для повтора используйте штатный
+`job ROOT --notifications-drain`.
 
 Публичный JSON имеет `schema: "gocube-operator-job-v1"`. Сейчас поддерживается
 **Torus9 5CH с коми своего контракта**, включая обучение на одном или нескольких размерах тора
@@ -67,6 +183,7 @@ MCTS (последовательный PUCT). Строка `golden-sequential-pu
 
 | Режим | Как выбрать | Self-play | Результат |
 | --- | --- | --- | --- |
+| Сбор партий V5 | `self_play.generate_only: true` | Да | Датасет без изменения весов |
 | Конечное ordinary training | `parent`, `training.iterations: N > 0` | Да | Новая отдельная lineage; периодические арены |
 | Непрерывное training | `training.iterations: null` | Да | Durable run без заданного последнего поколения |
 | Training, затем A/B | Конечное training и `ab_tests` | Да | Все тесты стартуют от общего результата основной части job |
@@ -233,8 +350,8 @@ JOB=configs/operator/torus9-offline-scratch-8x128.json
 После проверки job сохраните отчёты за пределами runs.
 
 ```bash
-OMP_NUM_THREADS=1 "$PY" -m "$V2" dataset-audit "$JOB" --runs-root "$REPO/runs" > dataset.json
-OMP_NUM_THREADS=1 "$PY" -m "$V2" synthetic-benchmark "$JOB" > benchmark.json
+OMP_NUM_THREADS=1 "$PY" -m "$V2" job --dataset-audit "$JOB" --runs-root "$REPO/runs" > dataset.json
+OMP_NUM_THREADS=1 "$PY" -m "$V2" job --synthetic-benchmark "$JOB" > benchmark.json
 ```
 
 dataset-audit читает каждый уникальный SHA learner-шарда, проверяет все
@@ -261,8 +378,8 @@ PyTorch при обучении. Прогноз на 100 000 шагов искл
 
 Проверьте `missing_generations`, список исходных lineage, бюджеты и reference.
 Только по разрешению на эксперимент повторите ту же команду без `--check`.
-Используйте `status`, `pause`, `resume` с теми же JOB и runs root. Отдельная
-команда `stop` для работающего `offline_scratch` запрашивает окончание на
+Используйте `--status`, `--pause`, `--resume` с теми же JOB и runs root. Опция
+`--stop` для работающего `offline_scratch` запрашивает окончание на
 границе шага. Дождитесь SOFT_STOPPED и освобождения контроллера. Продолжайте через resume.
 Для временной остановки используйте pause и дождитесь подтверждения готовности
 к выключению. Загрузка данных, validation и начатая Arena могут увеличить ожидание.
@@ -370,7 +487,7 @@ Ownership и Score обязательны. Шесть исходов одной 
 
 Для self-play используйте новую линию от обученного V5 и Golden-2 как в V4.
 Для обучения V5 допустимы размеры 9, 13, 16, 19 и коми 1,5 / 2,5 / 3,5 / 4,5 / 5,5 / 6,5.
-Одно `self_play.komi` действует на все размеры задания и матчи при обучении.
+Без `komi_mix` одно `self_play.komi` действует на все размеры задания и матчи при обучении.
 При смене коми создайте дочернюю линию с теми же размерами и свежими партиями.
 Для независимой Arena выберите `arenas[].referee = "golden-2"` и задайте
 `arenas[].komi`. В `offline_scratch.arena` V5 также доступны `referee = "golden-2"`
@@ -958,19 +1075,19 @@ Daoqi судьёй для двух сетей GoCube.
 
 ## Возобновление, мониторинг и остановка
 
-Все команды принимают тот же JSON и `--runs-root`. Для новых регистраций:
+Управляйте задачей через `job FILE --runs-root ROOT` с одной из опций ниже. Для новых регистраций
 
 | Команда | Момент применения |
 | --- | --- |
 | `job` после `job --check` | Регистрация либо восстановление того же плана после технического обрыва |
-| `status` | Состояние и занятость контроллера. У старых записей возможен `control_protocol: legacy` |
-| `pause` | У одиночного training запрос снимка. В составе workflow запрос на ближайшей границе операции |
-| `stop` | После поколения, шага scratch, матча с выбором или текущего неделимого действия |
-| `resume` | Из PAUSED или SOFT_STOPPED после освобождения контроллера. Сначала выполните `job --check` |
-| `stop-after-arena` | Совместимый запрос для активного матча |
+| `--status` | Состояние и занятость контроллера. У старых записей возможен `control_protocol: legacy` |
+| `--pause` | У одиночного training запрос снимка. В составе workflow запрос на ближайшей границе операции |
+| `--stop` | После поколения, шага scratch, матча с выбором или текущего неделимого действия |
+| `--resume` | Из PAUSED или SOFT_STOPPED после освобождения контроллера. Сначала выполните `job --check` |
+| `--stop-after-arena` | Совместимый запрос для активного матча |
 
 Для серии и составных задач ответ с `pending_operation` подтверждает приём запроса.
-Проверяйте `status` до PAUSED или SOFT_STOPPED и `controller_active: false`.
+Проверяйте `--status` до PAUSED или SOFT_STOPPED и `controller_active: false`.
 Внутри эксперимента контроллер проверяет запрос после коммита поколения и матча.
 Для неделимой диагностики или последнего матча возможен штатный COMPLETED,
 если следующего действия нет. Сохранённое RUNNING без блокировки требует
@@ -983,22 +1100,22 @@ Daoqi судьёй для двух сетей GoCube.
 
 ```bash
 V2=gocube_golden.orchestrator_v2.production_entrypoint
-.venv/bin/python -m "$V2" pause  "$PARAMETERS" --runs-root "$RUNS_ROOT"
-.venv/bin/python -m "$V2" status "$PARAMETERS" --runs-root "$RUNS_ROOT"
-.venv/bin/python -m "$V2" resume "$PARAMETERS" --runs-root "$RUNS_ROOT"
+.venv/bin/python -m "$V2" job --pause "$PARAMETERS" --runs-root "$RUNS_ROOT"
+.venv/bin/python -m "$V2" job --status "$PARAMETERS" --runs-root "$RUNS_ROOT"
+.venv/bin/python -m "$V2" job --resume "$PARAMETERS" --runs-root "$RUNS_ROOT"
 ```
 
-В режиме снимка `pause` печатает прогресс в stderr и ждёт безопасной остановки. Supervisor
+В режиме снимка `--pause` печатает прогресс в stderr и ждёт безопасной остановки. Supervisor
 дожидается выхода вычислительных процессов. Затем контроллер фиксирует
 `PAUSED` в workflow и lineage, завершает lease и освобождает workflow lock.
 После этого записывается `shutdown_ready_at` и ставится событие **Safe to shut
 down** в стандартный Telegram outbox. Этот timestamp вместе с `state: PAUSED`
-и `controller_active: false` подтверждает готовность к выключению через `status`.
+и `controller_active: false` подтверждает готовность к выключению через `--status`.
 `PAUSING` означает, что безопасная остановка ещё не подтверждена.
 `target_exceeded` отмечает превышение 15 минут, а `deadline_exceeded` —
 30 минут. Команда продолжает ждать, и позднее подтверждение включает задержку.
 
-При потере контроллера повторите `pause` с тем же JSON. Если workflow и lineage
+При потере контроллера повторите `--pause` с тем же JSON. Если workflow и lineage
 успели сохранить `PAUSED`, команда подтвердит остановку и восстановит то же
 событие outbox по ID запроса. Если `PAUSING` сохраняется при
 `controller_active: false`, выполните `job --check`, затем тот же `job`.
@@ -1006,11 +1123,11 @@ Supervisor восстановит границу остановки с сохр�
 проверьте журнал ошибки и результат supervisor.
 
 Состояние доставки хранится в `notifications/delivery/` внутри lineage.
-`notifications-drain <lineage-root>` повторяет разрешённые попытки доставки
+`job --notifications-drain <lineage-root>` повторяет разрешённые попытки доставки
 по стандартной политике. Pending-подтверждение с уже авторизованным resume
 получит `SUPERSEDED` при попытке отправки. Безопасность остановки и доступность
 resume определяются сохранённым состоянием workflow и lineage.
-После выключения или перезагрузки используйте `resume`: команда выполняет
+После выключения или перезагрузки используйте `--resume`: команда выполняет
 проверку job, восстанавливает сохранённый шаг workflow и запускает тот же code pin.
 Повторные команды используют существующий запрос. В фазе `RESUMING` контроллер
 загружает исходные артефакты. Хранилище lineage всегда остаётся ACTIVE.
@@ -1048,7 +1165,7 @@ supervisor завершает дочерние процессы, а контро
 остаются долговременными артефактами. CUDA bitwise parity после изменения
 состава inference batch отдельно не проверялась.
 
-**Старые pin.** `status` показывает `control_protocol: legacy`
+**Старые pin.** `--status` показывает `control_protocol: legacy`
 для прежнего continuous runner. Новый протокол не может сохранить дерево уже
 запущенного старого процесса. Для перехода оператор сначала отдельно запрашивает
 его штатный soft stop на исходной ревизии; проверяются завершение Arena/поколения,
@@ -1059,8 +1176,8 @@ checkpoint SHA, состояние workflow и отсутствие активн
 
 ```bash
 .venv/bin/python -m "$V2" job "$PARAMETERS" --runs-root "$RUNS_ROOT" --check
-.venv/bin/python -m "$V2" rollover "$PARAMETERS" --runs-root "$RUNS_ROOT" --from-commit "$OLD_SHA" --check
-.venv/bin/python -m "$V2" rollover "$PARAMETERS" --runs-root "$RUNS_ROOT" --from-commit "$OLD_SHA"
+.venv/bin/python -m "$V2" job --rollover "$PARAMETERS" --runs-root "$RUNS_ROOT" --from-commit "$OLD_SHA" --check
+.venv/bin/python -m "$V2" job --rollover "$PARAMETERS" --runs-root "$RUNS_ROOT" --from-commit "$OLD_SHA"
 .venv/bin/python -m "$V2" job "$PARAMETERS" --runs-root "$RUNS_ROOT"
 ```
 
@@ -1074,7 +1191,7 @@ lineage и переоткрывает существующий training step с 
 
 ### Ограниченная проверка CUDA Pause / Resume
 
-`pause-audit "$PARAMETERS" --runs-root "$RUNS_ROOT" --output "$OUTPUT"` берёт
+`job --pause-audit "$PARAMETERS" --runs-root "$RUNS_ROOT" --output "$OUTPUT"` берёт
 эффективные настройки и текущий checkpoint остановленного зарегистрированного
 Torus9 job с tree reuse. Допускается запуск только на свободной GPU. Новый каталог
 OUTPUT должен находиться вне runs root на диске, сопоставимом с production.
@@ -1091,7 +1208,7 @@ OUTPUT должен находиться вне runs root на диске, со�
 служит ограниченной проверкой, статистическую границу накладных расходов
 она не устанавливает. Source checkpoint и job используются только для чтения.
 
-Если все активные партии успели доиграть, выполните `pause-audit` с новым
+Если все активные партии успели доиграть, выполните `--pause-audit` с новым
 `--output` и `--repeat-capture <предыдущий OUTPUT>`. Команда повторит только
 остановку и восстановление, используя сохранённую пару замеров скорости.
 В этой диагностике запрос сразу задаёт истёкшее окно доигрывания. Время в
@@ -1176,7 +1293,7 @@ Legacy CLI `run`, `continuous`, `performance-tuning`, `experiment`,
 Служебные публичные команды:
 
 - `guide`: только чтение этой инструкции, без игр/обучения/уведомлений.
-- `notifications-drain <saved-root> --timeout 7`: штатная повторная доставка
+- `job --notifications-drain <saved-root> --timeout 7`: штатная повторная доставка
   сохранённого outbox; сохраняет политику и транспорт. Это не запуск обучения.
   `DELIVERY_UNCERTAIN` не повторяется даже этой командой: сетевой сбой/потеря
   ответа не доказывает, что сообщение не было принято. Только явный HTTP 429
@@ -1185,12 +1302,12 @@ Legacy CLI `run`, `continuous`, `performance-tuning`, `experiment`,
   статус и last_error_code. Не редактируйте receipt/outbox и не отправляйте
   пропущенное сообщение вручную для обхода политики. Изменение политики
   повторов требует отдельного разрешения пользователя.
-- `telegram-test`: отправляет одно настоящее тестовое сообщение; только если
+- `--telegram-test`: отправляет одно настоящее тестовое сообщение; только если
   пользователь прямо запросил тест транспорта. Не использовать при --check.
 
 ### Итоговый отчёт нескольких jobs (AZ-20)
 
-`production_entrypoint experiment-summary CONFIG --runs-root ROOT --check`
+`production_entrypoint job --experiment-summary CONFIG --runs-root ROOT --check`
 проверяет сохранённый, подготовленный оператором вывод без записи и доставки.
 Затем та же команда без `--check` публикует один `EXPERIMENT_COMPLETED` через
 штатный durable outbox. Это отдельная разрешённая граница итогового lifecycle,
@@ -1228,7 +1345,7 @@ seed отдельно, W/L/D и интервалы, budget confirmation 1024 × 
 уже доставленного. Другое содержимое под тем же id отвергается. Отсутствие
 Telegram config сохраняется как стандартный `BLOCKED_CONFIGURATION`; команда
 возвращает delivery state и last_error_code. Применяются прежние правила
-`DELIVERY_UNCERTAIN` и `notifications-drain`, без обхода политики повторов.
+`DELIVERY_UNCERTAIN` и `--notifications-drain`, без обхода политики повторов.
 
 ## Online startup provenance
 
@@ -1257,7 +1374,7 @@ Policy Surprise weight. This provenance does not change either sampler or Adam.
 маркера ломают contract test и блокируют новый запуск. Старые job продолжают
 исполняться на своём прежнем commit; новую инструкцию читайте вместе с этим pin.
 
-<!-- reviewed-interface-sha256: 2593435bcd4cee5e53f2fc8ed2da49a9132e0d434e3402d87161772da00ba70f -->
+<!-- reviewed-interface-sha256: b9649a757fb4607a738b2160036decc7fd891b3df2dddf0c9ea8ed5af5fa621e -->
 
 ## Архивный режим replay_budget
 
@@ -1282,8 +1399,8 @@ Concrete two-generation continuation: configs/operator/az30-online-two-generatio
 Permanent public registration interface (Torus9 5CH):
 
 ```bash
-.venv/bin/python -m gocube_golden.orchestrator_v2.production_entrypoint register-diagnostic-checkpoint CONFIG --runs-root ROOT --check
-.venv/bin/python -m gocube_golden.orchestrator_v2.production_entrypoint register-diagnostic-checkpoint CONFIG --runs-root ROOT
+.venv/bin/python -m gocube_golden.orchestrator_v2.production_entrypoint job --register-diagnostic-checkpoint CONFIG --runs-root ROOT --check
+.venv/bin/python -m gocube_golden.orchestrator_v2.production_entrypoint job --register-diagnostic-checkpoint CONFIG --runs-root ROOT
 ```
 
 CONFIG has exactly `schema: "gocube-diagnostic-checkpoint-registration-v1"`,
@@ -1433,8 +1550,8 @@ confirmation split and short budget before running that second job.
 
 ```bash
 V2=gocube_golden.orchestrator_v2.production_entrypoint
-.venv/bin/python -m "$V2" stop-after-arena "$PARAMETERS" --runs-root "$RUNS_ROOT"
-.venv/bin/python -m "$V2" status "$PARAMETERS" --runs-root "$RUNS_ROOT"
+.venv/bin/python -m "$V2" job --stop-after-arena "$PARAMETERS" --runs-root "$RUNS_ROOT"
+.venv/bin/python -m "$V2" job --status "$PARAMETERS" --runs-root "$RUNS_ROOT"
 ```
 
 Команда возвращает ответ сразу. При `stop_requested: true` контроллер доиграет
@@ -1454,7 +1571,7 @@ V2=gocube_golden.orchestrator_v2.production_entrypoint
 
 ```bash
 .venv/bin/python -m "$V2" job "$PARAMETERS" --runs-root "$RUNS_ROOT" --check
-.venv/bin/python -m "$V2" resume "$PARAMETERS" --runs-root "$RUNS_ROOT"
+.venv/bin/python -m "$V2" job --resume "$PARAMETERS" --runs-root "$RUNS_ROOT"
 ```
 
 ## GoCube Native Search v1
