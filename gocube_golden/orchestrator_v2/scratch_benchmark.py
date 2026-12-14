@@ -57,6 +57,8 @@ def measure(cfg, window):
 
 
 def benchmark(payload):
+    from .execution_permit import require_job_entry
+    require_job_entry()
     cfg = parse_job(payload).get("offline_scratch")
     if not cfg or not torch.cuda.is_available():
         raise ValueError("synthetic-benchmark requires offline_scratch and CUDA")

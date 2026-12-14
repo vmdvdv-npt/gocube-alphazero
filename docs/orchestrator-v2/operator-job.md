@@ -1,5 +1,7 @@
 Полное руководство по режимам и запуску: [ORCHESTRATOR_V2_LAUNCH_GUIDE.md](ORCHESTRATOR_V2_LAUNCH_GUIDE.md). Перед запуском прочитайте его для используемого code pin.
 
+Для запуска и управления используйте только `production_entrypoint job FILE`. Опции управления, расписание `sequence`, выбор победителя и сбор `dataset_only` описаны в [руководстве](ORCHESTRATOR_V2_LAUNCH_GUIDE.md).
+
 # Запуск только из файла параметров
 
 Операторский вход V2 — `production_entrypoint job job.json`. Он проверяет простой

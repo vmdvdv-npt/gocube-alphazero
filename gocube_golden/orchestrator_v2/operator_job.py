@@ -290,6 +290,8 @@ def registered_parameters(value, runs_root):
 
 def new_parameters(value, runs_root):
     """Production admission. Keep legacy normalization separate for old registrations."""
+    if "sequence" in value:
+        return _sequence(value, lambda item: new_parameters(item, runs_root))
     raw = dict(value)
     profile = raw.pop("profile", None)
     if profile == "parent":
@@ -351,7 +353,45 @@ def new_parameters(value, runs_root):
     return job
 
 
+def _sequence(value, normalize):
+    from datetime import datetime, timezone
+
+    _object(value, {"schema", "run_id", "topology", "sequence"}, "sequence job")
+    if value.get("schema") != SCHEMA or value.get("topology", "torus9") != "torus9":
+        raise ValueError("sequence requires a Torus9 operator job")
+    owner = _name(value.get("run_id"), "run_id")
+    items = value["sequence"]
+    if not isinstance(items, list) or not items:
+        raise ValueError("sequence requires a non-empty list")
+    stages = []
+    names = {owner}
+    for index, item in enumerate(items):
+        stage = _object(item, {"job", "not_before"}, "sequence stage")
+        raw = stage.get("job")
+        if not isinstance(raw, Mapping) or "sequence" in raw:
+            raise ValueError("each stage requires a non-nested operator job")
+        job = normalize(raw)
+        if job["run_id"] in names:
+            raise ValueError("sequence run_id values must be unique")
+        names.add(job["run_id"])
+        if index + 1 < len(items) and (
+            job.get("training", {}).get("iterations", 0) is None
+            or job.get("dataset_only", {}).get("shards", 0) is None
+        ):
+            raise ValueError("only the last stage can be unbounded")
+        entry = {"job": job}
+        if "not_before" in stage:
+            date = datetime.fromisoformat(str(stage["not_before"]).replace("Z", "+00:00"))
+            if date.tzinfo is None:
+                raise ValueError("not_before requires an explicit timezone")
+            entry["not_before"] = date.astimezone(timezone.utc).isoformat()
+        stages.append(entry)
+    return {"schema": SCHEMA, "topology": "torus9", "run_id": owner, "sequence": stages}
+
+
 def parse_job(value):
+    if isinstance(value, Mapping) and "sequence" in value:
+        return _sequence(value, parse_job)
     if isinstance(value, Mapping) and value.get("profile") == "historical-v1":
         value = dict(value)
         del value["profile"]
@@ -367,6 +407,11 @@ def parse_job(value):
 def execution_policy(job):
     """Review actual scientific defaults before resolving artifacts or launching."""
     implementation = require_mcts()
+    if "sequence" in job:
+        policies = {stage["job"]["run_id"]: execution_policy(stage["job"]) for stage in job["sequence"]}
+        return {"referee_default": golden2.ID, "stages": policies,
+                "experimental_gns": any(p["experimental_gns"] for p in policies.values()),
+                "referee_overrides": {k: p["referee_overrides"] for k, p in policies.items() if p["referee_overrides"]}}
     if "replay_budget" in job:
         raise ValueError("replay_budget requires legacy GOLDEN targets and cannot run with Golden-2")
     choices = {}
@@ -384,6 +429,8 @@ def execution_policy(job):
     backends = {item["id"]: item["search_backends"] for item in job.get("arenas", [])
                 if "search_backends" in item}
     self_play = job.get("self_play", {}).get("search_backend", gns.PYTHON)
+    if "dataset_only" in job:
+        self_play = gns.BACKEND
     native = self_play == gns.BACKEND or any(gns.BACKEND in pair.values() for pair in backends.values())
     if native and not job.get("override_reason"):
         raise ValueError("ЭКСПЕРИМЕНТАЛЬНЫЙ GNS. Укажите причину в override_reason.")
@@ -403,7 +450,7 @@ def _parse_job(value):
         {
             "schema", "run_id", "topology", "parent", "training", "arena",
             "execution", "ab_tests", "arenas", "self_play", "winner_selection", "offline_scratch", "replay_budget", "final_arena",
-            "learning_curve", "arena_series",
+            "learning_curve", "arena_series", "dataset_only",
         },
         "job",
     )
@@ -415,6 +462,17 @@ def _parse_job(value):
             "The simple operator job currently supports Torus9 5CH; "
             "other topologies have no public job compiler"
         )
+
+    if "dataset_only" in raw:
+        _object(raw, {"schema", "run_id", "topology", "parent", "dataset_only"}, "dataset job")
+        options = _object(raw["dataset_only"], {"seed", "shards"}, "dataset_only")
+        seed = _integer(options.get("seed"), "seed", 0)
+        if "shards" not in options:
+            raise ValueError("dataset_only requires shards (0 for pilot, null until stopped)")
+        if options["shards"] is not None:
+            _integer(options["shards"], "shards", 0)
+        return {**raw, "topology": "torus9", "parent": _selector(raw.get("parent"), "parent"),
+                "dataset_only": {"seed": seed, "shards": options["shards"]}}
 
     if "arena_series" in raw:
         raise ValueError("arena_series retired. Use arenas with select_winner and reference=previous_winner")
@@ -1039,7 +1097,44 @@ def compile_job(value, *, runs_root=None, resolver=None, execution_commit=None):
     return {**plan, "referee_default": policy["referee_default"], "execution_policy": policy}
 
 
+def _prefix_refs(value, prefix):
+    if isinstance(value, dict):
+        if set(value) == {"$ref"}:
+            return {"$ref": prefix + value["$ref"]}
+        return {key: _prefix_refs(item, prefix) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_prefix_refs(item, prefix) for item in value]
+    return value
+
+
 def _compile_workflow(job, resolver, execution_commit):
+    if "sequence" in job or "dataset_only" in job:
+        steps = []
+        if "sequence" in job:
+            for index, stage in enumerate(job["sequence"], 1):
+                prefix = f"s{index}-"
+                if "not_before" in stage:
+                    steps.append({"step_id": prefix + "wait", "action": "wait_until",
+                                  "dependencies": [steps[-1]["step_id"]] if steps else [],
+                                  "config": {"not_before": stage["not_before"]}})
+                plan = _compile_workflow(stage["job"], resolver, execution_commit)
+                for step in plan["workflow"]["steps"]:
+                    dependencies = [prefix + name for name in step.get("dependencies", [])]
+                    if steps and steps[-1]["step_id"] not in dependencies:
+                        dependencies.append(steps[-1]["step_id"])
+                    steps.append({**step, "step_id": prefix + step["step_id"], "dependencies": dependencies,
+                                  "config": _prefix_refs(step["config"], prefix)})
+        else:
+            parent = resolve_parent(job["parent"], resolver=resolver)
+            if parent.effective_config.config.compatibility.get("architecture_id") != MLV_ARCHITECTURE_ID:
+                raise ValueError("dataset_only requires a registered V5 parent")
+            steps.append({"step_id": "dataset", "action": "dataset_only",
+                          "config": {**job["dataset_only"], "run_id": job["run_id"],
+                                     "parent": parent.ref.to_dict()}})
+        workflow = {"workflow_id": job["run_id"], "topology": "torus9", "steps": steps}
+        WorkflowSpec.from_dict(workflow)
+        return {"schema": "gocube-orchestrator-v2-run-spec-v1", "mode": "workflow", "workflow": workflow}
+
     def configured_parent(node, **options):
         base = _base_config(node, **options)
         base["execution"].update(job["execution"])

@@ -339,6 +339,8 @@ def arena_control_active(payload, runs_root):
 
 def workflow_control(payload, runs_root, operation, publish_confirmation):
     """Use snapshots for single training actions and commit boundaries elsewhere."""
+    from .execution_permit import require_job_entry
+    require_job_entry()
     job = registered_parameters(payload, runs_root)
     plan = Path(runs_root).resolve() / job["topology"] / "orchestration/jobs" / job["run_id"]
     root = plan.parent.parent / "workflows" / job["run_id"]
@@ -357,7 +359,7 @@ def workflow_control(payload, runs_root, operation, publish_confirmation):
                     "control_protocol": "legacy", "current_step": next(
                         (k for k, v in state["steps"].items() if v["status"] == "RUNNING"), None)}
     spec = WorkflowSpec.from_dict(_read(plan / "resolved.json")["workflow"])
-    single = len(spec.steps) == 1 and spec.steps[0].action == "continuous_training"
+    single = "sequence" not in job and len(spec.steps) == 1 and spec.steps[0].action == "continuous_training"
     if single and operation == "status":
         lineage = spec.steps[0].config["lineage_id"]
         if not PausePaths(plan.parents[2] / "active" / lineage).state.is_file():

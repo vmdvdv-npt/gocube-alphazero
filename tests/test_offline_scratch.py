@@ -553,7 +553,7 @@ def test_dataset_audit_cli_reports_corruption(fixture, tmp_path, capsys):
     raw["offline_scratch"]["dataset"]["sources"][0]["lineage"] = "nan"
     config = tmp_path / "audit.json"
     config.write_text(json.dumps(raw))
-    status = production_entrypoint.main(["dataset-audit", str(config), "--runs-root", str(resolver.runs_root)])
+    status = production_entrypoint.main(["job", "--dataset-audit", str(config), "--runs-root", str(resolver.runs_root)])
     report = json.loads(capsys.readouterr().out)
     assert status == 1 and report["invalid_games"] == 1
     assert report["errors"][0]["index"] == 4

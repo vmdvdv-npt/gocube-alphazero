@@ -109,6 +109,8 @@ def _prior_throughput(source, request, repo_root):
 
 
 def audit_registered_job(validated, *, runs_root, output, repo_root, commit, launch_worker, repeat_capture=None):
+    from .execution_permit import require_job_entry
+    require_job_entry()
     spec = WorkflowSpec.from_dict(validated["resolved"]["workflow"])
     if (spec.topology != "torus9" or len(spec.steps) != 1
             or spec.steps[0].action != "continuous_training"
@@ -210,6 +212,7 @@ def run_stage(output, stage):
     from ..torus9_five_channel_training import OrdinaryTrainer, TrainingHeartbeat, publish_selfplay_shard
     from ..torus9_pcr import resolve_search_mode
 
+    require_child_execution_permit(__name__, action_type="generation")
     request = _read(output / "request.json")
     require_child_execution_permit(__name__, action_type="generation", topology="torus9",
                                    run_id=AUDIT_ID, code_identity=request["commit"])

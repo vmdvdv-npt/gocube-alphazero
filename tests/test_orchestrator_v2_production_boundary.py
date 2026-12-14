@@ -52,7 +52,7 @@ def test_env_marker_and_mark_v2_process_do_not_authorize_production(monkeypatch,
 def test_entrypoint_authority_can_mint_pid_bound_signed_child_permit(monkeypatch) -> None:
     monkeypatch.delenv(PERMIT_ENV, raising=False)
     monkeypatch.delenv(PERMIT_KEY_ENV, raising=False)
-    with _production_authority(mode="arena", topology="torus9", run_id="eval-1", code_identity="abc123", launch_id="launch-1"):
+    with _production_authority(mode="test", topology="torus9", run_id="eval-1", code_identity="abc123", launch_id="launch-1"):
         require_v2_process("test-entrypoint")
         with _child_execution_permit(action_type="arena", topology="torus9", run_id="eval-1", code_identity="abc123"):
             permit = require_child_execution_permit(
@@ -221,7 +221,7 @@ try:
 except Exception as exc:
     print(str(exc))
 ''')
-    with _production_authority(mode='arena', topology='torus9', run_id=run_id, code_identity='abc'):
+    with _production_authority(mode='test', topology='torus9', run_id=run_id, code_identity='abc'):
         with _child_execution_permit(action_type=action, topology='torus9', run_id=run_id, code_identity='abc'):
             env = dict(os.environ, PYTHONPATH=os.getcwd())
             result = subprocess.run([sys.executable, str(script)], env=env, capture_output=True, text=True, timeout=30)

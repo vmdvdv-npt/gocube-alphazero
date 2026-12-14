@@ -24,6 +24,8 @@ def game_digest(game):
 
 
 def audit_dataset(payload, resolver):
+    from .execution_permit import require_job_entry
+    require_job_entry()
     job = parse_job(payload)
     if "offline_scratch" not in job:
         raise ValueError("dataset-audit requires offline_scratch")

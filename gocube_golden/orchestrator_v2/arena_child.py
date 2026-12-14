@@ -37,6 +37,7 @@ def _clear_incomplete_output(output: Path) -> None:
 
 
 def run_arena_worker(request_path: str | Path, result_path: str | Path) -> None:
+    require_child_execution_permit(__name__, action_type="arena")
     request = _read(Path(request_path).resolve())
     if request.get("schema") != "gocube-orchestrator-v2-arena-request-v1":
         raise ValueError("unsupported Arena child request schema")

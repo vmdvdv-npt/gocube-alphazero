@@ -70,7 +70,7 @@ def test_standalone_arena_cli_requires_production_entrypoint() -> None:
 
 @pytest.mark.parametrize(
     "command",
-    ["run", "continuous", "performance-tuning", "experiment", "komi-calibration", "workflow", "b64-perf-audit", "d270-policy-target-pilot"],
+    ["run", "dataset-only", "pause-audit", "resume", "synthetic-benchmark", "continuous", "performance-tuning", "experiment", "komi-calibration", "workflow", "b64-perf-audit", "d270-policy-target-pilot"],
 )
 def test_public_production_launch_commands_are_disabled(command: str) -> None:
     result = _run_v2_entrypoint(

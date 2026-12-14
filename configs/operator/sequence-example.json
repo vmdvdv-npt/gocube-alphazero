@@ -1,0 +1,42 @@
+{
+  "schema": "gocube-operator-job-v1",
+  "run_id": "example-schedule",
+  "sequence": [
+    {
+      "not_before": "2027-01-10T09:00:00+04:00",
+      "job": {
+        "schema": "gocube-operator-job-v1",
+        "run_id": "example-ladder",
+        "arenas": [
+          {
+            "id": "first",
+            "candidate": "example/S3000",
+            "reference": "example/S2000",
+            "games": 192,
+            "mcts_simulations": 128,
+            "master_seed": 101,
+            "select_winner": true
+          },
+          {
+            "id": "second",
+            "candidate": "example/S4000",
+            "reference": "previous_winner",
+            "games": 192,
+            "mcts_simulations": 128,
+            "master_seed": 102,
+            "select_winner": true
+          }
+        ]
+      }
+    },
+    {
+      "job": {
+        "schema": "gocube-operator-job-v1",
+        "run_id": "example-dataset",
+        "parent": "example/S4000",
+        "override_reason": "Collect one Torus16 cycle with GNS v1",
+        "dataset_only": {"seed": 103, "shards": 30}
+      }
+    }
+  ]
+}

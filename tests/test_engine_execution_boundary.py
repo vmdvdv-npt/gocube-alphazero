@@ -66,7 +66,7 @@ for action in ('training', 'selfplay'):
     require_engine_execution('test-child', action=action, topology=sys.argv[1])
 print('AUTHORIZED')
 ''')
-    with _production_authority(mode='continuous', topology=topology, run_id='x', code_identity='x'):
+    with _production_authority(mode='test', topology=topology, run_id='x', code_identity='x'):
         with _child_execution_permit(action_type=permit_action, topology=topology, run_id='x', code_identity='x'):
             result = subprocess.run([sys.executable, str(script), topology], env=dict(os.environ, PYTHONPATH=str(Path.cwd())), capture_output=True, text=True, timeout=30)
     assert (result.returncode == 0) == (permit_action == 'generation'), result.stderr

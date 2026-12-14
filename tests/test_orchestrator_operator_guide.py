@@ -35,7 +35,7 @@ def test_guide_command_is_read_only_and_displays_offline_mode(monkeypatch, capsy
     monkeypatch.setattr(entry, 'launch_operator_job', lambda *a, **kw: pytest.fail('launch'))
     monkeypatch.setattr(entry, 'telegram_test', lambda: pytest.fail('transport'))
     monkeypatch.setattr(entry, 'drain_notifications', lambda *a, **kw: pytest.fail('transport'))
-    assert entry.main(['guide']) == 0
+    assert entry.main(['job', '--guide']) == 0
     output = capsys.readouterr().out
     assert 'offline_replay' in output and 'B256' in output
     assert 'performance_tuning' in output and 'winner_selection' in output

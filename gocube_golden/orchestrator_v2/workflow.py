@@ -30,7 +30,7 @@ from ..provenance import sha256_fingerprint
 WORKFLOW_SCHEMA = "gocube-orchestrator-v2-workflow-v1"
 WORKFLOW_STATE_SCHEMA = "gocube-orchestrator-v2-workflow-state-v1"
 WORKFLOW_ACTIONS = frozenset(
-    {"arena", "calibration", "continuous_training", "experiment", "adaptation_phase", "learning_curve", "select", "stop"}
+    {"arena", "calibration", "continuous_training", "experiment", "adaptation_phase", "learning_curve", "dataset_only", "wait_until", "select", "stop"}
 )
 WORKFLOW_STATUSES = frozenset({"PENDING", "RUNNING", "COMPLETED", "FAILED", "SKIPPED", "PAUSED", "SOFT_STOPPED"})
 WORKFLOW_STATES = frozenset({"RUNNING", "COMPLETED", "FAILED", "STOPPED", "PAUSED", "SOFT_STOPPED"})
@@ -600,7 +600,9 @@ class WorkflowRunner:
         # name differs from its workflow. Acquire every output before READY.
         owners = set()
         for step in self.spec.steps:
-            if step.action == "continuous_training":
+            if step.action == "dataset_only":
+                owners.add(step.config["run_id"])
+            elif step.action == "continuous_training":
                 owners.add(step.config.get("lineage_id"))
             elif step.action == "experiment":
                 for arm in step.config.get("arms", ()):
@@ -848,6 +850,8 @@ class WorkflowRunner:
                 or "supervisor-stop.json" in text or "durable supervisor stop" in text)
 
     def run(self, *, on_acquired=None) -> Mapping[str, object]:
+        from .execution_permit import require_job_entry
+        require_job_entry()
         with self._exclusive_lock():
             state = self._load_or_create()
             if state.get("state") in {"STOPPED", "COMPLETED"}:
@@ -1079,7 +1083,7 @@ class WorkflowRunner:
                 if not unresolved:
                     if any(
                         str(steps_state[step.step_id].get("status")) == "SKIPPED"
-                        and step.action in {"select", "continuous_training", "experiment", "learning_curve"}
+                        and step.action in {"select", "continuous_training", "experiment", "learning_curve", "dataset_only", "wait_until"}
                         for step in self.spec.steps
                     ):
                         state["state"] = "FAILED"

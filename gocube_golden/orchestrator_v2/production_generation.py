@@ -302,6 +302,8 @@ class ProductionTrainOne:
 
 
 def run_generation_worker(request_path: str | Path, result_path: str | Path) -> None:
+    from .execution_permit import require_child_execution_permit
+    require_child_execution_permit(__name__, action_type="generation")
     payload = _read_json(Path(request_path).resolve())
     if payload.get("schema") == "gocube-torus9-offline-scratch-v1":
         from .scratch_worker import run_worker
@@ -317,6 +319,8 @@ def run_generation_worker(request_path: str | Path, result_path: str | Path) -> 
     if not isinstance(raw_lineage, Mapping):
         raise ValueError("train-one output_lineage must be an object")
     output = OutputLineage(str(raw_lineage["topology"]), str(raw_lineage["lineage_id"]), Path(str(raw_lineage["root"])))
+    require_child_execution_permit(__name__, action_type="generation", topology=output.topology,
+                                   run_id=output.lineage_id, code_identity=execution_commit)
     get_topology_binding(output.topology)
     resolver = ArtifactResolver(Path(str(payload["runs_root"])).resolve())
     parent = resolver.checkpoint(CheckpointRef.from_dict(payload["parent_checkpoint"]))  # type: ignore[arg-type]

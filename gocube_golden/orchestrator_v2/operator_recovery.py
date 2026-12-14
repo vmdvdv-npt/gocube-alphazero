@@ -11,6 +11,8 @@ from .workflow import WorkflowRunner, _now
 
 def recover_generation_runtime(*, spec, runs_root, repo_root, commit):
     """The caller owns the registration lock. The original pin stays in force."""
+    from .execution_permit import require_job_entry
+    require_job_entry()
     if (len(spec.steps) != 1 or spec.steps[0].action != "continuous_training"
             or spec.steps[0].config["lineage_id"] != spec.workflow_id):
         raise ValueError("runtime recovery requires a single ordinary training step")

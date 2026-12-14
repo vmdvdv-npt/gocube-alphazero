@@ -46,7 +46,7 @@ def test_public_cli_check(tmp_path, saved, monkeypatch, capsys):
     path = tmp_path / 'config.json'
     path.write_text(json.dumps(config))
     monkeypatch.setattr(summary, 'create_telegram_dispatcher', lambda *a: pytest.fail('transport'))
-    assert entry.main(['experiment-summary', str(path), '--runs-root', str(tmp_path / 'runs'), '--check']) == 0
+    assert entry.main(['job', '--experiment-summary', str(path), '--runs-root', str(tmp_path / 'runs'), '--check']) == 0
     assert json.loads(capsys.readouterr().out)['state'] == 'VALIDATED'
     assert not (tmp_path / 'runs').exists()
 

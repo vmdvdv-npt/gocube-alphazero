@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -128,8 +129,58 @@ _ARENA_CHILD_PERMIT_TESTS = {
 }
 
 
+@contextmanager
+def operator_entry():
+    """Simulate CLI admission only. Individual tests still need their own authority."""
+    from gocube_golden.orchestrator_v2.execution_permit import _JOB_ENTRY
+    token = _JOB_ENTRY.set(True)
+    try:
+        yield
+    finally:
+        _JOB_ENTRY.reset(token)
+
+
 @pytest.fixture(autouse=True)
-def _legacy_orchestrator_v2_internal_authority(request: pytest.FixtureRequest):
+def _internal_job_entry(request):
+    filename = Path(str(request.fspath)).name
+    identity = (filename, request.node.name.split("[", 1)[0])
+    if identity in _AUTHORIZED_INTERNAL_TESTS or filename in {
+        "test_adaptation_v2_migration.py",
+        "test_operator_rollover.py",
+        "test_operator_runtime_recovery.py",
+        "test_orchestrator_experiment_summary.py",
+        "test_orchestrator_operator_arena_series.py",
+        "test_orchestrator_operator_winner_selection.py",
+        "test_board_mix.py",
+        "test_daoqi_arena_referee.py",
+        "test_engine_execution_boundary.py",
+        "test_five_channel_boards.py",
+        "test_offline_scratch.py",
+        "test_operator_pause_commands.py",
+        "test_operator_pause_selfplay.py",
+        "test_orchestrator_learning_curve.py",
+        "test_orchestrator_operator_job.py",
+        "test_orchestrator_replay_preparation.py",
+        "test_orchestrator_v2_arena_execution.py",
+        "test_orchestrator_v2_arena_runner.py",
+        "test_orchestrator_v2_controller_handshake.py",
+        "test_orchestrator_v2_production_boundary.py",
+        "test_orchestrator_v2_telegram.py",
+        "test_orchestrator_v2_workflow.py",
+        "test_policy_surprise.py",
+        "test_torus9_five_channel_training.py",
+        "test_torus9_pcr.py",
+        "test_torus9_rule_training.py",
+        "test_torus_board_arena.py",
+    }:
+        with operator_entry():
+            yield
+    else:
+        yield
+
+
+@pytest.fixture(autouse=True)
+def _legacy_orchestrator_v2_internal_authority(request: pytest.FixtureRequest, _internal_job_entry):
     filename = Path(str(request.fspath)).name
     test_name = request.node.name.split("[", 1)[0]
     test_identity = (filename, test_name)
