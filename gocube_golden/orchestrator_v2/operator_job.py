@@ -29,7 +29,7 @@ from ..board_spec import TORUS9, TORUS9_RULES
 from ..torus9_rules import MODES, contract as rule_contract
 from ..torus9_five_channel_training import SCHEMA as DRIVER, validate_config
 from .game_policy import require_current_referee, require_mcts
-from .board_mix import BOARDS, BoardMix
+from .board_mix import BOARDS, BoardMix, collection_topology
 from .continuous_training import ContinuousTrainingConfig
 from .experiment_plan import ExperimentConfig
 from .immutable_runtime import resolve_execution_commit
@@ -1235,6 +1235,7 @@ def _compile_workflow(job, resolver, execution_commit):
                 play.update({k: job["training"][k] for k in ("games_per_iteration", "mcts_simulations")})
                 step = {"step_id": "collection", "action": "frozen_collection",
                         "config": {"run_id": job["run_id"], "parent": parent.ref.to_dict(),
+                                   "lineage_topology": collection_topology(play["board_mix"]),
                                    "iterations": job["training"]["iterations"], "self_play": play,
                                    "execution": job["execution"]}}
                 workflow = {"workflow_id": job["run_id"], "topology": "torus9", "steps": [step]}

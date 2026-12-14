@@ -14,6 +14,11 @@ from ..board_spec import BoardSpec, TORUS9
 BOARDS = {str(size): BoardSpec(size, size, TORUS9.komi) for size in (9, 13, 16, 19)}
 
 
+def collection_topology(sizes):
+    """Single-size collections belong to that torus. Mixed boards share the V5 lineage."""
+    return BOARDS[next(iter(sizes))].name if len(sizes) == 1 else TORUS9.name
+
+
 def allocate(weights, total, minimum):
     """Largest remainders, breaking ties by larger size or komi, independent of JSON key order."""
     denominator = sum(weights.values())
