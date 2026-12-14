@@ -163,7 +163,11 @@ def test_daoqi_new_line_uses_only_compatible_replay_and_resumes_adam(parent, tmp
     _check_generations(parent, tmp_path, monkeypatch, True, False, 'uniform', daoqi=True)
 
 
-def _check_generations(parent, tmp_path, monkeypatch, tree_reuse, offline, sampling, *, daoqi=False):
+def test_capped_generation_resume_matches_uninterrupted_adam(parent, tmp_path, monkeypatch):
+    _check_generations(parent, tmp_path, monkeypatch, True, False, "uniform", cap=3)
+
+
+def _check_generations(parent, tmp_path, monkeypatch, tree_reuse, offline, sampling, *, daoqi=False, cap=None):
     raw=torch.load(parent,weights_only=False)
     actor=raw['metadata']['model_hash']
     actor_path=tmp_path/'historical-actor.pt'
@@ -186,7 +190,7 @@ def _check_generations(parent, tmp_path, monkeypatch, tree_reuse, offline, sampl
         self_play={'komi':1.5,'games_per_iteration':2,'mcts_simulations':1,'tree_reuse':tree_reuse},
         training={'batch_size':128,'optimizer':'Adam','weight_decay':0.,'l2_sp':False,
                   'gradient_clip':1.,'learning_rate':5e-5,'optimizer_steps_per_iteration':2},
-        replay={'cap':None,'generations':6},execution={'device':'cpu','workers':1,
+        replay={'cap':cap,'generations':6},execution={'device':'cpu','workers':1,
                   'training_master_seed':91,'selfplay_master_seed':92},
         extensions={'training_driver':ordinary.SCHEMA,'adaptation_parent':ref.to_dict(),
                     'initial_replay_buckets':buckets,'validation_buckets':[buckets[0]]})
@@ -280,6 +284,10 @@ def _check_generations(parent, tmp_path, monkeypatch, tree_reuse, offline, sampl
     if check_pause:
         restored = torch.load(root / first.checkpoint.path, weights_only=False)
         replay = ordinary.load_replay(restored["replay_buckets"], split="train", contract=contract)
+        if cap:
+            summary = json.loads((root / "iter-199-summary.json").read_text())
+            assert summary["replay_positions"] == cap < summary["replay_available_positions"]
+            replay, = ordinary.capped_windows((replay,), cap, cfg.execution["training_master_seed"], 199)
         uninterrupted = ordinary.OrdinaryTrainer(parent, learning_rate=cfg.training["learning_rate"],
             seed=cfg.execution["training_master_seed"], batch_size=cfg.training["batch_size"],
             gradient_clip=cfg.training.get("gradient_clip", 1.0))
@@ -457,3 +465,23 @@ def test_packed_weight_check_retains_fail_closed_behavior(parent, monkeypatch, i
     with _test_authority(), pytest.raises(FloatingPointError,match='Nonfinite ordinary weights'):
         trainer.step(games)
     assert trainer.update == 1
+
+
+def test_cap_is_global_deterministic_and_does_not_change_validation():
+    from gocube_golden.torus9_five_channel_training import OrdinaryReplayWindow, capped_windows
+    import random
+    windows = [OrdinaryReplayWindow.from_games([{"score": range(n)}]) for n in (1, 25, 100)]
+    assert capped_windows(windows, None, 7, 5) is windows
+    assert capped_windows(windows, 126, 7, 5) is windows
+    limited = capped_windows(windows, 17, 7, 5)
+    assert sum(w.positions for w in limited) == 17
+    assert all(w.positions == len(set(w.eligible)) > 0 for w in limited)
+    assert all(w.eligible is None for w in windows)
+    assert limited != capped_windows(windows, 17, 7, 6)
+    restored = capped_windows(windows, 17, 7, 5)
+    for first, resumed in zip(limited, restored):
+        assert first.eligible == resumed.eligible
+        assert first.games is resumed.games
+        assert first.draw(random.Random(74)) == resumed.draw(random.Random(74))
+    with pytest.raises(ValueError, match="every"):
+        capped_windows(windows, 2, 7, 5)

@@ -442,3 +442,45 @@ def test_experiment_result_can_include_frozen_contract(tmp_path):
     cfg = EffectiveConfig(topology="torus9", compatibility={"input_channels": 5}, training={"optimizer": "Adam"})
     runner = WorkflowRunner(spec, root=tmp_path, handlers={"experiment": lambda **kw: cfg})
     assert runner.run()["steps"]["ab"]["outputs"]["training"]["optimizer"] == "Adam"
+
+
+def test_worker_holds_both_locks_after_controller_loss(tmp_path):
+    import sys
+    from gocube_golden.orchestrator_v2.operator_pause import workflow_busy
+    from gocube_golden.orchestrator_v2.supervisor import SupervisorV2
+
+    def runner(name):
+        spec = WorkflowSpec.from_dict({"workflow_id": name, "topology": "torus9", "steps": [
+            {"step_id": "train", "action": "continuous_training", "config": {"lineage_id": "shared"}}]})
+        return WorkflowRunner(spec, root=tmp_path / "torus9/orchestration/workflows" / name)
+
+    first, other = runner("first"), runner("second")
+    root = tmp_path / "torus9/active/shared"
+    beat = root / "runtime/beat"
+    supervisor = SupervisorV2(root, execution_id="test", liveness_path=beat, progress_path=beat,
+                              command=[sys.executable, "-c", "import time; time.sleep(15)"])
+    with first._exclusive_lock():
+        child, _ = supervisor._start(1)
+    try:
+        # Even loss of the publication between fork and active-child is safe.
+        supervisor.active_child_path.unlink()
+        assert workflow_busy(first.root)
+        with pytest.raises(WorkflowError, match="already managed"):
+            with other._exclusive_lock():
+                pytest.fail("second writer admitted")
+    finally:
+        child.terminate()
+        child.wait(timeout=5)
+    with other._exclusive_lock():
+        assert not workflow_busy(first.root)
+
+
+def test_pinned_runtime_without_lock_protocol_is_refused(tmp_path):
+    from types import SimpleNamespace
+    from gocube_golden.orchestrator_v2.production_entrypoint import require_writer_runtime
+
+    spec = WorkflowSpec.from_dict({"workflow_id": "old", "topology": "torus9", "steps": [
+        {"step_id": "train", "action": "continuous_training", "config": {"lineage_id": "old"}}]})
+    with pytest.raises(ValueError, match="pin unchanged"):
+        require_writer_runtime(SimpleNamespace(path=tmp_path), spec)
+    assert not list(tmp_path.iterdir())

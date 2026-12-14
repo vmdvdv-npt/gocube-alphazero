@@ -246,7 +246,7 @@ def test_continuous_action_report_pass_budget_and_final_arena(fixture):
     assert calls[0].workload["color_swap"] and calls[0].workload["paired_starts"]
 
 
-def test_workflow_safe_pause_resume_and_stop(fixture):
+def test_workflow_safe_pause_resume_and_stop(fixture, monkeypatch):
     from gocube_golden.orchestrator_v2.operator_pause import RegisteredTraining, persist_shutdown_ready
     from gocube_golden.orchestrator_v2.pause import PausePaths
     from gocube_golden.orchestrator_v2.workflow import WorkflowRunner, WorkflowSpec
@@ -282,7 +282,11 @@ def test_workflow_safe_pause_resume_and_stop(fixture):
             else:
                 assert not signal[0] and index == 1
                 control = RegisteredTraining(raw, resolver.runs_root)
-                assert control.stop()["state"] == "STOP_REQUESTED"
+                pending = control.stop()
+                assert pending["state"] == "STOP_REQUESTED"
+                assert pending["request_id"] == control.stop()["request_id"]
+                with pytest.raises(ValueError, match="stop is already pending"):
+                    control.pause(None)
                 decisions = iter([None, "STOPPED"])
             return train(plan, resolver, root, device="cpu", mark=lambda *x: None,
                          control=lambda: next(decisions), sink=sink)
@@ -298,7 +302,21 @@ def test_workflow_safe_pause_resume_and_stop(fixture):
         control = RegisteredTraining(raw, resolver.runs_root)
         assert control.status()["state"] == "PAUSED"
         assert control.authorize_resume() is None
-        assert runner.run()["state"] == "SOFT_STOPPED"
+        persist = runner._persist
+
+        def interrupted(state, **kwargs):
+            if state["state"] == "SOFT_STOPPED":
+                raise SystemExit("controller lost after lineage commit")
+            persist(state, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(runner, "_persist", interrupted)
+            with pytest.raises(SystemExit, match="controller lost"):
+                runner.run()
+        assert read_json(flow / "state.json")["state"] == "RUNNING"
+        stopped = runner.run()
+        assert stopped["state"] == "SOFT_STOPPED"
+        assert stopped["acknowledged_request"]["id"] == read_json(paths.request.with_name("soft-stop.json"))["id"]
         assert control.status()["state"] == "SOFT_STOPPED"
         assert read_json(paths.state)["active_generation"] == 2
         assert runner.run()["state"] == "COMPLETED"

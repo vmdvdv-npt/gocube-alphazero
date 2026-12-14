@@ -36,7 +36,6 @@ from .version import ORCHESTRATOR_VERSION
 from ..notifications import coerce_event_sink, operator_event
 from ..performance_tuning import (
     CONCURRENCY_SWEEP_SCHEMA,
-    LegacyConcurrencyAdapter,
     Mode,
     SelfPlayConcurrencySweep,
     classify_failure,
@@ -602,6 +601,9 @@ class ContinuousTrainingRunnerV2:
         # A stopped lineage is resumable by a new launch.  A RUNNING lineage
         # with a stop request remains stopped at its next safe boundary.
         if state.get("state") == "SOFT_STOPPED":
+            from .workflow import recovering_training_stop
+            if recovering_training_stop(self.soft_stop_path):
+                return self._result(state, original_parent, current, [], self._stored_arenas(state))
             self.soft_stop_path.unlink(missing_ok=True)
             state["soft_stop_requested"] = False
             state["state"] = "RUNNING"
@@ -634,7 +636,7 @@ class ContinuousTrainingRunnerV2:
             # Re-enter its saved stage to reattach or reconcile the result before
             # accepting a pause at the coordinator boundary.
             in_flight = state.get("active_phase") in {"generation", "arena"}
-            request = observed_pause()
+            request = observed_pause() or pause.boundary_request()
             if request is not None and (not in_flight or "pause_progress" in state):
                 progress = state.pop("pause_progress", None)
                 if progress is None:
@@ -693,7 +695,7 @@ class ContinuousTrainingRunnerV2:
                 # A stop requested during Arena takes precedence over completion
                 # or another generation. Reuse the safe-stop path above after
                 # durably recording the finished Arena result.
-                if observed_pause() is not None:
+                if observed_pause() is not None or pause.boundary_request() is not None:
                     state["pause_progress"] = {"generation": current.generation, "stage": "arena completed",
                                                "completed_games": self.config.arena_config.games, "saved_games": 0}
                     continue
@@ -964,7 +966,8 @@ class ContinuousTrainingRunnerV2:
             raise RuntimeError("cannot create a concurrency sweep state without a sweep")
         return self._sweep_adapter().new_state()
 
-    def _sweep_adapter(self) -> LegacyConcurrencyAdapter:
+    def _sweep_adapter(self):
+        from ..performance_tuning import LegacyConcurrencyAdapter
         sweep = self.config.self_play_concurrency_sweep
         if sweep is None:
             raise RuntimeError("continuous training has no performance tuning sweep")
@@ -1155,19 +1158,9 @@ class ContinuousTrainingRunnerV2:
         )
         return True
 
-    @staticmethod
-    def _recoverable_sweep_failure(error: BaseException) -> bool:
-        return classify_failure(error).value in {
-            "transient_execution_failure",
-            "resource_exhausted",
-        }
-
     # Compatibility path helpers used by old fixture tests and operators.
     def _summary_path(self, generation: int) -> Path:
         return self.lineage_root / f"iter-{generation:02d}-summary.json"
-
-    def _request_path(self, generation: int) -> Path:
-        return self.lineage_root / "runtime" / "requests" / f"train-one-{generation:04d}.json"
 
     def _load_sweep_observation(
         self,
@@ -1177,9 +1170,6 @@ class ContinuousTrainingRunnerV2:
         role: str,
     ) -> dict[str, object] | None:
         return self._sweep_adapter().load_observation(generation, mode, role=role)
-    def _refresh_sweep_cycles(self, observations: list[object]) -> None:
-        self._sweep_adapter().refresh_cycles(observations)
-
     def _record_sweep_observation(
         self,
         state: dict[str, object],
@@ -1221,20 +1211,6 @@ class ContinuousTrainingRunnerV2:
         adapter.select(raw, generation=current.generation)
         state["performance_sweep"] = raw
         return
-
-    def _select_sweep_mode(self, raw: dict[str, object], generation: int) -> None:
-        if self.config.self_play_concurrency_sweep is None:
-            return
-        selected = self._sweep_adapter().select(raw, generation=generation)
-        if selected is not None:
-            mode, _source = selected
-            self._report(
-                "concurrency_sweep_selected",
-                f"Self-play concurrency sweep selected {mode.label} after M{generation}",
-                generation=generation,
-                contexts=mode.total_active_contexts,
-                active_games_per_worker=mode.active_games_per_worker,
-            )
 
     def _arena_config_fingerprint(self) -> str:
         return sha256_fingerprint(asdict(self.config.arena_config))

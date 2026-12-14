@@ -13,7 +13,7 @@ from ..process_supervision import atomic_write_json
 from .immutable_runtime import execution_commit_from_lineage
 from .operator_job import registered_parameters
 from .pause import MAX_PAUSE_SECONDS, TARGET_PAUSE_SECONDS, PausePaths, Snapshot, sync_directory
-from .workflow import WorkflowSpec
+from .workflow import WorkflowSpec, arena_boundary_lock, pending_arena_stop, pending_control
 
 
 def _read(path):
@@ -122,6 +122,21 @@ def shutdown_delivery_guard(owner_root, event):
                and state["pause"].get("shutdown_ready_at") == event.payload["shutdown_ready_at"])
 
 
+def _request(operation, **fields):
+    return dict(fields, operation=operation, id=uuid.uuid4().hex, requested_at=time.time())
+
+
+def _receipt(state, pending, busy):
+    stopped = state["state"] in {"PAUSED", "SOFT_STOPPED", "COMPLETED", "STOPPED"}
+    confirmed = stopped and not busy and state.get("writer_lock_protocol") == 1
+    acknowledged = state.get("acknowledged_request") if stopped else None
+    return {"request_id": (pending or acknowledged or {}).get("id"),
+            "pending_operation": (pending or {}).get("operation"),
+            "stop_requested": bool(pending),
+            "safe_to_shutdown": confirmed,
+            "acknowledged_request_id": (acknowledged or {}).get("id") if confirmed else None}
+
+
 class RegisteredTraining:
     def __init__(self, payload, runs_root):
         job = registered_parameters(payload, runs_root)
@@ -154,7 +169,8 @@ class RegisteredTraining:
     def status(self):
         busy = self.busy()
         lineage = _read(self.paths.state)
-        workflow = _read(self.workflow / "state.json")["state"]
+        workflow_state = _read(self.workflow / "state.json")
+        workflow = workflow_state["state"]
         result = {"run_id": self.job_id, "state": lineage["state"], "controller_active": busy,
                   "pause_supported": lineage.get("pause_protocol") == 1,
                   "stage": lineage.get("active_phase"), "generation": lineage.get("active_generation")}
@@ -172,7 +188,10 @@ class RegisteredTraining:
                     result["state"] = "PAUSED"
         if workflow in {"FAILED", "STOPPED", "COMPLETED"}:
             result["state"] = workflow
-            if request is not None:
+            if (request is not None and workflow == "COMPLETED"
+                    and workflow_state.get("acknowledged_request", {}).get("id") == request["id"]):
+                result["id"] = request["id"]
+            elif request is not None:
                 result["error"] = "workflow ended before confirming the pause"
             return result
         if result["state"] == "RUNNING" and not busy:
@@ -225,31 +244,41 @@ class RegisteredTraining:
         atomic_write_json(self.paths.resume, {"id": state["id"]}, strict=True)
         return None
 
-    def stop(self):
+    @contextmanager
+    def _admission(self):
         with (self.plan / ".registration.lock").open("r") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
+            with arena_boundary_lock(self.workflow):
+                state = _read(self.workflow / "state.json")
+                if pending_arena_stop(self.workflow, state) or pending_control(self.workflow, state):
+                    raise ValueError("another operator request is pending")
+                yield
+
+    def stop(self):
+        with self._admission():
             state = self.status()
             if state["state"] in {"SOFT_STOPPED", "STOPPED", "COMPLETED"}:
-                return state
+                return dict(state, workflow_id=self.job_id,
+                            **_receipt(_read(self.workflow / "state.json"), None, state["controller_active"]))
             if state["state"] != "RUNNING" or not state["controller_active"]:
                 raise ValueError("stop requires a running job")
             if not self.scratch and _read(self.workflow / "state.json").get("control_protocol") != 1:
                 raise ValueError("this pinned workflow lacks operation boundary control")
             path = self.paths.request.with_name("soft-stop.json")
             if not path.exists():
-                atomic_write_json(path, {"requested_at": time.time()}, strict=True)
-            return {"run_id": self.job_id, "state": "STOP_REQUESTED"}
+                atomic_write_json(path, _request("stop"), strict=True)
+            return {"run_id": self.job_id, "workflow_id": self.job_id, "state": "STOP_REQUESTED",
+                    **_receipt(state, _read(path), True)}
 
     def pause(self, publish_confirmation):
-        with (self.plan / ".registration.lock").open("r") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+        with self._admission():
             state = self.status()
             if not state["pause_supported"]:
                 raise ValueError("the pinned controller does not implement cooperative pause")
             if state["state"] == "RUNNING":
                 if self.paths.request.with_name("soft-stop.json").exists():
                     raise ValueError("a stop is already pending")
-                atomic_write_json(self.paths.request, {"id": uuid.uuid4().hex, "requested_at": time.time()}, strict=True)
+                atomic_write_json(self.paths.request, _request("pause"), strict=True)
             elif state["state"] not in {"PAUSING", "PAUSED"}:
                 raise ValueError("pause requires a running or already paused workflow")
         next_report = 0.
@@ -257,6 +286,11 @@ class RegisteredTraining:
             state = self.status()
             if state.get("error"):
                 raise RuntimeError(state["error"])
+            if state["state"] == "COMPLETED" and state.get("id"):
+                if not state["controller_active"]:
+                    return state
+                time.sleep(.25)
+                continue
             if state["state"] in {"PAUSING", "PAUSED"} and not state["controller_active"]:
                 publish_confirmation(self.paths, self.workflow, self.plan)
                 state = self.status()
@@ -272,7 +306,6 @@ class RegisteredTraining:
 
 def arena_control(payload, runs_root, *, request_stop=False, operation=None):
     """Observe a registered workflow or request a stop before its next match."""
-    from .workflow import arena_boundary_lock, pending_arena_stop, pending_control
 
     job = registered_parameters(payload, runs_root)
     base = Path(runs_root).resolve() / job["topology"] / "orchestration"
@@ -293,6 +326,14 @@ def arena_control(payload, runs_root, *, request_stop=False, operation=None):
         active = state.get("active_arena")
         request = pending_arena_stop(root, state)
         control = pending_control(root, state)
+        training = None
+        if (len(spec.steps) == 1 and spec.steps[0].action == "continuous_training"
+                and spec.steps[0].config.get("lineage_id")):
+            paths = PausePaths(base.parent / "active" / spec.steps[0].config["lineage_id"])
+            if state["state"] == "RUNNING":
+                training = paths.training_request()
+                if training and (operation or request_stop):
+                    raise ValueError("another operator request is pending")
         if operation is not None and state["state"] not in {"SOFT_STOPPED", "COMPLETED", "PAUSED", "STOPPED"}:
             if state.get("control_protocol") != 1:
                 if not active or operation != "stop":
@@ -303,19 +344,19 @@ def arena_control(payload, runs_root, *, request_stop=False, operation=None):
             elif request or (control and control["operation"] != operation):
                 raise ValueError("another operator request is pending")
             elif not control:
-                control = {"spec_fingerprint": spec.fingerprint, "operation": operation, "id": uuid.uuid4().hex}
+                control = _request(operation, spec_fingerprint=spec.fingerprint)
                 atomic_write_json(root / "runtime/control.json", control, strict=True)
         if request_stop and control:
             raise ValueError("another operator request is pending")
         if request_stop and state["state"] not in {"SOFT_STOPPED", "COMPLETED"}:
             if state["state"] != "RUNNING" or not busy or not active:
                 raise ValueError("stop-after-arena requires an active Arena")
-            if request is None and not active["last"]:
-                request = {"spec_fingerprint": spec.fingerprint, "match": active, "id": uuid.uuid4().hex}
+            if request is None:
+                request = _request("stop-after-arena", spec_fingerprint=spec.fingerprint, match=active)
                 atomic_write_json(root / "runtime" / "stop-after-arena.json", request, strict=True)
         return {"workflow_id": spec.workflow_id, "state": state["state"],
-                "controller_active": busy, "stop_requested": bool(request or control),
-                "pending_operation": control["operation"] if control else ("stop" if request else None),
+                "controller_active": busy, **_receipt(state, control or request or training, busy),
+                "error": state.get("failure"),
                 "boundary": "after Arena and selection" if active else "between committed operations",
                 "current_step": next((k for k, v in state["steps"].items() if v["status"] == "RUNNING"), None),
                 "last_started": state.get("last_started"), "last_arena": state.get("last_arena", False),
@@ -370,11 +411,14 @@ def workflow_control(payload, runs_root, operation, publish_confirmation):
                       and (operation == "status" or _read(root / "state.json").get("boundary_control"))):
         return arena_control(payload, runs_root, operation=None if operation == "status" else operation)
     control = RegisteredTraining(payload, runs_root)
-    if operation == "pause":
-        return control.pause(publish_confirmation)
     if operation == "stop":
         return control.stop()
-    result = control.status()
-    if result["state"] == "RUNNING" and control.paths.request.with_name("soft-stop.json").exists():
-        result.update(stop_requested=True, pending_operation="stop")
+    result = control.pause(publish_confirmation) if operation == "pause" else control.status()
+    state = _read(root / "state.json")
+    pending = control.paths.training_request() if result["state"] in {"RUNNING", "PAUSING"} else None
+    result.update(workflow_id=control.job_id, **_receipt(state, pending, result["controller_active"]))
+    if result["state"] in {"PAUSING", "RESUMING"}:
+        result.update(safe_to_shutdown=False, acknowledged_request_id=None)
+    if state.get("failure"):
+        result["error"] = state["failure"]
     return result

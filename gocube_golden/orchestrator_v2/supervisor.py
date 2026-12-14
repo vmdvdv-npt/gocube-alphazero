@@ -18,6 +18,7 @@ import time
 import json
 from typing import Any
 
+from .workflow import supervised_popen
 from ..process_supervision import (
     ProcessOwnershipError,
     atomic_write_json,
@@ -33,6 +34,15 @@ from ..process_supervision import (
     timestamp_seconds,
     write_active_child,
 )
+
+
+def process_identity(pid):
+    """Linux process birth, independent of wall-clock adjustments and PID reuse."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+        return Path("/proc/sys/kernel/random/boot_id").read_text().strip() + ":" + stat[19]
+    except (OSError, IndexError):
+        return None
 
 
 SUPERVISOR_SCHEMA = "gocube-orchestrator-supervisor-v2"
@@ -223,6 +233,7 @@ class ActiveChild:
     liveness_path: Path
     progress_path: Path
     schema: str = ACTIVE_CHILD_SCHEMA
+    birth: str | None = None
 
     @property
     def heartbeat_path(self) -> Path:
@@ -241,6 +252,7 @@ class ActiveChild:
             "pid": self.pid,
             "process_group": self.process_group,
             "started_at": self.started_at,
+            "birth": self.birth,
             "liveness_path": relative(self.liveness_path),
             "progress_path": relative(self.progress_path),
         }
@@ -278,6 +290,7 @@ class ActiveChild:
             pid=pid,
             process_group=process_group,
             started_at=started_at,
+            birth=payload.get("birth"),
             liveness_path=liveness_path,
             progress_path=progress_path,
             schema=ACTIVE_CHILD_SCHEMA,
@@ -642,7 +655,7 @@ class SupervisorV2:
 
         if active is not None:
             if process_group_exists(active.process_group):
-                if not process_group_owned_by(active.pid, active.process_group):
+                if not self._child_group_matches(active):
                     raise SupervisorIntegrityError(
                         "active child process group ownership does not match its durable identity"
                     )
@@ -653,7 +666,8 @@ class SupervisorV2:
         elif stop_owner is not None:
             owner_pid, process_group = stop_owner
             if process_group_exists(process_group):
-                if not process_group_owned_by(owner_pid, process_group):
+                if (not stop.get("birth") or stop["birth"] != process_identity(owner_pid)
+                        or not process_group_owned_by(owner_pid, process_group)):
                     raise SupervisorIntegrityError(
                         "stopped execution process group ownership does not match its durable identity"
                     )
@@ -663,6 +677,7 @@ class SupervisorV2:
                     pid=owner_pid,
                     process_group=process_group,
                     started_at=0.0,
+                    birth=stop["birth"],
                     liveness_path=self.liveness_path,
                     progress_path=self.progress_path,
                 )
@@ -705,7 +720,7 @@ class SupervisorV2:
         )
 
         if active is not None and process_group_exists(active.process_group):
-            if not process_group_owned_by(active.pid, active.process_group):
+            if not self._child_group_matches(active):
                 raise SupervisorIntegrityError(
                     "active child process group ownership does not match its durable identity"
                 )
@@ -865,7 +880,7 @@ class SupervisorV2:
             "recorded_at": self.clock(),
         }
         if active is not None:
-            payload.update({"pid": active.pid, "process_group": active.process_group})
+            payload.update({"pid": active.pid, "process_group": active.process_group, "birth": active.birth})
         with self.attempts_path.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(payload, sort_keys=True) + "\n")
             handle.flush()
@@ -900,7 +915,7 @@ class SupervisorV2:
                 self.command,
                 cwd=self.cwd,
                 env=self.env,
-                popen=subprocess.Popen,
+                popen=supervised_popen,
             )
         try:
             pid = int(process.pid)
@@ -913,6 +928,7 @@ class SupervisorV2:
             pid=pid,
             process_group=process_group,
             started_at=self.clock(),
+            birth=process_identity(pid),
             liveness_path=self.liveness_path,
             progress_path=self.progress_path,
         )
@@ -1030,10 +1046,12 @@ class SupervisorV2:
     def _child_group_matches(self, child: ActiveChild) -> bool:
         if not process_group_exists(child.process_group):
             return False
-        return process_group_owned_by(child.pid, child.process_group)
+        return bool(child.birth and child.birth == process_identity(child.pid)
+                    and process_group_owned_by(child.pid, child.process_group))
 
     def _can_terminate_group(self, child: ActiveChild) -> bool:
-        return process_group_owned_by(child.pid, child.process_group)
+        return bool(child.birth and child.birth == process_identity(child.pid)
+                    and process_group_owned_by(child.pid, child.process_group))
 
     def _terminate_group(
         self,
@@ -1042,6 +1060,10 @@ class SupervisorV2:
         reason: str,
         process: subprocess.Popen[bytes] | subprocess.Popen[str] | None = None,
     ) -> None:
+        if process is None and not self._child_group_matches(child):
+            if not process_group_exists(child.process_group):
+                return
+            raise SupervisorIntegrityError("unverified child process birth, refusing group termination")
         try:
             terminate_process_group(
                 process,
@@ -1080,7 +1102,7 @@ class SupervisorV2:
             "stopped_at": self.clock(),
         }
         if active is not None:
-            payload.update({"pid": active.pid, "process_group": active.process_group})
+            payload.update({"pid": active.pid, "process_group": active.process_group, "birth": active.birth})
         atomic_write_json(
             self.stop_path,
             payload,

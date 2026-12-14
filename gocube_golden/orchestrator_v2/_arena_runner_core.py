@@ -17,6 +17,7 @@ import subprocess
 import sys
 from typing import Callable, Mapping
 
+from .workflow import evaluation_lock, supervised_popen
 from .. import run_storage
 from ..arena_identity import (
     EVALUATION_IDENTITY_HASH_PREFIX,
@@ -332,7 +333,7 @@ class ArenaRunner:
                     command,
                     cwd=runtime.path,
                     env=env,
-                    popen=subprocess.Popen,
+                    popen=supervised_popen,
                 )
 
         supervisor = SupervisorV2(
@@ -551,6 +552,11 @@ class ArenaRunner:
                     request.evaluation_topology, run_id, runs_root=self.runs_root,
                 ).resolve()
 
+        with evaluation_lock(output):
+            return self._run_locked(request, output, identity, fingerprint, run_id)
+
+    def _run_locked(self, request, output, identity, fingerprint, run_id):
+        config = request.config
         reclaimed_output = False
         supervised_runtime = output / "runtime"
         active_supervision = (
@@ -596,6 +602,8 @@ class ArenaRunner:
                     raise
                 existing = None
             if existing is not None:
+                if active_supervision:
+                    raise RuntimeError("Arena completion still has unresolved child ownership")
                 # Reuse reports the code that produced the stored result, not
                 # the coordinator's newly requested execution revision.
                 provenance_path = output / "provenance.json"
