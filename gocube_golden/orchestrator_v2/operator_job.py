@@ -27,7 +27,7 @@ from ..torus9_m137_5ch import (
 )
 from ..board_spec import TORUS9, TORUS9_RULES
 from ..torus9_rules import MODES, contract as rule_contract
-from ..torus9_five_channel_training import SCHEMA as DRIVER, validate_config
+from ..torus9_five_channel_training import SCHEMA as DRIVER, PARAMETER_MODES, trainable, validate_config
 from .game_policy import require_current_referee, require_mcts
 from .board_mix import BOARDS, BoardMix, collection_topology
 from .continuous_training import ContinuousTrainingConfig
@@ -85,9 +85,14 @@ def _tree_reuse(value, label):
 
 
 def _training(value, *, defaults=TRAINING_DEFAULTS, allow_iterations=True):
-    allowed = (set(TRAINING_DEFAULTS) | {"replay_sampling", "replay_cap", "training_seed"}) - (set() if allow_iterations else {"iterations"})
+    allowed = (set(TRAINING_DEFAULTS) | {"replay_sampling", "replay_cap", "training_seed", "parameter_mode"}) - (set() if allow_iterations else {"iterations"})
     result = {**defaults, **_object(value, allowed, "training")}
+    result.setdefault("parameter_mode", "full")
     for key, number in result.items():
+        if key == "parameter_mode":
+            if number not in PARAMETER_MODES:
+                raise ValueError("training.parameter_mode requires full, komi_only or komi_and_heads")
+            continue
         if key == "replay_cap" and number is None:
             continue
         if key == "training_seed":
@@ -335,6 +340,8 @@ def new_parameters(value, runs_root):
                      "replay_cap": cfg["replay"].get("cap"),
                      **({"replay_sampling": cfg["replay"]["sampling"]} if "sampling" in cfg["replay"] else {}),
                      **{k: train.get(k) for k in ("learning_rate", "batch_size", "gradient_clip")}}
+        if "parameter_mode" in train:
+            inherited["parameter_mode"] = train["parameter_mode"]
         raw["training"] = {**inherited, **raw["training"]}
         raw["arena"] = {"games": arena.get("games"), "mcts_simulations": arena.get("simulations"),
                         "every_iterations": arena.get("every_generations"),
@@ -342,8 +349,8 @@ def new_parameters(value, runs_root):
                         **raw.get("arena", {})}
         raw["execution"] = {**{k: cfg["execution"][k] for k in EXECUTION_DEFAULTS}, **raw.get("execution", {})}
         settings = {k: play[k] for k in ("rules", "board_mix", "komi_mix", "komi", "tree_reuse") if k in play}
-        if "search_mode" not in raw.get("self_play", {}):
-            settings.update({k: play[k] for k in ("search_mode", "pcr") if k in play})
+        if not {"search_mode", "mcts_mix"}.intersection(raw.get("self_play", {})):
+            settings.update({k: play[k] for k in ("search_mode", "pcr", "mcts_mix") if k in play})
         if "selfplay_master_seed" in cfg["execution"]:
             settings["master_seed"] = cfg["execution"]["selfplay_master_seed"]
         raw["self_play"] = {**settings, **raw.get("self_play", {})}
@@ -362,6 +369,8 @@ def new_parameters(value, runs_root):
                 missing &= {"iterations", "games_per_iteration", "mcts_simulations"}
             else:
                 missing.update(set(ARENA_DEFAULTS) - arena_keys)
+            if "mcts_mix" in job.get("self_play", {}):
+                missing.discard("mcts_simulations")
             if missing:
                 raise ValueError("choose a profile or specify " + ", ".join(sorted(missing)))
         for test in raw.get("ab_tests", []):
@@ -518,7 +527,7 @@ def _parse_job(value):
 
     self_play = None
     if 'self_play' in raw:
-        self_play = _object(raw['self_play'], {'search_mode', 'pcr', 'master_seed', 'tree_reuse', 'search_backend', 'rules', 'board_mix', 'komi_mix', 'generate_only', 'external_player', 'referee', 'komi'}, 'self_play')
+        self_play = _object(raw['self_play'], {'search_mode', 'pcr', 'master_seed', 'tree_reuse', 'search_backend', 'rules', 'board_mix', 'komi_mix', 'mcts_mix', 'generate_only', 'external_player', 'referee', 'komi'}, 'self_play')
         require_current_referee(self_play.get('referee', golden2.ID))
         if 'search_backend' in self_play:
             from .. import gns
@@ -529,6 +538,10 @@ def _parse_job(value):
             raise ValueError("self_play.generate_only must be a boolean")
         if "komi_mix" in self_play and self_play["komi_mix"] is None:
             raise ValueError("komi_mix requires weights")
+        if "mcts_mix" in self_play:
+            if (self_play["mcts_mix"] is None or self_play.setdefault("search_mode", "fixed") != "fixed"
+                    or "pcr" in self_play or "external_player" in self_play):
+                raise ValueError("mcts_mix requires fixed self-play weights without PCR or external_player")
         if self_play.get("generate_only") or "komi_mix" in self_play:
             self_play.setdefault("board_mix", {"9": 1})
         if 'komi' in self_play:
@@ -681,15 +694,15 @@ def _parse_job(value):
         if (self_play["referee"] != golden2.ID or "rules" in self_play or
                 not (training_requested or any("offline_replay" not in t for t in normalized_tests))):
             raise ValueError("self_play.referee requires golden-2 and online training without rules")
-    if self_play and "board_mix" in self_play:
+    if self_play and ("board_mix" in self_play or "mcts_mix" in self_play):
         if (not training_requested or normalized_tests or winner_selection
                 or "replay_budget" in raw or "rules" in self_play):
             raise ValueError("board_mix requires ordinary online training without rules or A/B")
         if self_play.get("generate_only") and (arenas or "final_arena" in raw):
             raise ValueError("generate_only cannot run arenas")
-        BoardMix.parse(self_play["board_mix"], training["games_per_iteration"],
+        BoardMix.parse(self_play.get("board_mix", {"9": 1}), training["games_per_iteration"],
                        None if self_play.get("generate_only") else training["updates_per_iteration"],
-                       komi_mix=self_play.get("komi_mix"))
+                       komi_mix=self_play.get("komi_mix"), mcts_mix=self_play.get("mcts_mix"))
         if execution["workers"] < len(self_play.get("komi_mix", {})):
             raise ValueError("komi_mix requires at least one worker per komi")
     if self_play and "rules" in self_play:
@@ -828,6 +841,11 @@ def _check_board_models(learner, sizes, komi=None):
                 raise ValueError(f"Invalid board_mix model output for {board.name}")
 
 
+def _parameter_counts(model):
+    return {mode: sum(p.numel() for n, p in model.named_parameters() if trainable(n, mode))
+            for mode in PARAMETER_MODES}
+
+
 def _base_config(parent, *, historical_replay=True, board_sizes=None, komi=None):
     """Inherit ordinary config, or bind the completed adaptation's replay."""
     effective = parent.effective_config.config
@@ -845,7 +863,15 @@ def _base_config(parent, *, historical_replay=True, board_sizes=None, komi=None)
                 raise ValueError("Checkpoint disagrees with board_mix architecture")
             if learner.parent_metadata.get("board_targets") != config["replay"].get("board_targets"):
                 raise ValueError("Checkpoint disagrees with board_mix targets")
+            config["training"]["parameter_counts"] = _parameter_counts(learner.model)
             _check_board_models(learner, board_sizes, komi)
+        elif effective.compatibility.get("architecture_id") in KOMI_ARCHITECTURE_IDS:
+            import torch
+            from ..model_factory import model_from_metadata
+            # Only model geometry is needed here. Avoid materializing Adam tensors.
+            meta = torch.load(parent.path, map_location="meta", weights_only=True)["metadata"]
+            with torch.random.fork_rng(devices=[]):
+                config["training"]["parameter_counts"] = _parameter_counts(model_from_metadata(meta))
         # Offline replay is an experiment input, never an inherited training mode.
         for key in ("scratch_parent", "online_seed_override", "offline_training_seed_override", "offline_ab_replay", "policy_surprise_spec", "policy_surprise_cache", "replay_budget"):
             config["extensions"].pop(key, None)
@@ -908,6 +934,7 @@ def _base_config(parent, *, historical_replay=True, board_sizes=None, komi=None)
             "l2_sp": False,
             "gradient_clip": 1.0,
             "lr_scheduler": None,
+            **({"parameter_counts": _parameter_counts(learner.model)} if scratch else {}),
         },
         replay={"cap": None, "policy": "rolling-recent-generations"},
         execution={
@@ -958,6 +985,7 @@ def _effective(base, training, arena, self_play=None, offline=None):
     if (self_play or {}).get("search_mode") == "fixed":
         cfg["self_play"].pop("pcr", None)
     cfg["self_play"].pop("search_backend", None)
+    cfg["self_play"].pop("mcts_mix", None)
     if self_play is not None:
         settings = copy.deepcopy(self_play)
         settings.pop("generate_only", None)
@@ -970,6 +998,12 @@ def _effective(base, training, arena, self_play=None, offline=None):
         games_per_iteration=training["games_per_iteration"],
         mcts_simulations=training["mcts_simulations"],
     )
+    mode = training.get("parameter_mode", "full")
+    cfg["training"]["parameter_mode"] = mode
+    counts = cfg["training"].pop("parameter_counts", {})
+    cfg["training"].pop("trainable_parameters", None)
+    if mode in counts and "rules" not in cfg["self_play"]:
+        cfg["training"]["trainable_parameters"] = counts[mode]
     cfg["training"].update(
         learning_rate=training["learning_rate"],
         batch_size=training["batch_size"],
@@ -1032,7 +1066,7 @@ def _effective(base, training, arena, self_play=None, offline=None):
                 or "board_mix" not in (self_play or {})):
             raise ValueError("board_mix requires an explicit mix and online 5CH scratch parent")
         mix = BoardMix.parse(self_play["board_mix"], training["games_per_iteration"], training["updates_per_iteration"],
-                             referee=local_referee, komi_mix=self_play.get("komi_mix"))
+                             referee=local_referee, komi_mix=self_play.get("komi_mix"), mcts_mix=self_play.get("mcts_mix"))
         if mix.komi_mix and cfg["compatibility"]["architecture_id"] != MLV_ARCHITECTURE_ID:
             raise ValueError("komi_mix requires V5")
         if "komi_mix" in base["self_play"] and not mix.komi_mix:
@@ -1172,16 +1206,20 @@ def compile_job(value, *, runs_root=None, resolver=None, execution_commit=None):
     policy = execution_policy(job)
     plan = _compile_workflow(job, resolver or ArtifactResolver(runs_root), execution_commit)
     allocations = {}
+    budgets = {}
     for step in plan["workflow"]["steps"]:
         config = step["config"]
         if step["action"] == "continuous_training":
             config = config.get("effective_config", {})
         play = config.get("self_play", {})
-        if "komi_mix" in play:
-            mix = BoardMix.parse(play["board_mix"], play["games_per_iteration"], None,
-                                 komi_mix=play["komi_mix"])
+        if "komi_mix" in play or "mcts_mix" in play:
+            mix = BoardMix.parse(play.get("board_mix", {"9": 1}), play["games_per_iteration"], None,
+                                 komi_mix=play.get("komi_mix"), mcts_mix=play.get("mcts_mix"))
             allocations[step["step_id"]] = mix.games
+            if mix.mcts_mix:
+                budgets[step["step_id"]] = mix.budgets
     return {**plan, "referee_default": policy["referee_default"], "execution_policy": policy,
+            **({"games_by_mcts": budgets} if budgets else {}),
             **({"games_per_iteration_by_condition": allocations} if allocations else {})}
 
 

@@ -46,10 +46,25 @@ from .torus9_new_komi_guard import assert_new_komi_training_checkpoint_metadata
 SCHEMA = 'torus9-five-channel-ordinary-training-v1'
 
 
+PARAMETER_MODES = ('full', 'komi_only', 'komi_and_heads')
+OUTPUT_HEADS = ('point_policy', 'pass_policy', 'value_head', 'ownership_head', 'score_head',
+                'size_wdl_pass', 'size_score', 'area_context', 'area_offset', 'area_logit')
+
+
+def trainable(name, mode):
+    return (mode == 'full' or name == 'komi_input.weight'
+            or (mode == 'komi_and_heads' and name.partition('.')[0] in OUTPUT_HEADS))
+
+
 class OrdinaryTrainer(AdaptationTrainer):
+    # ScratchTrainer shares the step and clock checks, always in full mode.
+    parameter_mode = 'full'
+    frozen_steps = None
+    mode_start = 0
+
     def __init__(self, checkpoint, *, learning_rate, seed, gradient_clip=None, batch_size=None,
                  device='cpu', replay_sampling=None, allow_seed_change=False, transfer_to=None,
-                 allow_size_s0=False):
+                 allow_size_s0=False, parameter_mode=None):
         from .policy_surprise import sampling_setting
         self.replay_sampling = sampling_setting(replay_sampling)
         self.sampling_telemetry = None
@@ -91,6 +106,11 @@ class OrdinaryTrainer(AdaptationTrainer):
         if type(configured_batch) is not int or configured_batch <= 0:
             raise ValueError('batch_size must be a positive integer')
         self.batch_size = configured_batch
+        saved_mode = meta.get('parameter_mode', 'full')
+        self.parameter_mode = saved_mode if parameter_mode is None else parameter_mode
+        for mode in (saved_mode, self.parameter_mode):
+            if mode not in PARAMETER_MODES or (mode != 'full' and 'komi_input.weight' not in names):
+                raise ValueError('Invalid parameter_mode for checkpoint architecture')
         for group in self.optimizer.param_groups:
             group['lr'] = self.learning_rate
             if group['weight_decay'] != 0:
@@ -98,7 +118,7 @@ class OrdinaryTrainer(AdaptationTrainer):
             if (len(group['betas']) != 2 or not all(0 <= b < 1 for b in group['betas'])
                     or not math.isfinite(group['eps']) or group['eps'] <= 0):
                 raise ValueError('Invalid Adam hyperparameters')
-            group['params'][0].requires_grad_(True)
+        self.apply_parameter_mode()
         self.update = raw.get('ordinary_update', 0)
         if type(self.update) is not int or self.update < 0 or meta.get('ordinary_update', self.update) != self.update:
             raise ValueError('Invalid ordinary update count')
@@ -128,6 +148,14 @@ class OrdinaryTrainer(AdaptationTrainer):
                 for n in names}
         if set(self.clock_origin) != set(names) or any(type(v) is not int or v < 0 for v in self.clock_origin.values()):
             raise ValueError('Invalid Adam clock origins')
+        # Keep origins immutable across mode changes. A pause restores update
+        # against the same parent, so skipped steps need no mutable side counter.
+        self.mode_start = self.update
+        self.frozen_steps = raw.get('frozen_steps', dict.fromkeys(names, 0))
+        if (not isinstance(self.frozen_steps, dict) or set(self.frozen_steps) != set(names)
+                or any(type(v) is not int or not 0 <= v <= self.update for v in self.frozen_steps.values())
+                or ('parameter_mode' in meta and 'frozen_steps' not in raw)):
+            raise ValueError('Invalid frozen Adam steps')
         self.seed = int(seed)
         self.validate_clocks()
 
@@ -151,6 +179,21 @@ class OrdinaryTrainer(AdaptationTrainer):
         self.model, self.optimizer = model, optimizer
         self.validate_clocks()
 
+    def apply_parameter_mode(self):
+        for group in self.optimizer.param_groups:
+            group['params'][0].requires_grad_(trainable(group['name'], self.parameter_mode))
+
+    def skipped_steps(self, name):
+        previous = self.frozen_steps[name] if self.frozen_steps else 0
+        return previous if trainable(name, self.parameter_mode) else previous + self.update - self.mode_start
+
+    def expected_clock(self, name):
+        return self.clock_origin[name] + self.update - self.skipped_steps(name)
+
+    @property
+    def trainable_parameters(self):
+        return sum(p.numel() for p in self.model.parameters() if p.requires_grad)
+
     def validate_clocks(self):
         # Adam clocks remain CPU scalars; inspect all structural constraints before
         # packing the read-only moment tensors. The detailed path preserves the
@@ -164,7 +207,7 @@ class OrdinaryTrainer(AdaptationTrainer):
                     clock = float(state['step'])
                 except (KeyError, TypeError, ValueError, OverflowError, RuntimeError):
                     return self._validate_clocks_detailed()
-                if clock != self.clock_origin[n] + self.update:
+                if clock != self.expected_clock(n):
                     return self._validate_clocks_detailed()
             for key, collection in (('exp_avg', moments), ('exp_avg_sq', variances)):
                 if key not in state or not isinstance(state[key], torch.Tensor):
@@ -192,7 +235,7 @@ class OrdinaryTrainer(AdaptationTrainer):
     def _validate_clocks_detailed(self):
         for n, p in self.model.named_parameters():
             state = self.optimizer.state[p]
-            if measured('validate.step', lambda: float(state['step']) != self.clock_origin[n] + self.update):
+            if measured('validate.step', lambda: float(state['step']) != self.expected_clock(n)):
                 raise ValueError('Adam clock mismatch: ' + n)
             for key in ('exp_avg', 'exp_avg_sq'):
                 if measured('validate.' + key, lambda: state[key].shape != p.shape or not torch.isfinite(state[key]).all()):
@@ -249,6 +292,9 @@ class OrdinaryTrainer(AdaptationTrainer):
             raise ValueError("Unsupported mixed board")
         if board not in self._views:
             self._views[board] = shared_board_model(self.model, board)
+            # PyTorch assign=True takes requires_grad from the newly built
+            # view, even though the Parameter objects belong to the learner.
+            self.apply_parameter_mode()
         return self._views[board]
 
     @staticmethod
@@ -319,12 +365,14 @@ class OrdinaryTrainer(AdaptationTrainer):
         self.validate_clocks()
         meta = {**model_metadata(self.model, referee=referee), 'ordinary_schema': SCHEMA,
                 'ordinary_update': self.update, 'config_hash': config_hash,
+                'parameter_mode': self.parameter_mode, 'trainable_parameters': self.trainable_parameters,
                 'parent_checkpoint': parent, 'learning_rate': self.learning_rate,
                 'gradient_clip': self.gradient_clip, 'batch_size': self.batch_size}
         if board_targets is not None:
             meta['board_targets'] = board_targets
         save_torch(path, {'metadata': meta, 'model_state_dict': self.model.state_dict(),
             'optimizer_state_dict': self.optimizer.state_dict(), 'ordinary_update': self.update,
+            'frozen_steps': {n: self.skipped_steps(n) for n in self.clock_origin},
             'clock_origin': self.clock_origin, 'seed': self.seed, 'replay_buckets': replay_buckets,
             **({'validation_buckets': validation_buckets} if validation_buckets is not None else {})})
         atomic_write_json(path.with_suffix('.metadata.json'), {**meta, 'artifact_sha256': file_sha256(path)})
@@ -471,6 +519,10 @@ def load_replay(buckets, *, split, contract=None, board=TORUS9, mix=None):
             elif 'board_size' in ref:
                 raise ValueError("Mixed replay requires board_mix")
             raw = read_replay_shard(ref['path'], ref['sha'], contract=contract)
+            if 'mcts_simulations' in ref and (
+                    raw['selfplay_simulations'] != ref['mcts_simulations']
+                    or any(g.get('mcts_simulations') != ref['mcts_simulations'] for g in raw['games'])):
+                raise ValueError('Replay shard MCTS budget mismatch')
             if 'komi' in raw and raw['komi'] != board.komi:
                 raise ValueError('Replay shard komi mismatch')
             for game in raw['games']:
@@ -499,7 +551,7 @@ def board_mix(config):
         raise ValueError("Unsupported board_mix referee")
     mix = BoardMix.parse(config.self_play["board_mix"], config.self_play["games_per_iteration"],
                          config.training["optimizer_steps_per_iteration"], referee=referee,
-                         komi_mix=config.self_play.get("komi_mix"))
+                         komi_mix=config.self_play.get("komi_mix"), mcts_mix=config.self_play.get("mcts_mix"))
     if mix.komi_mix and (config.compatibility.get("architecture_id") != MLV_ARCHITECTURE_ID
                          or referee is None or config.execution["workers"] < len(mix.komi_mix)):
         raise ValueError("komi_mix requires V5, Golden-2 and one worker per komi")
@@ -511,6 +563,13 @@ def board_mix(config):
             or config.extensions.get("offline_ab_replay") or config.extensions.get("replay_budget")):
         raise ValueError("board_mix requires online Golden 5CH scratch training and matching targets")
     return mix
+
+
+def single_board_search(config):
+    """Plan fixed budgets without changing the ordinary single-board replay contract."""
+    return BoardMix.parse({"9": 1}, config.self_play["games_per_iteration"],
+                          config.training["optimizer_steps_per_iteration"],
+                          referee=config.self_play.get("referee"), mcts_mix=config.self_play["mcts_mix"])
 
 
 def board_windows(games, mix):
@@ -597,7 +656,15 @@ def validate_config(config):
             raise ValueError('Daoqi ordinary training requires online play and at least two games')
     if int(config.replay['generations']) <= 0:
         raise ValueError('Replay window must be positive')
+    mode = config.training.get("parameter_mode", "full")
+    if mode not in PARAMETER_MODES or (mode != "full" and config.compatibility.get("architecture_id") not in KOMI_ARCHITECTURE_IDS):
+        raise ValueError("Selective parameter_mode requires V4 or V5")
     caps = resolve_search_mode(config.self_play)
+    if "mcts_mix" in config.self_play:
+        if caps or config.self_play["mcts_mix"] is None or "pcr" in config.self_play or "rules" in config.self_play:
+            raise ValueError("mcts_mix requires fixed self-play without PCR or rules")
+        if "board_mix" not in config.self_play:
+            single_board_search(config)
     if 'search_backend' in config.self_play:
         from . import gns
         if (config.self_play['search_backend'] not in (gns.PYTHON, gns.BACKEND)
@@ -685,13 +752,14 @@ def publish_selfplay_shard(path, result, model, cfg, caps, *, expected, generati
     contract = board.target_fingerprint(referee)
     if any(getattr(record, 'referee', None) != referee for record in result.records):
         raise ValueError('Mixed referee contracts in self-play results')
+    search = {'mcts_simulations': expected['mcts_simulations']} if 'mcts_mix' in cfg.self_play else {}
     raw_path = path.with_suffix('.games.jsonl.gz')
     raw_path.parent.mkdir(parents=True, exist_ok=True)
     temporary = raw_path.with_suffix('.tmp')
     with temporary.open("wb") as raw:
         with gzip.open(raw, 'wt', encoding='utf-8') as stream:
             for game in result.records:
-                stream.write(json.dumps(game.to_dict())+'\n')
+                stream.write(json.dumps({**game.to_dict(), **search})+'\n')
         raw.flush()
         os.fsync(raw.fileno())
     os.replace(temporary,raw_path)
@@ -708,17 +776,20 @@ def publish_selfplay_shard(path, result, model, cfg, caps, *, expected, generati
             continue
         if model.architecture_id == MLV_ARCHITECTURE_ID:
             game['komi'] = board.komi
+        game.update(search)
         game['split'] = 'validation' if game['game_id'] in heldout_ids else 'train'
         validate_game(game, contract=contract, board=board)
         games.append(game)
     if new_validation:
-        if len(games) < 2:
-            raise ValueError('First validation shard needs at least two games with learner targets')
+        # With one game per budget the remaining shards supply training.
+        minimum = 1 if search else 2
+        if len(games) < minimum:
+            raise ValueError(f'First validation shard needs at least {minimum} game(s) with learner targets')
         groups = [games]
         if board == TORUS9_RULES:
             groups = [[g for g in games if g['profile'] == key] for key in referee['profiles']]
         for group in groups:
-            if len(group) < 2:
+            if len(group) < minimum:
                 raise ValueError('Need train and validation games for each rules profile')
             cap, divisor = (16, 4) if board == TORUS9_RULES else (8, 8)
             for game in group[:max(1, min(cap, len(group) // divisor))]:
@@ -728,9 +799,9 @@ def publish_selfplay_shard(path, result, model, cfg, caps, *, expected, generati
     save_torch(path, {'contract': contract, 'actor_hash': model_hash(model),
         **({'komi': board.komi} if model.architecture_id == MLV_ARCHITECTURE_ID else {}),
         'games': games, 'raw_games_sha': file_sha256(raw_path), 'generation': generation,
-        'selfplay_simulations': None if caps else cfg.self_play['mcts_simulations'],
+        'selfplay_simulations': None if caps else expected.get('mcts_simulations', cfg.self_play['mcts_simulations']),
         **({'search_mode': 'pcr', 'pcr': dict(cfg.self_play['pcr'])} if caps else {})})
-    shard = {'path': str(path), 'sha': file_sha256(path), 'games': number}
+    shard = {'path': str(path), 'sha': file_sha256(path), 'games': number, **search}
     if 'komi_mix' in cfg.self_play:
         shard['komi'] = board.komi
     if mixed:
@@ -765,6 +836,7 @@ def run_generation(resolved):
     require_engine_execution(__name__, action='training', topology=cfg.topology)
     board = validate_config(cfg)
     mix = board_mix(cfg)
+    search_plan = mix or (single_board_search(cfg) if "mcts_mix" in cfg.self_play else None)
     if resolved.output_lineage.topology != board.name or resolved.parent_checkpoint.ref.topology != board.name:
         raise ValueError('Generation topology mismatch')
     budget = cfg.to_dict()['extensions'].get('replay_budget')
@@ -809,12 +881,18 @@ def run_generation(resolved):
     if allow_seed_change and "scratch_parent" in cfg.extensions:
         load_seed = parent.effective_config.config.training["training_seed"]
     trainer = OrdinaryTrainer(parent.path, learning_rate=cfg.training['learning_rate'],
+                               parameter_mode=cfg.training.get('parameter_mode', 'full'),
                                gradient_clip=cfg.training.get('gradient_clip', 1.0),
                                batch_size=cfg.training['batch_size'],
                                seed=load_seed, device=device, replay_sampling=cfg.replay.get("sampling"),
                                allow_seed_change=allow_seed_change,
                                transfer_to=board if cfg.compatibility.get('architecture_id') in KOMI_ARCHITECTURE_IDS else None,
                                allow_size_s0=mix is not None and 'scratch_parent' in cfg.extensions)
+    if (parent.ref.lineage_id == root.name and
+            trainer.parent_metadata.get('parameter_mode', 'full') != trainer.parameter_mode):
+        raise ValueError('Resume parameter_mode mismatch')
+    if cfg.training.get('trainable_parameters', trainer.trainable_parameters) != trainer.trainable_parameters:
+        raise ValueError('Configured trainable parameter count differs from model')
     trainer.seed = seed
     raw_parent = torch.load(parent.path, map_location='cpu', weights_only=True)
     if board == TORUS9_RULES:
@@ -904,7 +982,7 @@ def run_generation(resolved):
                 raise ValueError('replay_budget requires fresh self-play')
             heldout_ids = frozen_split(root, generation, games_count, budget)
         if offline is None:
-            waves = mix.waves() if mix else (
+            waves = search_plan.waves() if search_plan else (
                 [(i, min(128, games_count-i), board, i == 0)] for i in range(0, games_count, 128))
             validation_shards = []
 
@@ -914,6 +992,8 @@ def run_generation(resolved):
                 identity_path = path.with_suffix('.identity.json')
                 expected = {'parent': parent.ref.to_dict(), 'config': cfg.fingerprint,
                             'generation': generation, 'offset': offset, 'games': number}
+                if search_plan and search_plan.mcts_mix:
+                    expected['mcts_simulations'] = search_plan.shard_budgets[offset]
                 if mix:
                     expected['board_size'] = str(play_board.width)
                     if mix.komi_mix:
@@ -933,7 +1013,7 @@ def run_generation(resolved):
                     checkpoint=parent.path, run_id=root.name, generation=generation, number=number,
                     seed=int(cfg.execution['selfplay_master_seed']), device=device, workers=workers,
                     pause_signal=pause_signal, snapshot_factory=shard_snapshot, recovering=recovering,
-                    offset=offset, referee_options=referee_options,
+                    offset=offset, referee_options=referee_options, budget=expected.get("mcts_simulations"),
                     progress=lambda d,n: mark('selfplay',offset+d,games_count))
                 return publish_selfplay_shard(
                     path, result, actor, cfg, caps, expected=expected, generation=generation,
@@ -1172,6 +1252,9 @@ def run_generation(resolved):
                 panel_metrics[name]["validation"] = scores
             performance["replay_sources"] = {"datasets": panel_metrics,
                                              "updates": replay_sources.quotas(sources, updates)}
+        performance.update(parameter_mode=trainer.parameter_mode, trainable_parameters=trainer.trainable_parameters)
+        if search_plan and search_plan.mcts_mix:
+            performance.update(mcts_mix=dict(search_plan.mcts_mix), games_by_mcts=search_plan.budgets)
         performance['mean_losses'] = mean_losses
         performance['mean_total_loss'] = sum(mean_losses.values())
         atomic_write_json(training_path, {'updates': metrics,'baseline_validation': baseline,'validation': result_validation, 'performance': performance})
@@ -1264,6 +1347,12 @@ def write_block_report(result):
              f'SHA: {result.final_checkpoint.ref.sha256}', '',
              '## Арена', '', '```json', json.dumps(arenas,ensure_ascii=False,indent=2), '```', '',
              'Блок завершён. Следующий блок автоматически не запускается.']
+    last = rows[-1]
+    if 'parameter_mode' in last:
+        lines[2:2] = [f"Режим `{last['parameter_mode']}`. Обучаемых весов {last['trainable_parameters']}.", '']
+    if 'mcts_mix' in last:
+        lines[2:2] = [f"Фиксированные бюджеты MCTS и веса `{json.dumps(last['mcts_mix'])}`.",
+                      f"Партий по бюджетам за итерацию `{json.dumps(last['games_by_mcts'])}`.", '']
     if rows[-1].get('search_mode') == 'pcr':
         lines[2:2] = [search_description(rows[-1]), '']
     atomic_write_text(root / 'reports' / 'block-report.md', '\n'.join(lines)+'\n')

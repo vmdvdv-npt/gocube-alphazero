@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from dataclasses import dataclass, replace
 from fractions import Fraction
+from functools import cached_property
 from itertools import zip_longest
 from math import isfinite
 
@@ -37,17 +38,25 @@ class BoardMix:
     updates: dict[str, int]
     referee: dict | None = None
     komi_mix: Mapping | None = None
+    mcts_mix: Mapping | None = None
 
     @classmethod
-    def parse(cls, weights, games, updates, *, referee=None, komi_mix=None):
+    def parse(cls, weights, games, updates, *, referee=None, komi_mix=None, mcts_mix=None):
         if (not isinstance(weights, Mapping) or not weights or not set(weights) <= BOARDS.keys()
                 or any(type(w) is not int or w <= 0 for w in weights.values())):
             raise ValueError("board_mix requires positive integer weights for one or more of 9, 13, 16, 19")
         minimum = 1 if updates is None else 2
         sizes = allocate(weights, games, minimum)
         steps = {} if updates is None else allocate(weights, updates, 1)
+        if mcts_mix is not None and (
+                not isinstance(mcts_mix, Mapping) or len(mcts_mix) < 2
+                or any(not isinstance(k, str) or not k.isascii() or not k.isdecimal() or k.startswith("0")
+                       for k in mcts_mix)
+                or any(type(w) not in (int, float) or w <= 0 or (type(w) is float and not isfinite(w))
+                       for w in mcts_mix.values())):
+            raise ValueError("mcts_mix requires positive finite weights for at least two positive integer budgets")
         if komi_mix is None:
-            return cls(sizes, steps, referee)
+            return cls(sizes, steps, referee, None, mcts_mix)
         if (not isinstance(komi_mix, Mapping) or len(komi_mix) < 2
                 or not set(komi_mix) <= {str(k) for k in multi_value.KOMI}
                 or any(type(w) not in (int, float) or w <= 0 or (type(w) is float and not isfinite(w))
@@ -60,7 +69,7 @@ class BoardMix:
             return {f"{size}@{komi}": n for size, count in counts.items()
                     for komi, n in allocate(ratios, count, minimum).items()}
 
-        return cls(split(sizes, minimum), split(steps, 1), referee, komi_mix)
+        return cls(split(sizes, minimum), split(steps, 1), referee, komi_mix, mcts_mix)
 
     def board(self, key):
         if self.komi_mix:
@@ -96,13 +105,33 @@ class BoardMix:
             for wave in zip_longest(*queues.values()):
                 yield [item for item in wave if item is not None]
 
-    def shards(self):
+    @cached_property
+    def budgets(self):
+        if not self.mcts_mix:
+            return {}
+        ratios = {k: Fraction(str(w)) for k, w in self.mcts_mix.items()}
+        return {key: allocate(ratios, count, 0, tie_break=int) for key, count in self.games.items()}
+
+    def _plan(self):
         offset = 0
         for key, games in self.games.items():
-            for start in range(0, games, 128):
-                number = min(128, games - start)
-                yield offset, number, self.board(key), start == 0
-                offset += number
+            first = True
+            # Put the largest cohort first for the initial validation split.
+            counts = self.budgets.get(key, {None: games})
+            for budget, count in sorted(counts.items(), key=lambda item: -item[1]):
+                for start in range(0, count, 128):
+                    number = min(128, count - start)
+                    yield (offset, number, self.board(key), first), int(budget) if budget else None
+                    first = False
+                    offset += number
+
+    @cached_property
+    def shard_budgets(self):
+        return {item[0]: budget for item, budget in self._plan()}
+
+    def shards(self):
+        for item, _ in self._plan():
+            yield item
 
     def schedule(self):
         """Spread homogeneous minibatches across the generation, also on resume."""
@@ -133,17 +162,27 @@ def run_wave(play, items, workers):
 
 
 def generate_shard(selfplay, model, actor, *, play, run_id, generation, offset, number,
-                   referee_options, **kwargs):
+                   referee_options, budget=None, **kwargs):
     """Use the same game identities, search settings and scoring in both outputs."""
     from ..torus9_pcr import resolve_search_mode
     caps = resolve_search_mode(play)
+    if "mcts_mix" in play:
+        if caps or str(budget) not in play["mcts_mix"]:
+            raise ValueError("mcts_mix requires a fixed shard budget")
+    elif budget is not None:
+        raise ValueError("Unexpected shard budget")
     if "komi_mix" in play:
         referee_options = {"referee": golden2.referee_contract(actor.board.komi)}
     ids = [f"{run_id}-g{generation:04d}-game-{i:04d}" for i in range(offset, offset + number)]
-    return selfplay(model, run_id=run_id, ids=ids, offset=offset,
-                    simulations=caps.full_simulations if caps else int(play["mcts_simulations"]),
+    result = selfplay(model, run_id=run_id, ids=ids, offset=offset,
+                    simulations=caps.full_simulations if caps else budget or int(play["mcts_simulations"]),
                     **({"search_mode": "pcr", "pcr": dict(play["pcr"])} if caps else {}),
                     **({"search_backend": play["search_backend"]} if "search_backend" in play else {}),
                     **({"tree_reuse": True} if play.get("tree_reuse") else {}),
                     **({"board_model": actor} if "board_mix" in play else {}),
                     **referee_options, **kwargs)
+    if budget is not None and any(
+            p.search_mode != "fixed" or p.search_simulations != budget or not p.training_eligible
+            for record in result.records for p in record.positions):
+        raise ValueError("Fixed MCTS budget or position eligibility mismatch")
+    return result

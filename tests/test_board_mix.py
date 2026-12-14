@@ -95,7 +95,12 @@ def test_multi_komi_generation(tmp_path):
     _generation_and_reload(tmp_path, MLV_ARCHITECTURE_ID, True, {"9": 1}, komis={"1.5": 1, "4.5": 1})
 
 
-def _generation_and_reload(tmp_path, architecture, golden2, weights, arena_size=9, backend=None, komis=None):
+def test_komi_adaptation_generation(tmp_path):
+    _generation_and_reload(tmp_path, MLV_ARCHITECTURE_ID, True, {"9": 1},
+                           komis={"1.5": 1, "4.5": 1}, budgets={"2": 1, "3": 1})
+
+
+def _generation_and_reload(tmp_path, architecture, golden2, weights, arena_size=9, backend=None, komis=None, budgets=None):
     from gocube_golden.golden2 import referee_contract
     komi = {KOMI_ARCHITECTURE_ID: 3.5, MLV_ARCHITECTURE_ID: 6.5}.get(architecture, 1.5)
     referee = referee_contract(komi)
@@ -123,6 +128,9 @@ def _generation_and_reload(tmp_path, architecture, golden2, weights, arena_size=
         job["override_reason"] = "Test Torus16 self-play with synthetic weights"
     settings = dict(job["training"], games_per_iteration=8, updates_per_iteration=4,
                     mcts_simulations=1, batch_size=2, replay_generations=2)
+    if budgets:
+        job["self_play"]["mcts_mix"] = budgets
+        settings["parameter_mode"] = job["training"]["parameter_mode"] = "komi_only"
     if golden2:
         job["self_play"].update(referee="golden-2", komi=komi)
     cfg = operator_job._effective(base, settings, job["arena"], job["self_play"])
@@ -133,16 +141,41 @@ def _generation_and_reload(tmp_path, architecture, golden2, weights, arena_size=
         experiment_id="test", arm_id="test")
     output = OutputLineage("torus9", root.name, root)
     for generation in (1, 2):
+        runner = GenerationRunner(production_path_for("torus9"))
+        request = ResolvedGenerationInput(parent, generation, resolved, output)
+        if budgets and generation == 1:
+            from unittest.mock import patch
+            from gocube_golden.orchestrator_v2.pause import GenerationPaused, PausePaths, RUNNING, SUSPEND
+            signal = PausePaths(root).signal_path
+            signal.write_bytes(bytes([RUNNING]))
+            original = OrdinaryTrainer.step
+
+            def pause_after_step(trainer, *args, **kwargs):
+                row = original(trainer, *args, **kwargs)
+                with signal.open("r+b") as stream:
+                    stream.write(bytes([SUSPEND]))
+                return row
+
+            with _test_authority(), patch.object(OrdinaryTrainer, "step", pause_after_step), pytest.raises(GenerationPaused) as paused:
+                runner.run(request)
+            assert paused.value.progress["updates"] == 1
+            signal.write_bytes(bytes([RUNNING]))
+            identities = {p: p.stat().st_mtime_ns for p in (root / "replay").glob("*.identity.json")}
+            assert len(identities) == 4
         with _test_authority():
-            result = GenerationRunner(production_path_for("torus9")).run(
-                ResolvedGenerationInput(parent, generation, resolved, output))
+            result = runner.run(request)
+        if budgets and generation == 1:
+            assert all(p.stat().st_mtime_ns == stamp for p, stamp in identities.items())
         parent = ArtifactResolver(tmp_path).checkpoint(result.checkpoint)
         raw = torch.load(parent.path, weights_only=True)
         assert raw["metadata"]["komi"] == komi
         assert raw["metadata"]["architecture_id"] == architecture
         assert raw["metadata"]["board_targets"] == mix.targets
         assert raw["ordinary_update"] == generation * 4
-        assert all(s["step"] == 1 + generation * 4 for s in raw["optimizer_state_dict"]["state"].values())
+        for group in raw["optimizer_state_dict"]["param_groups"]:
+            state = raw["optimizer_state_dict"]["state"][group["params"][0]]
+            active = not budgets or group["name"] == "komi_input.weight"
+            assert state["step"] == (1 + generation * 4 if active else 1)
         assert len(raw["replay_buckets"]) == generation
         assert raw["validation_buckets"][0]["generation"] == 1
         train = load_replay(raw["replay_buckets"], split="train", mix=mix)
@@ -155,6 +188,14 @@ def _generation_and_reload(tmp_path, architecture, golden2, weights, arena_size=
         summary = json.loads((root / f"iter-{generation:02d}-summary.json").read_text())
         metrics = json.loads((root / "training" / f"iter-{generation:02d}.json").read_text())
         assert [row["board_size"] for row in metrics["updates"]] == list(mix.schedule())
+        if budgets:
+            assert summary["parameter_mode"] == "komi_only" and summary["trainable_parameters"] == 12
+            assert summary["games_by_mcts"] == {k: {"2": 2, "3": 2} for k in mix.games}
+            assert {(g["komi"], g["mcts_simulations"]) for g in train} == {
+                (k, n) for k in (1.5, 4.5) for n in (2, 3)}
+            for shard in raw["replay_buckets"][-1]["shards"]:
+                identity = json.loads(Path(shard["path"]).with_suffix(".identity.json").read_text())
+                assert identity["request"]["mcts_simulations"] == shard["mcts_simulations"]
         for key in mix.games:
             stats = summary["boards"][key]
             assert stats["fresh"]["games"] == mix.games[key] and stats["validation_games"] == 1
@@ -174,6 +215,9 @@ def _generation_and_reload(tmp_path, architecture, golden2, weights, arena_size=
     assert f"|komi={komi}|" in plan["arena_profile"]
     assert plan["effective_config"]["replay"]["board_targets"] == mix.targets
     assert "referee=golden-2" in plan["arena_profile"] and plan["arena_profile"].startswith(f"torus{arena_size}|")
+    if budgets:
+        assert plan["effective_config"]["training"]["trainable_parameters"] == 12
+        assert "games_by_mcts" in continued
     if komis:
         return
     if architecture in (KOMI_ARCHITECTURE_ID, MLV_ARCHITECTURE_ID):
@@ -398,3 +442,95 @@ def test_weighted_replay_generation(tmp_path, monkeypatch):
     panel = report["performance"]["replay_sources"]["datasets"]["history"]
     assert panel["validation_games"] == 1 and panel["training_games"] == 19
     assert "wdl" in panel["validation"]
+
+
+@pytest.mark.parametrize("mode", ["komi_only", "komi_and_heads"])
+def test_parameter_modes_resume_and_unfreeze(tmp_path, mode):
+    torch.set_num_threads(1)
+    initial = tmp_path / "S1.pt"
+    raw = scratch_parent(initial, MLV_ARCHITECTURE_ID)
+    opts = dict(seed=7, learning_rate=.001, batch_size=2)
+    learner = OrdinaryTrainer(initial, parameter_mode=mode, **opts)
+    game = {"contract": TORUS9.target_fingerprint(), "observation": torch.ones(1, 5, 81),
+            "pi": torch.full((1, 82), 1/82), "ownership": torch.zeros(1, 81, dtype=torch.long),
+            "score": torch.tensor([79.5 / 81.5]), "z": torch.tensor([[1., 0., 0.]])}
+    with _test_authority():
+        metrics = learner.step([game])
+    assert {"policy", "ownership", "wdl", "score"} <= metrics["losses"].keys()
+    assert learner.model.komi_input.weight.grad.abs().sum() > 0
+    for i, (name, p) in enumerate(learner.model.named_parameters()):
+        active = name == "komi_input.weight" or (mode == "komi_and_heads" and not name.startswith(
+            ("blocks.", "output_norm.", "input_projection.", "size_input.")))
+        assert p.requires_grad == active
+        state = learner.optimizer.state[p]
+        assert state["step"] == 1 + active
+        if not active:
+            assert p.grad is None and torch.equal(p, raw["model_state_dict"][name])
+            for key in ("step", "exp_avg", "exp_avg_sq"):
+                assert torch.equal(state[key], raw["optimizer_state_dict"]["state"][i][key])
+    checkpoint = tmp_path / "saved.pt"
+    learner.save(checkpoint, parent={"sha256": file_sha256(initial)}, replay_buckets=[], config_hash="test")
+    resumed = OrdinaryTrainer(checkpoint, **opts)
+    assert resumed.parameter_mode == mode
+    with _test_authority():
+        resumed.step([game])
+        learner.step([game])
+    for p, q in zip(resumed.model.parameters(), learner.model.parameters()):
+        assert torch.equal(p, q)
+        for key in ("step", "exp_avg", "exp_avg_sq"):
+            assert torch.equal(resumed.optimizer.state[p][key], learner.optimizer.state[q][key])
+    full = OrdinaryTrainer(checkpoint, parameter_mode="full", **opts)
+    trunk = full.model.input_projection.weight
+    assert torch.equal(full.optimizer.state[trunk]["exp_avg"], raw["optimizer_state_dict"]["state"][0]["exp_avg"])
+    with _test_authority():
+        full.step([game])
+    assert full.optimizer.state[trunk]["step"] == 2
+    assert full.optimizer.state[full.model.komi_input.weight]["step"] == 3
+    full.save(tmp_path / "full.pt", parent={"sha256": file_sha256(checkpoint)}, replay_buckets=[], config_hash="full")
+    assert OrdinaryTrainer(tmp_path / "full.pt", **opts).parameter_mode == "full"
+
+
+def test_mcts_plan_rounding_resume_and_admission():
+    play = {"komi_mix": {"1.5": 1, "2.5": 1}, "mcts_mix": {"32": .25, "128": .75}}
+    mix = BoardMix.parse({"9": 1}, 402, 4, **play)
+    assert mix.budgets == {k: {"32": 50, "128": 151} for k in mix.games}
+    restored = BoardMix.parse({"9": 1}, 402, 4, **json.loads(json.dumps(play, sort_keys=True)))
+    assert list(restored.waves()) == list(mix.waves())
+    assert restored.shard_budgets == mix.shard_budgets == {0: 128, 128: 128, 151: 32, 201: 128, 329: 128, 352: 32}
+    job = operator_job.parse_job(dict(example(), self_play=play))
+    assert job["self_play"]["search_mode"] == "fixed"
+    with pytest.raises(ValueError, match="mcts_mix"):
+        operator_job.parse_job(dict(example(), self_play=dict(play, search_mode="pcr")))
+    for bad in (None, {}, {"1": 1}, {"01": 2, "2": 1}, {"0": 1, "3": 2},
+                {"4": True, "8": 1}, {"1": 1, "8": float("inf")}):
+        with pytest.raises(ValueError, match="mcts_mix"):
+            operator_job.parse_job(dict(example(), self_play={"mcts_mix": bad}))
+    with pytest.raises(ValueError, match="parameter_mode"):
+        operator_job.parse_job(dict(example(), training={"parameter_mode": "none"}))
+
+
+def test_legacy_full_checkpoint_and_mode_validation(tmp_path):
+    torch.set_num_threads(1)
+    path = tmp_path / "S1.pt"
+    scratch_parent(path)
+    with pytest.raises(ValueError, match="parameter_mode"):
+        OrdinaryTrainer(path, learning_rate=.001, seed=7, parameter_mode="komi_only")
+    trainer = OrdinaryTrainer(path, learning_rate=.001, seed=7)
+    saved = tmp_path / "saved.pt"
+    trainer.save(saved, config_hash="legacy", parent={"sha256": file_sha256(path)}, replay_buckets=[])
+    raw = torch.load(saved, weights_only=True)
+    del raw["frozen_steps"], raw["metadata"]["parameter_mode"], raw["metadata"]["trainable_parameters"]
+    legacy = tmp_path / "legacy.pt"
+    torch.save(raw, legacy)
+    loaded = OrdinaryTrainer(legacy, learning_rate=.001, seed=7)
+    assert loaded.parameter_mode == "full" and all(p.requires_grad for p in loaded.model.parameters())
+
+
+def test_adaptation_notification():
+    from gocube_golden.orchestrator_v2.operator_messages import format_training_started
+    cfg = SimpleNamespace(training={"parameter_mode": "komi_only", "trainable_parameters": 128},
+                          self_play={"mcts_mix": {"64": 3, "128": 1}, "mcts_simulations": 200})
+    text = format_training_started(topology="torus9", lineage_id="test", parent_label="M1", network="V5",
+                                   effective_config=cfg, arena_cadence=1, arena_config=SimpleNamespace(games=2))
+    assert "komi_only" in text and "Trainable parameters: 128" in text
+    assert "64 × 3" in text and "128 × 1" in text and "200 sims" not in text
