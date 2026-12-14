@@ -5,7 +5,7 @@ import pytest
 
 from conftest import operator_entry
 from gocube_golden.notifications import NotificationDispatcher, NotificationStore, NullEventSink, operator_event
-from gocube_golden.orchestrator_v2 import dataset_only, execution_permit as permits
+from gocube_golden.orchestrator_v2 import frozen_collection, execution_permit as permits
 from gocube_golden.orchestrator_v2 import operator_job as job, production_entrypoint as entry
 from gocube_golden.orchestrator_v2.workflow import WorkflowSpec
 from test_orchestrator_operator_arena_series import params, node
@@ -59,58 +59,117 @@ def test_arena_permit_bound_to_recorded_event(tmp_path):
 @pytest.mark.parametrize("broken", [True, False])
 def test_dataset_notifications_and_resume(tmp_path, monkeypatch, broken):
     import torch
-    ref = node("S1", 1).ref
-    parent = SimpleNamespace(path=tmp_path / "fake.pt", ref=ref)
-    resolver = SimpleNamespace(checkpoint=lambda value: parent, runs_root=tmp_path)
-    plan = dict(parent=ref.to_dict(), run_id="frozen", workflow_id="schedule", seed=4, shards=1)
+    from gocube_golden import run_storage
+    from gocube_golden.artifact_catalog import ArtifactCatalog
+    from gocube_golden.artifact_resolver import ArtifactResolver
+    from gocube_golden.run_lifecycle import archive_lineage, discard_lineage
+    from gocube_golden.orchestrator_v2.workflow import embedded_arenas, _WorkflowStopped
+    from test_orchestrator_v2_artifact_resolver import _make_graph
+
+    graph = _make_graph(tmp_path)
+    ref = graph.refs[4]
+    resolver = ArtifactResolver(graph.runs_root)
+    monkeypatch.setattr(run_storage, "RUNS_ROOT", graph.runs_root)
+    root = graph.runs_root / "torus16/active/frozen"
+    source = graph.roots[ref.lineage_id]
+    (source / "runtime").mkdir()
+    (source / "runtime/state.json").write_text('{"state":"COMPLETED"}')
+    plan = dict(parent=ref.to_dict(), run_id="frozen", workflow_id="schedule", iterations=1,
+                lineage_topology="torus16", execution={"device": "cpu", "workers": 4},
+                self_play={"generate_only": True, "board_mix": {"16": 1}, "komi": 1.5,
+                           "komi_mix": {"1.5": 1, "4.5": 2}, "master_seed": 4,
+                           "games_per_iteration": 12, "mcts_simulations": 128})
+    from threading import Barrier
+    barrier = Barrier(2, timeout=10)
     messages, calls = [], []
     def dispatcher(root):
         return NotificationDispatcher(NotificationStore(root), background=False,
                                       transport=SimpleNamespace(send=messages.append))
-    monkeypatch.setattr(dataset_only, "create_telegram_dispatcher", dispatcher)
-    monkeypatch.setattr(dataset_only.shutil, "disk_usage", lambda path: SimpleNamespace(free=20 * 2**30))
-    torch.save({"metadata": {}}, parent.path)
+    monkeypatch.setattr(frozen_collection, "create_telegram_dispatcher", dispatcher)
+    monkeypatch.setattr(frozen_collection.shutil, "disk_usage", lambda path: SimpleNamespace(free=20 * 2**30))
+    load = torch.load
+    def load_synthetic(path, **kwargs):
+        if path.name == "M4.pt":
+            return {"metadata": {}}
+        return load(path, **kwargs)
+    monkeypatch.setattr(frozen_collection.torch, "load", load_synthetic)
     model = SimpleNamespace(architecture_id=job.MLV_ARCHITECTURE_ID, eval=lambda: model,
                             requires_grad_=lambda value: model)
-    monkeypatch.setattr(dataset_only, "load_model", lambda *a, **kw: model)
-    monkeypatch.setattr(dataset_only, "inference_board_model",
-                        lambda model, board: SimpleNamespace(board=board, parameters=lambda: ()))
-    monkeypatch.setattr(dataset_only, "validate_game", lambda *a, **kw: None)
-    monkeypatch.setattr(dataset_only, "game_targets",
+    monkeypatch.setattr(frozen_collection, "load_model", lambda *a, **kw: model)
+    def view(model, board):
+        actor = SimpleNamespace(board=board, parameters=lambda: (), eval=lambda: actor,
+                                requires_grad_=lambda _: actor)
+        return actor
+    monkeypatch.setattr(frozen_collection, "shared_board_model", view)
+    monkeypatch.setattr(frozen_collection, "validate_game", lambda *a, **kw: None)
+    monkeypatch.setattr(frozen_collection, "game_targets",
                         lambda *a, **kw: {"observation": torch.zeros(1, 5, 256), "z": [0]})
     def play(actor, **kwargs):
-        permits.require_engine_execution("test", action="selfplay", topology="torus16")
+        permits.require_engine_execution("test", action="selfplay", topology="torus9")
         with pytest.raises(RuntimeError):
-            permits.require_engine_execution("test", action="training", topology="torus16")
+            permits.require_engine_execution("test", action="training", topology="torus9")
         permits.require_engine_execution("selfplay_engine.py:run", action="selfplay")
+        assert kwargs["referee"]["komi"] == kwargs["board_model"].board.komi
+        assert kwargs["workers"] == 2
+        with pytest.raises(RuntimeError, match="running"):
+            archive_lineage(repo_root=tmp_path, lineage_id="frozen")
+        barrier.wait()
         calls.append(len(kwargs["ids"]))
         if broken:
             raise ValueError("fake failure")
         return SimpleNamespace(records=[SimpleNamespace(game_id=name, final_action_trace=list(range(50)),
             formal_result=True, technical_termination=False, error=None) for name in kwargs["ids"]])
-    monkeypatch.setattr(dataset_only, "selfplay", play)
+    monkeypatch.setattr(frozen_collection, "selfplay", play)
     with operator_entry(), permits._production_authority(
-            mode="dataset-only", topology="torus16", run_id="frozen", code_identity="commit"):
+            mode="generate-only", topology="torus9", run_id="frozen", code_identity="commit"):
         if broken:
             with pytest.raises(ValueError, match="fake failure"):
-                dataset_only.collect(plan, resolver=resolver, resume=False)
-            assert sorted(message.split(" —")[0] for message in messages) == ["ARENA FAILED", "ARENA STARTED"]
+                frozen_collection.collect(plan, resolver=resolver, resume=False)
+            assert json.loads((root / "runtime/state.json").read_text())["state"] == "FAILED"
+            assert sorted(message.split(" —")[0] for message in messages) == ["ARENA FAILED"] * 2 + ["ARENA STARTED"] * 2
             return
-        write = dataset_only.atomic_write_json
+        write = frozen_collection.atomic_write_json
         def interrupt(path, *args, **kwargs):
             if path.name.startswith("shard-"):
                 raise SystemExit("simulated process loss")
             write(path, *args, **kwargs)
-        monkeypatch.setattr(dataset_only, "atomic_write_json", interrupt)
+        monkeypatch.setattr(frozen_collection, "atomic_write_json", interrupt)
         with pytest.raises(SystemExit, match="process loss"):
-            dataset_only.collect(plan, resolver=resolver, resume=False)
-        monkeypatch.setattr(dataset_only, "atomic_write_json", write)
+            frozen_collection.collect(plan, resolver=resolver, resume=False)
+        monkeypatch.setattr(frozen_collection, "atomic_write_json", write)
+        def pause():
+            raise _WorkflowStopped()
+        boundary = SimpleNamespace(check_control=pause, state={"state": "PAUSED"})
+        with embedded_arenas(boundary), pytest.raises(_WorkflowStopped):
+            frozen_collection.collect(plan, resolver=resolver, resume=True)
+        assert json.loads((root / "runtime/state.json").read_text())["state"] == "PAUSED"
         for _ in range(2):
-            assert dataset_only.collect(plan, resolver=resolver, resume=True)["games"] == 12
-    assert calls == [4, 12]
+            assert frozen_collection.collect(plan, resolver=resolver, resume=True)["games"] == 12
+        with pytest.raises(ValueError, match="fingerprint"):
+            frozen_collection.collect(dict(plan, iterations=2), resolver=resolver, resume=True)
+        assert not list(graph.runs_root.glob("*/datasets"))
+        state = json.loads((root / "runtime/state.json").read_text())
+        assert state["state"] == "COMPLETED" and state["last_committed_generation"] == 1
+        archived = archive_lineage(repo_root=tmp_path, lineage_id="frozen")
+        manifest = json.loads((archived / "manifest.json").read_text())
+        assert manifest["status"] == "ARCHIVED" and manifest["checkpoint_hashes"] == {}
+        assert manifest["parent_checkpoint"] == ref.to_dict()
+        catalog = ArtifactCatalog.load(archived / "runtime/artifact-catalog.json")
+        record = catalog.payload["generations"]["1"]
+        assert record["transaction"]["effective_config"] == manifest["effective_config"]
+        assert record["transaction"]["parent_checkpoint"] == ref.to_dict()
+        assert len(catalog.verify(record["artifact_paths"])) == 4
+        assert len(list((archived / "replay").glob("*.pt"))) == 2
+        assert len(list((archived / "metrics").glob("*.json"))) == 2
+        with pytest.raises(ValueError, match="archived"):
+            frozen_collection.collect(plan, resolver=resolver, resume=True)
+        with pytest.raises(RuntimeError, match="torus16/archive/frozen/manifest.json"):
+            discard_lineage(repo_root=tmp_path, lineage_id=ref.lineage_id,
+                            reason="synthetic test", useful_result="none")
+    assert sorted(calls) == [4, 8]
     assert len(messages) == 4
     assert sum("ARENA COMPLETED" in m for m in messages) == 2
-    assert all("dataset_only" in m and "W/L/D" not in m for m in messages)
+    assert all("generate_only" in m and "W/L/D" not in m for m in messages)
 
 
 def test_sequence_waits_then_selects_winners(tmp_path, monkeypatch, capsys):
@@ -190,7 +249,7 @@ def test_documented_sequence_validates_both_modes(monkeypatch, tmp_path):
         value = node(selector.split("/")[1], int(selector[-4]))
         value.effective_config.config = SimpleNamespace(compatibility={
             "architecture_id": job.MLV_ARCHITECTURE_ID, "input_channels": 5}, topology="torus9",
-            extensions={}, self_play={"komi": 1.5})
+            extensions={}, execution={}, self_play={"komi": 1.5})
         return value
     monkeypatch.setattr(job, "resolve_checkpoint", resolve)
     monkeypatch.setattr(gns_build, "load", lambda: None)
@@ -198,6 +257,38 @@ def test_documented_sequence_validates_both_modes(monkeypatch, tmp_path):
     cfg = json.loads(path.read_text())
     plan = entry.launch_operator_job(cfg, runs_root=tmp_path, check_only=True)["resolved"]
     assert [item["action"] for item in plan["workflow"]["steps"]] == [
-        "wait_until", "arena", "select", "arena", "select", "dataset_only"]
+        "wait_until", "arena", "select", "arena", "select", "frozen_collection"]
     assert plan["execution_policy"]["experimental_gns"]
+    assert plan["workflow"]["steps"][-1]["config"]["lineage_topology"] == "torus16"
+    cfg["sequence"][-1]["job"]["self_play"]["board_mix"] = {"13": 1, "16": 1}
+    mixed = entry.launch_operator_job(cfg, runs_root=tmp_path, check_only=True)["resolved"]
+    assert mixed["workflow"]["steps"][-1]["config"]["lineage_topology"] == "torus9"
+    assert sum(plan["games_per_iteration_by_condition"]["s2-collection"].values()) == 200
     assert not list(tmp_path.iterdir())
+
+
+def test_frozen_v5_selfplay(tmp_path, monkeypatch):
+    import torch
+    from test_five_channel_boards import scratch_parent
+    torch.set_num_threads(1)
+    ref = node("S1", 1).ref
+    parent = SimpleNamespace(path=tmp_path / "S1.pt", ref=ref)
+    with operator_entry():
+        scratch_parent(parent.path, job.MLV_ARCHITECTURE_ID)
+    resolver = SimpleNamespace(checkpoint=lambda value: parent, runs_root=tmp_path)
+    plan = dict(parent=ref.to_dict(), run_id="frozen", workflow_id="schedule", iterations=1,
+                lineage_topology="torus9", execution={"device": "cpu", "workers": 3},
+                self_play={"generate_only": True, "board_mix": {"9": 1}, "komi": 1.5,
+                           "komi_mix": {"1.5": 1, "2.5": 2, "5.5": 5}, "master_seed": 4,
+                           "games_per_iteration": 8, "mcts_simulations": 1})
+    monkeypatch.setattr(frozen_collection, "create_telegram_dispatcher", lambda root:
+                        NotificationDispatcher(NotificationStore(root), background=False,
+                                               transport=SimpleNamespace(send=lambda msg: {})))
+    monkeypatch.setattr(frozen_collection.shutil, "disk_usage", lambda path: SimpleNamespace(free=20 * 2**30))
+    with operator_entry(), permits._production_authority(
+            mode="generate-only", topology="torus9", run_id="frozen", code_identity="commit"):
+        result = frozen_collection.collect(plan, resolver=resolver, resume=False)
+    assert result["training_updates"] == 0 and result["games"] == 8
+    shards = [torch.load(path, weights_only=True) for path in (tmp_path / "torus9/active/frozen/replay").glob("*.pt")]
+    assert {s["metadata"]["batch_komi"]: len(s["games"]) for s in shards} == {1.5: 1, 2.5: 2, 5.5: 5}
+    assert all(g["komi"] == s["metadata"]["batch_komi"] for s in shards for g in s["games"])

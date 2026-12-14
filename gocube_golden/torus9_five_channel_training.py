@@ -24,7 +24,7 @@ from . import golden2, multi_value
 from .ordinary_adam import OrdinaryAdam
 from .board_spec import BoardSpec, TORUS9, TORUS9_RULES
 from .model_factory import load_model, model_metadata, shared_board_model, transfer_model
-from .orchestrator_v2.board_mix import BOARDS, BoardMix
+from .orchestrator_v2.board_mix import BOARDS, BoardMix, generate_shard, run_wave
 from .torus9_m137_5ch import (
     ScratchGraphNet, RULES_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_IDS, SIZE_ARCHITECTURE_IDS,
     KOMI_ARCHITECTURE_IDS, MLV_ARCHITECTURE_ID,
@@ -435,7 +435,7 @@ def load_replay(buckets, *, split, contract=None, board=TORUS9, mix=None):
     for bucket in buckets:
         for ref in bucket['shards']:
             if mix:
-                key = ref.get('board_size')
+                key = mix.shard_key(ref)
                 if key not in mix.games:
                     raise ValueError("Unexpected board in mixed replay")
                 board = mix.board(key)
@@ -470,7 +470,11 @@ def board_mix(config):
     if referee not in (None, golden2.referee_contract(board.komi)):
         raise ValueError("Unsupported board_mix referee")
     mix = BoardMix.parse(config.self_play["board_mix"], config.self_play["games_per_iteration"],
-                         config.training["optimizer_steps_per_iteration"], referee=referee)
+                         config.training["optimizer_steps_per_iteration"], referee=referee,
+                         komi_mix=config.self_play.get("komi_mix"))
+    if mix.komi_mix and (config.compatibility.get("architecture_id") != MLV_ARCHITECTURE_ID
+                         or referee is None or config.execution["workers"] < len(mix.komi_mix)):
+        raise ValueError("komi_mix requires V5, Golden-2 and one worker per komi")
     if (config.topology != TORUS9.name or config.compatibility.get("architecture_id") not in SCRATCH_ARCHITECTURE_IDS
             or config.compatibility.get("target_fingerprint") != board.target_fingerprint(referee)
             or config.compatibility.get("input_channels") != 5 or (board != TORUS9 and referee is None)
@@ -641,6 +645,8 @@ def publish_selfplay_shard(path, result, model, cfg, caps, *, expected, generati
     identity_path = path.with_suffix('.identity.json')
     referee = cfg.to_dict()['self_play'].get('referee') if 'referee' in cfg.self_play else None
     board = model.board
+    if 'komi_mix' in cfg.self_play:
+        referee = golden2.referee_contract(board.komi)
     contract = board.target_fingerprint(referee)
     if any(getattr(record, 'referee', None) != referee for record in result.records):
         raise ValueError('Mixed referee contracts in self-play results')
@@ -690,6 +696,8 @@ def publish_selfplay_shard(path, result, model, cfg, caps, *, expected, generati
         'selfplay_simulations': None if caps else cfg.self_play['mcts_simulations'],
         **({'search_mode': 'pcr', 'pcr': dict(cfg.self_play['pcr'])} if caps else {})})
     shard = {'path': str(path), 'sha': file_sha256(path), 'games': number}
+    if 'komi_mix' in cfg.self_play:
+        shard['komi'] = board.komi
     if mixed:
         shard.update(board_size=str(board.width), train_games=sum(g['split'] == 'train' for g in games),
                      truncated=sum(r.technical_termination == 'TRUNCATED_MOVE_LIMIT' for r in result.records))
@@ -781,7 +789,11 @@ def run_generation(resolved):
                    and meta['komi'] != board.komi and parent.ref.lineage_id != root.name
                    and referee == golden2.referee_contract(board.komi)
                    and meta.get('referee') == golden2.referee_contract(meta['komi']))
-    if komi_change:
+    if (mix and mix.komi_mix and parent.ref.lineage_id != root.name
+            and 'optimizer_step' not in meta and (komi_change or meta.get('board_targets') != mix.targets)):
+        # A new set of conditions starts with fresh train and validation splits.
+        buckets, validation_buckets = [], []
+    elif komi_change:
         if set(meta.get('board_targets', {})) != set(mix.games if mix else ()):
             raise ValueError('Changing komi requires the same board sizes')
         # Fresh lineage: retain the optimizer, never reuse labels from another komi.
@@ -851,51 +863,52 @@ def run_generation(resolved):
                 raise ValueError('replay_budget requires fresh self-play')
             heldout_ids = frozen_split(root, generation, games_count, budget)
         if offline is None:
-            plan = mix.shards() if mix else (
-                (i, min(128, games_count-i), board, i == 0) for i in range(0, games_count, 128))
+            waves = mix.waves() if mix else (
+                [(i, min(128, games_count-i), board, i == 0)] for i in range(0, games_count, 128))
             validation_shards = []
-            for offset, number, play_board, first in plan:
-                if first:
-                    validation_shards.append(len(fresh_shards))
+
+            def play_shard(item, workers):
+                offset, number, play_board, first = item
                 path = root / 'replay' / f'g{generation:04d}-{offset:04d}.pt'
                 identity_path = path.with_suffix('.identity.json')
                 expected = {'parent': parent.ref.to_dict(), 'config': cfg.fingerprint,
                             'generation': generation, 'offset': offset, 'games': number}
                 if mix:
                     expected['board_size'] = str(play_board.width)
+                    if mix.komi_mix:
+                        expected['komi'] = play_board.komi
                 if identity_path.exists():
                     saved = json.loads(identity_path.read_text())
                     if saved['request'] != expected or file_sha256(path) != saved['shard']['sha']:
                         raise ValueError('Saved self-play shard identity mismatch')
-                    fresh_shards.append(saved['shard'])
-                    if caps is not None:
-                        shard_telemetry.append(saved['pcr_telemetry'])
-                    continue
+                    return saved['shard'], saved.get('pcr_telemetry')
                 def shard_snapshot():
                     return Snapshot(pause.snapshot(generation, f"selfplay-{offset:04d}"), expected)
                 if pause_signal is not None and pause_signal[0] and not recovering:
                     raise GenerationPaused({"stage": "selfplay", "completed_games": offset, "saved_games": 0})
                 mark('selfplay', offset, games_count)
-                ids = [f'{root.name}-g{generation:04d}-game-{i:04d}' for i in range(offset,offset+number)]
-                actor = trainer.board_model(play_board)
-                result = selfplay(trainer.model, checkpoint=parent.path, run_id=root.name, ids=ids,
-                    seed=int(cfg.execution['selfplay_master_seed']), device=device,
-                    pause_signal=pause_signal, snapshot_factory=shard_snapshot, recovering=recovering, offset=offset,
-                    workers=int(cfg.execution['workers']), simulations=caps.full_simulations if caps else int(cfg.self_play['mcts_simulations']),
-                    **({'search_mode': 'pcr', 'pcr': dict(cfg.self_play['pcr'])} if caps else {}),
-                    **({'search_backend': cfg.self_play['search_backend']} if 'search_backend' in cfg.self_play else {}),
-                    **({'tree_reuse': True} if cfg.self_play.get('tree_reuse', False) else {}),
-                    **referee_options,
-                    **({'board_model': actor} if mix else {}),
+                actor = actors[play_board]
+                result = generate_shard(selfplay, trainer.model, actor, play=cfg.self_play,
+                    checkpoint=parent.path, run_id=root.name, generation=generation, number=number,
+                    seed=int(cfg.execution['selfplay_master_seed']), device=device, workers=workers,
+                    pause_signal=pause_signal, snapshot_factory=shard_snapshot, recovering=recovering,
+                    offset=offset, referee_options=referee_options,
                     progress=lambda d,n: mark('selfplay',offset+d,games_count))
-                shard, pcr_telemetry = publish_selfplay_shard(
+                return publish_selfplay_shard(
                     path, result, actor, cfg, caps, expected=expected, generation=generation,
                     offset=offset, number=number, games_count=games_count, mark=mark,
                     heldout_ids=heldout_ids, new_validation=new_validation and first)
-                fresh_shards.append(shard)
-                if caps:
-                    shard_telemetry.append(pcr_telemetry)
-                del result
+
+            for wave in waves:
+                # Build shared parameter views serially before starting inference.
+                actors = {item[2]: trainer.board_model(item[2]) for item in wave}
+                results = run_wave(play_shard, wave, int(cfg.execution['workers']))
+                for (_, _, _, first), (shard, telemetry) in zip(wave, results):
+                    if first:
+                        validation_shards.append(len(fresh_shards))
+                    fresh_shards.append(shard)
+                    if caps:
+                        shard_telemetry.append(telemetry)
         else:
             # Offline experiment inputs are immutable external references. No
             # self-play adapter is called and no source artifact is rewritten.
@@ -918,7 +931,7 @@ def run_generation(resolved):
             schedule = list(mix.schedule())
             fresh_stats = {}
             for key, count in mix.games.items():
-                shards = [s for s in fresh_shards if s['board_size'] == key]
+                shards = [s for s in fresh_shards if mix.shard_key(s) == key]
                 stats = {k: sum(s[k] for s in shards) for k in ('games', 'train_games', 'truncated')}
                 if stats['games'] != count or not stats['train_games']:
                     raise ValueError(f"Missing fresh training games for board {key}")

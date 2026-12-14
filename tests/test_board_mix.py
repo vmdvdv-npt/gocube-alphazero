@@ -91,7 +91,11 @@ def test_v5_torus16_only(tmp_path, backend):
     _generation_and_reload(tmp_path, MLV_ARCHITECTURE_ID, True, {"16": 1}, arena_size=16, backend=backend)
 
 
-def _generation_and_reload(tmp_path, architecture, golden2, weights, arena_size=9, backend=None):
+def test_multi_komi_generation(tmp_path):
+    _generation_and_reload(tmp_path, MLV_ARCHITECTURE_ID, True, {"9": 1}, komis={"1.5": 1, "4.5": 1})
+
+
+def _generation_and_reload(tmp_path, architecture, golden2, weights, arena_size=9, backend=None, komis=None):
     from gocube_golden.golden2 import referee_contract
     komi = {KOMI_ARCHITECTURE_ID: 3.5, MLV_ARCHITECTURE_ID: 6.5}.get(architecture, 1.5)
     referee = referee_contract(komi)
@@ -100,7 +104,7 @@ def _generation_and_reload(tmp_path, architecture, golden2, weights, arena_size=
     scratch_parent(path, architecture)
     ref = CheckpointRef("torus9", "source", path.stem, 0, path.name, file_sha256(path))
     parent = SimpleNamespace(ref=ref, path=path, generation=0)
-    mix = BoardMix.parse(weights, 8, 4, referee=referee)
+    mix = BoardMix.parse(weights, 8, 4, referee=referee, komi_mix=komis)
     base = EffectiveConfig(
         topology="torus9", compatibility={"input_channels": 5, "board_spec": asdict(TORUS9),
             "architecture_id": architecture, "target_fingerprint": TORUS9.target_fingerprint()},
@@ -109,6 +113,8 @@ def _generation_and_reload(tmp_path, architecture, golden2, weights, arena_size=
         extensions={"training_driver": SCHEMA, "scratch_parent": ref.to_dict()}).to_dict()
     job = example()
     job["self_play"]["board_mix"] = weights
+    if komis:
+        job["self_play"]["komi_mix"] = komis
     job["arena"]["board_size"] = arena_size
     if backend:
         job["self_play"]["search_backend"] = backend
@@ -119,7 +125,7 @@ def _generation_and_reload(tmp_path, architecture, golden2, weights, arena_size=
         job["self_play"].update(referee="golden-2", komi=komi)
     cfg = operator_job._effective(base, settings, job["arena"], job["self_play"])
     assert cfg["self_play"].get("referee") == cfg["arena"].get("referee") == referee
-    cfg["execution"].update(device="cpu", workers=1)
+    cfg["execution"].update(device="cpu", workers=len(komis) if komis else 1)
     root, resolved = ProductionLineage(tmp_path).prepare(
         topology="torus9", lineage_id="online", parent=parent, effective_config=EffectiveConfig.from_dict(cfg),
         experiment_id="test", arm_id="test")
@@ -139,15 +145,15 @@ def _generation_and_reload(tmp_path, architecture, golden2, weights, arena_size=
         assert raw["validation_buckets"][0]["generation"] == 1
         train = load_replay(raw["replay_buckets"], split="train", mix=mix)
         held = load_replay(raw["validation_buckets"], split="validation", mix=mix)
-        assert len(train) == generation * 8 - len(weights) and len(held) == len(weights)
+        assert len(train) == generation * 8 - len(mix.games) and len(held) == len(mix.games)
         if architecture == MLV_ARCHITECTURE_ID:
-            assert all(g["komi"] == komi for g in (*train, *held))
+            assert {g["komi"] for g in (*train, *held)} == ({float(k) for k in komis} if komis else {komi})
         assert not {g["game_id"] for g in train} & {g["game_id"] for g in held}
         assert {g["pi"].shape[1] for g in train} == {BOARDS[k].action_count for k in weights}
         summary = json.loads((root / f"iter-{generation:02d}-summary.json").read_text())
         metrics = json.loads((root / "training" / f"iter-{generation:02d}.json").read_text())
         assert [row["board_size"] for row in metrics["updates"]] == list(mix.schedule())
-        for key in weights:
+        for key in mix.games:
             stats = summary["boards"][key]
             assert stats["fresh"]["games"] == mix.games[key] and stats["validation_games"] == 1
             assert stats["updates"] == mix.updates[key]
@@ -166,6 +172,8 @@ def _generation_and_reload(tmp_path, architecture, golden2, weights, arena_size=
     assert f"|komi={komi}|" in plan["arena_profile"]
     assert plan["effective_config"]["replay"]["board_targets"] == mix.targets
     assert "referee=golden-2" in plan["arena_profile"] and plan["arena_profile"].startswith(f"torus{arena_size}|")
+    if komis:
+        return
     if architecture in (KOMI_ARCHITECTURE_ID, MLV_ARCHITECTURE_ID):
         # Same optimizer, fresh training and validation data at the new komi.
         changed = dict(job["self_play"], komi=2.5, board_mix=weights)
@@ -302,3 +310,47 @@ def test_single_board_v4_from_historical_scratch(tmp_path):
     base["compatibility"]["architecture_id"] = SIZE_ARCHITECTURE_ID
     with pytest.raises(ValueError, match="V4"):
         operator_job._effective(base, job["training"], job["arena"], job["self_play"])
+
+
+@pytest.mark.parametrize("weights", [None, {}, {"1.5": 1}, {"1.5": 1, "7.5": 1},
+                                     {"1.5": True, "2.5": 1}, {"1.5": 1, "3.5": 0}])
+def test_invalid_komi_mix(weights):
+    with pytest.raises(ValueError, match="komi_mix"):
+        operator_job.parse_job(dict(example(), self_play={"komi_mix": weights}))
+
+
+def test_komi_allocation_and_worker_budget():
+    play = {"komi_mix": {"4.5": 1, "1.5": 2}}
+    job = dict(example(), self_play=play, execution={"workers": 1})
+    with pytest.raises(ValueError, match="worker"):
+        operator_job.parse_job(job)
+    mix = BoardMix.parse({"9": 1, "16": 1}, 600, 12, komi_mix=play["komi_mix"])
+    assert Counter(mix.schedule()) == {"9@1.5": 4, "9@4.5": 2, "16@1.5": 4, "16@4.5": 2}
+    waves = list(mix.waves())
+    assert [len(w) for w in waves] == [2, 1, 2, 1]
+    assert all(len({item[2].komi for item in wave}) == len(wave) for wave in waves)
+    assert sorted(i for wave in waves for off, n, _, _ in wave for i in range(off, off+n)) == list(range(600))
+
+
+def test_generate_only_switch_and_removed_input():
+    job = example()
+    with pytest.raises(ValueError, match="unknown fields"):
+        operator_job.parse_job(dict(job, dataset_only={"seed": 123, "shards": 1}))
+    with pytest.raises(ValueError, match="boolean"):
+        operator_job.parse_job(dict(job, self_play={"generate_only": 1}))
+    job["training"].update(games_per_iteration=2, updates_per_iteration=1)
+    play = {"generate_only": True, "komi_mix": {"1.5": 1, "2.5": 1}}
+    parsed = operator_job.parse_job(dict(job, self_play=play))
+    assert parsed["self_play"]["board_mix"] == {"9": 1}
+    assert operator_job.parse_job(parsed) == parsed
+    with pytest.raises(ValueError, match="board_mix"):
+        operator_job.parse_job(dict(job, self_play=dict(play, generate_only=False)))
+
+
+@pytest.mark.parametrize("games, expected", [(80, [10, 20, 50]), (81, [10, 20, 51])])
+def test_komi_percentages_and_ratios(games, expected):
+    for weights in ({"1.5": 1, "2.5": 2, "5.5": 5}, {"5.5": 62.5, "2.5": 25, "1.5": 12.5}):
+        for updates in (None, 80):
+            mix = BoardMix.parse({"16": 1}, games, updates, komi_mix=weights)
+            assert list(mix.games.values()) == expected
+            assert sum(mix.games.values()) == games
