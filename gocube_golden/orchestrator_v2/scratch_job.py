@@ -71,7 +71,7 @@ def schedule(raw):
 
 
 def normalize(raw):
-    _object(raw, {"schema", "run_id", "topology", "offline_scratch"}, "scratch job")
+    _object(raw, {"schema", "run_id", "topology", "offline_scratch", "replay_sources"}, "scratch job")
     cfg = _object(raw["offline_scratch"], {
         "continue_sha256", "architecture_id", "blocks", "hidden", "initialization_seed", "initial_checkpoint", "training_seed",
         "dataset", "split", "batch_size", "adam", "schedule", "sampling", "gradient_clip",
@@ -107,17 +107,23 @@ def normalize(raw):
     fractions = [number(split.get(k), k) for k in ("train", "validation", "test")]
     if not math.isclose(sum(fractions), 1., rel_tol=0, abs_tol=1e-10):
         raise ValueError("split fractions must sum to 1")
-    data = _object(cfg.get("dataset"), {"first", "last", "sources"}, "dataset")
-    first = _integer(data.get("first"), "first")
-    last = _integer(data.get("last"), "last", first)
-    if not isinstance(data.get("sources"), list) or not data["sources"]:
-        raise ValueError("supply registered source ranges")
-    for item in data["sources"]:
-        source = _object(item, {"lineage", "first", "last"}, "source")
-        _name(source.get("lineage"), "source lineage")
-        start = _integer(source.get("first"), "source first", first)
-        if _integer(source.get("last"), "source last", start) > last:
-            raise ValueError("source outside requested range")
+    if "replay_sources" in raw:
+        from .replay_sources import normalize as normalize_sources
+        if cfg.get("architecture_id") != MLV_ARCHITECTURE_ID or "dataset" in cfg:
+            raise ValueError("Offline replay_sources replaces dataset and requires V5")
+        raw = dict(raw, replay_sources=normalize_sources(raw["replay_sources"], cfg.get("max_steps"), offline=True))
+    else:
+        data = _object(cfg.get("dataset"), {"first", "last", "sources"}, "dataset")
+        first = _integer(data.get("first"), "first")
+        last = _integer(data.get("last"), "last", first)
+        if not isinstance(data.get("sources"), list) or not data["sources"]:
+            raise ValueError("supply registered source ranges")
+        for item in data["sources"]:
+            source = _object(item, {"lineage", "first", "last"}, "source")
+            _name(source.get("lineage"), "source lineage")
+            start = _integer(source.get("first"), "source first", first)
+            if _integer(source.get("last"), "source last", start) > last:
+                raise ValueError("source outside requested range")
     if "arena" in cfg:
         allowed = {"reference", "games", "mcts_simulations", "master_seed",
                    "referee", "tree_reuse", "every_steps", "board_size"}
@@ -243,12 +249,20 @@ def source_record(resolver, lineage, generation):
 
 def compile_scratch(job, resolver):
     cfg = job["offline_scratch"]
-    data = cfg["dataset"]
-    selected = sorted({(g, row["lineage"]) for row in data["sources"]
-                       for g in range(row["first"], row["last"] + 1)})
-    missing = sorted(set(range(data["first"], data["last"] + 1)) - {g for g, _ in selected})
-    plan = {"lineage_id": job["run_id"], "offline_scratch": cfg, "missing_generations": missing,
-            "sources": [source_record(resolver, owner, g) for g, owner in selected]}
+    if "replay_sources" in job:
+        from .replay_sources import references
+        sources = job["replay_sources"]["datasets"]
+        for source in sources:
+            list(references(resolver.runs_root, source))
+        plan = {"lineage_id": job["run_id"], "offline_scratch": cfg, "missing_generations": [],
+                "sources": sources, "replay_sources": job["replay_sources"]}
+    else:
+        data = cfg["dataset"]
+        selected = sorted({(g, row["lineage"]) for row in data["sources"]
+                           for g in range(row["first"], row["last"] + 1)})
+        missing = sorted(set(range(data["first"], data["last"] + 1)) - {g for g, _ in selected})
+        plan = {"lineage_id": job["run_id"], "offline_scratch": cfg, "missing_generations": missing,
+                "sources": [source_record(resolver, owner, g) for g, owner in selected]}
     if "initial_checkpoint" in cfg:
         node = resolve_checkpoint(cfg["initial_checkpoint"], resolver=resolver)
         if node.generation != 0 or not node.node.genesis or node.checkpoint_id != "S0":

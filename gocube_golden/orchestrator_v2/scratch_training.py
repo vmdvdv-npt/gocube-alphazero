@@ -94,9 +94,10 @@ class ScratchTrainer(OrdinaryTrainer):
         return raw["progress"]
 
     @torch.no_grad()
-    def score_split(self, window, phase, mark):
-        self.check_replay_view(self.model, window)
-        self.model.eval()
+    def score_split(self, window, phase, mark, *, board=None):
+        model = self.board_model(board)
+        self.check_replay_view(model, window)
+        model.eval()
         sums = {}
         pending = []
         done = 0
@@ -107,7 +108,7 @@ class ScratchTrainer(OrdinaryTrainer):
                     continue
                 batch = {k: torch.stack([g[k][i] for g, i in pending]).to(next(self.model.parameters()).device)
                          for k in ("observation", "pi", "z", "ownership", "score")}
-                losses, metrics = self.losses(batch, evaluation_metrics=True)
+                losses, metrics = self.losses(batch, evaluation_metrics=True, model=model)
                 values = {**losses, **metrics}
                 for k, value in values.items():
                     sums[k] = sums.get(k, 0.) + value.double() * len(pending)
@@ -249,8 +250,27 @@ class Checkpoints:
 def train(plan, resolver, root, *, device, mark, control, sink, completed_arena=0):
     require_engine_execution("offline scratch training", action="training", topology="torus9")
     cfg = plan["offline_scratch"]
-    windows, dataset = prepare(plan, resolver, root, mark)
-    train_positions = windows["train"].positions
+    spec = plan.get("replay_sources")
+    if spec:
+        from .replay_sources import prepare_offline, quotas
+        from .board_mix import BoardMix
+        panels, dataset = prepare_offline(plan, resolver, root, mark)
+        weights = {s["id"]: s["weight"] for s in spec["datasets"]}
+    else:
+        windows, dataset = prepare(plan, resolver, root, mark)
+    train_positions = dataset["split_counts"]["train"]["positions"]
+
+    def score(phase):
+        if not spec:
+            return trainer.score_split(windows[phase], phase, mark)
+        index = 2 if phase == "validation" else 3
+        scores = {name: trainer.score_split(panel[index], phase, mark, board=panel[0])
+                  for name, panel in panels.items()}
+        total = sum(weights.values())
+        means = {key: sum(weights[name] * row[key] for name, row in scores.items()) / total
+                 for key in next(iter(scores.values()))}
+        return {**means, "by_source": scores}
+
     limits = {}
     if "max_steps" in cfg:
         limits["max_steps"] = cfg["max_steps"]
@@ -259,6 +279,9 @@ def train(plan, resolver, root, *, device, mark, control, sink, completed_arena=
     budget = min(limits.values())
     if not budget:
         raise ValueError("pass budget smaller than one batch")
+    if spec:
+        allocation = quotas(spec, budget)
+        batches = BoardMix({}, allocation).schedule()
     continuation = plan.get("continuation")
     offset = continuation["best"]["step"] if continuation else 0
     budget += offset
@@ -296,6 +319,10 @@ def train(plan, resolver, root, *, device, mark, control, sink, completed_arena=
             store.last = plan["initial"]
         else:
             store.save(trainer, progress)
+    if spec:
+        used = progress.setdefault("source_updates", dict.fromkeys(weights, 0))
+        for _ in range(trainer.update - offset):
+            next(batches)
     arena = cfg.get("arena", {})
     rates = " → ".join(f"{r:g}" for r in schedule["rates"])
     transitions = "constant"
@@ -306,8 +333,8 @@ def train(plan, resolver, root, *, device, mark, control, sink, completed_arena=
     final = (f"{arena['reference']}, {arena['games']} games × {arena['mcts_simulations']} sims, "
              f"referee {arena['referee']}") if arena else "OFF"
     notify(sink, root, "TRAINING_STARTED", "start", mode="Offline continuation" if continuation else "Offline training from scratch",
-           architecture=f"{cfg['blocks']} × {cfg['hidden']} • Torus9 5CH",
-           dataset=f"M{cfg['dataset']['first']}–M{cfg['dataset']['last']}",
+           architecture=f"{cfg['blocks']} × {cfg['hidden']} • " + ("V5 5CH" if spec else "Torus9 5CH"),
+           dataset=", ".join(weights) if spec else f"M{cfg['dataset']['first']}–M{cfg['dataset']['last']}",
            games=dataset["games"], positions=dataset["positions"], batch_size=cfg["batch_size"],
            initial_lr=schedule["rates"][0] / max(1, schedule["warmup"]),
            schedule=f"{rates}, {transitions}, warmup {schedule['warmup']}", max_steps=budget,
@@ -340,7 +367,13 @@ def train(plan, resolver, root, *, device, mark, control, sink, completed_arena=
             start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
             start.record()
         started = time.perf_counter()
-        metrics = trainer.step(windows["train"])
+        if spec:
+            source = next(batches)
+            board, window, _, _ = panels[source]
+            metrics = trainer.step(window.for_update(trainer.seed, step), board=board)
+            used[source] += 1
+        else:
+            metrics = trainer.step(windows["train"])
         if cuda:
             end.record()
             end.synchronize()
@@ -351,7 +384,7 @@ def train(plan, resolver, root, *, device, mark, control, sink, completed_arena=
         loss = None
         improved = False
         if (step - offset) % cfg["validate_every"] == 0 or step == budget:
-            losses = trainer.score_split(windows["validation"], "validation", mark)
+            losses = score("validation")
             loss = losses["total"]
             peak = torch.cuda.max_memory_allocated(device) if cuda else None
             progress["validation"].append(validation_row(progress, step, lr, before, losses, peak))
@@ -388,6 +421,6 @@ def train(plan, resolver, root, *, device, mark, control, sink, completed_arena=
     trainer.restore(torch.load(path, map_location="cpu", weights_only=True), winner_identity)
     if trainer.update != best["step"]:
         raise ValueError("validation winner step mismatch")
-    test = trainer.score_split(windows["test"], "test", mark)
+    test = score("test")
     return {"state": "COMPLETED", "step": finished_step,
             "checkpoint": node, "test": test, "dataset": dataset, **progress}

@@ -1017,7 +1017,8 @@ def run_generation(resolved):
             from .orchestrator_v2 import replay_sources
             if trainer.model.architecture_id != MLV_ARCHITECTURE_ID or offline or budget:
                 raise ValueError("Independent replay requires online V5")
-            panels = replay_sources.load_sources(sources, root.parents[2], games, validation)
+            panels = replay_sources.load_sources(sources, root.parents[2], games, validation,
+                                                 cache=root / "runtime/replay-index", mark=mark)
             source_schedule = replay_sources.schedule(sources, updates, mix)
             panel_metrics = {
                 name: {"baseline_validation": trainer.evaluate(held, board=view),
@@ -1097,6 +1098,7 @@ def run_generation(resolved):
                     view, window = (mix.board(key), windows[key]) if mix else (board, games)
                 else:
                     view, window, _ = panels[name]
+                    window = window.for_update(trainer.seed, trainer.update + 1)
                 metrics.append({**trainer.step(window, board=view), "source": name,
                                 "board_size": key or str(view.width), "komi": view.komi})
             elif mix:

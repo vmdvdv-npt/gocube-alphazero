@@ -462,6 +462,8 @@ def execution_policy(job):
     play = job.get("self_play", {})
     self_play = ("daoqi-analysis" if "external_player" in play else
                  gns.PYTHON if "rules" in play else play.get("search_backend", gns.BACKEND))
+    if "offline_scratch" in job:
+        self_play = None
     legacy = (self_play == gns.PYTHON or any(gns.PYTHON in pair.values() for pair in backends.values())
               or scratch.get("referee", golden2.ID) != golden2.ID)
     if legacy and not (job.get("allow_legacy_mcts") is True and job.get("override_reason")):

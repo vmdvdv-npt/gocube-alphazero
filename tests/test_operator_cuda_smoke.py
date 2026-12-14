@@ -35,16 +35,17 @@ def test_scratch_public_cuda(tmp_path):
 
 @pytest.mark.skipif(not os.getenv("DAOQI_TEST_INSTALLATION") or not torch.cuda.is_available(),
                     reason="committed checkout and explicit Daoqi CUDA opt-in")
-def test_daoqi_public_cuda(tmp_path):
+@pytest.mark.parametrize("size", [9, 16])
+def test_daoqi_public_cuda(tmp_path, size):
     params = tmp_path / "job.json"
     params.write_text(json.dumps({
         "schema": "gocube-operator-job-v1", "run_id": "smoke",
-        "self_play": {"generate_only": True, "komi": 3.5, "external_player": {
+        "self_play": {"generate_only": True, "board_mix": {str(size): 1}, "komi": 3.5, "external_player": {
             "engine": "daoqi", "installation": os.environ["DAOQI_TEST_INSTALLATION"],
             "capacity": 4, "analysis_workers": 4}},
         "training": {"iterations": 2, "games_per_iteration": 1, "mcts_simulations": 4},
         "execution": {"workers": 1}}))
-    _run_smoke(tmp_path, params, tmp_path / "runs", collection=True)
+    _run_smoke(tmp_path, params, tmp_path / "runs", collection=True, size=size)
 
 
 @pytest.mark.skipif(not os.getenv("DAOQI_TEST_INSTALLATION") or not torch.cuda.is_available(),
@@ -64,7 +65,7 @@ def test_daoqi_public_arena(tmp_path):
     _run_smoke(tmp_path, params, runs, collection=False, arena=True)
 
 
-def _run_smoke(tmp_path, params, runs, *, collection, arena=False):
+def _run_smoke(tmp_path, params, runs, *, collection, arena=False, size=9):
     from gocube_golden.artifact_resolver import ArtifactResolver
     cert, key = tmp_path / "test.crt", tmp_path / "test.key"
     subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
@@ -106,7 +107,7 @@ def _run_smoke(tmp_path, params, runs, *, collection, arena=False):
                    "job", str(params), "--runs-root", str(runs)]
         root = runs / "torus9/orchestration/workflows/smoke"
         try:
-            owner = runs / "torus9/active/smoke"
+            owner = runs / f"torus{size}/active/smoke"
 
             def wait_for(expected):
                 deadline = time.monotonic() + 120
@@ -141,7 +142,15 @@ def _run_smoke(tmp_path, params, runs, *, collection, arena=False):
             if collection:
                 assert (owner / "runtime/heartbeats/collection.json").is_file()
                 assert not (owner / "runtime/active-child.json").exists()
-                assert len(list((owner / "replay").glob("*.pt"))) == 2
+                shards = list((owner / "replay").glob("*.pt"))
+                assert len(shards) == 2
+                for path in shards:
+                    shard = torch.load(path, weights_only=True, map_location="cpu")
+                    game, = shard["games"]
+                    assert game["komi"] == 3.5 and game["pi"].shape[1] == size * size + 1
+                    assert (game["visits"].sum(1) == 3).all()
+                    assert game["ownership"].shape[1] == size * size
+                    assert shard["metadata"]["external_player"]["weights"]["sha256"] == game["actor_hash"]
                 assert not list((owner / "checkpoints").glob("*"))
                 assert len([m for m in messages if "ARENA STARTED" in m]) == 2
                 return
@@ -153,3 +162,16 @@ def _run_smoke(tmp_path, params, runs, *, collection, arena=False):
             assert messages
         finally:
             server.shutdown()
+
+
+@pytest.mark.skipif(os.getenv("GOCUBE_TEST_JOB_CUDA") != "1" or not torch.cuda.is_available(),
+                    reason="committed checkout and explicit CUDA opt-in")
+def test_public_offline_v5_cuda(tmp_path):
+    from test_offline_scratch import mixed_fixture
+    runs = tmp_path / "runs"
+    params = tmp_path / "job.json"
+    params.write_text(json.dumps(mixed_fixture(runs)))
+    _run_smoke(tmp_path, params, runs, collection=False)
+    report = json.loads((runs / "torus9/active/smoke/report.json").read_text())
+    assert report["source_updates"] == {"history": 1, "dao16": 3}
+    assert len(report["test"]["by_source"]) == 2
