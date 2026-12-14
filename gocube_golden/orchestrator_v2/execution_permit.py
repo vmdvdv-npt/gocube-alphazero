@@ -182,8 +182,8 @@ def _child_execution_permit(
     authority = active_authority()
     if authority is None:
         raise RuntimeError("Production execution cannot mint a permit outside Orchestrator V2.")
-    if authority.mode == "dataset-only":
-        raise RuntimeError("dataset_only cannot launch child actions")
+    if authority.mode == "generate-only":
+        raise RuntimeError("frozen_collection cannot launch child actions")
     if (action_type == "arena" and authority.mode != "test"
             and _ANNOUNCED.get() != (authority.launch_id, run_id)):
         raise RuntimeError("Arena requires a recorded Telegram start event")
@@ -318,10 +318,12 @@ def require_engine_execution(entrypoint: str, *, action: str, topology: str | No
         raise ValueError("unsupported engine action")
     authority = active_authority()
     if authority is not None:
-        if authority.mode == "dataset-only":
+        if authority.mode == "generate-only":
             receipt = _ANNOUNCED.get()
             # The adapter checks the board first. The shared engine has no topology argument.
-            engine = entrypoint == "selfplay_engine.py:run" and topology is None
+            engine = topology is None and entrypoint in {
+                "selfplay_engine.py:run", "gocube_golden/selfplay_engine.py:run_cooperative_selfplay",
+            }
             if (action != "selfplay" or (not engine and topology != authority.topology)
                     or receipt is None or receipt[0] != authority.launch_id):
                 raise RuntimeError(f"{entrypoint}: dataset collection authorizes only self-play on its declared board")

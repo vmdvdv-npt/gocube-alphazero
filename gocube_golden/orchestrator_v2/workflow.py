@@ -30,7 +30,7 @@ from ..provenance import sha256_fingerprint
 WORKFLOW_SCHEMA = "gocube-orchestrator-v2-workflow-v1"
 WORKFLOW_STATE_SCHEMA = "gocube-orchestrator-v2-workflow-state-v1"
 WORKFLOW_ACTIONS = frozenset(
-    {"arena", "calibration", "continuous_training", "experiment", "adaptation_phase", "learning_curve", "dataset_only", "wait_until", "select", "stop"}
+    {"arena", "calibration", "continuous_training", "experiment", "adaptation_phase", "learning_curve", "frozen_collection", "wait_until", "select", "stop"}
 )
 WORKFLOW_STATUSES = frozenset({"PENDING", "RUNNING", "COMPLETED", "FAILED", "SKIPPED", "PAUSED", "SOFT_STOPPED"})
 WORKFLOW_STATES = frozenset({"RUNNING", "COMPLETED", "FAILED", "STOPPED", "PAUSED", "SOFT_STOPPED"})
@@ -600,7 +600,7 @@ class WorkflowRunner:
         # name differs from its workflow. Acquire every output before READY.
         owners = set()
         for step in self.spec.steps:
-            if step.action == "dataset_only":
+            if step.action == "frozen_collection":
                 owners.add(step.config["run_id"])
             elif step.action == "continuous_training":
                 owners.add(step.config.get("lineage_id"))
@@ -1083,7 +1083,7 @@ class WorkflowRunner:
                 if not unresolved:
                     if any(
                         str(steps_state[step.step_id].get("status")) == "SKIPPED"
-                        and step.action in {"select", "continuous_training", "experiment", "learning_curve", "dataset_only", "wait_until"}
+                        and step.action in {"select", "continuous_training", "experiment", "learning_curve", "frozen_collection", "wait_until"}
                         for step in self.spec.steps
                     ):
                         state["state"] = "FAILED"

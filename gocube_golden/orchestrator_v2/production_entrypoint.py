@@ -1247,12 +1247,12 @@ def run_workflow_from_config(
             time.sleep(min(1.0, remaining))
 
     def dataset_action(*, config, resume, **_):
-        from .dataset_only import collect
-        with _authority(mode="dataset-only", topology="torus16", run_id=config["run_id"]):
+        from .frozen_collection import collect
+        with _authority(mode="generate-only", topology="torus9", run_id=config["run_id"]):
             return collect({**config, "workflow_id": spec.workflow_id}, resolver=workflow_resolver, resume=resume)
 
     handlers.setdefault("wait_until", wait_until)
-    handlers.setdefault("dataset_only", dataset_action)
+    handlers.setdefault("frozen_collection", dataset_action)
     handlers.setdefault("learning_curve", learning_curve_action)
     # These adapters intentionally call the already-existing entrypoints.  A
     # workflow is not a second implementation of Arena/training/calibration.
