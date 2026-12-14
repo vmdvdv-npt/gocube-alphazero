@@ -8,6 +8,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from gocube_golden import gns
+from gocube_golden.gns_build import library
 from gocube_golden.artifact_graph import CheckpointRef, EffectiveConfig
 from gocube_golden.artifact_resolver import ArtifactResolver
 from gocube_golden.board_spec import TORUS9
@@ -41,7 +43,7 @@ def test_plan_roundtrip_and_shard_boundaries():
     assert Counter(two.schedule()) == {"13": 3, "19": 8}
 
 
-@pytest.mark.parametrize("weights", [None, {}, {"19": 1}, {"9": 1, "17": 1}, {"19": True, "13": 1},
+@pytest.mark.parametrize("weights", [None, {}, {"16": 0}, {"9": 1, "17": 1}, {"19": True, "13": 1},
                                      {"19": 1, "13": 0}, {"19": 1, "13": .1}, {"19": 1000, "9": 1}])
 def test_invalid_weights(weights):
     with pytest.raises(ValueError, match="board_mix"):
@@ -76,6 +78,20 @@ def test_shared_parameters_and_gradients(tmp_path):
     (arch, local) for arch in (SCRATCH_ARCHITECTURE_ID, SIZE_ARCHITECTURE_ID) for local in (False, True)
 ] + [(KOMI_ARCHITECTURE_ID, True), (MLV_ARCHITECTURE_ID, True)])
 def test_mixed_generation_and_reload(tmp_path, architecture, golden2):
+    weights = {"19": 2, "13": 1, "9": 1}
+    if architecture == MLV_ARCHITECTURE_ID:
+        weights = {"9": 1, "13": 1, "16": 1, "19": 1}
+    _generation_and_reload(tmp_path, architecture, golden2, weights)
+
+
+@pytest.mark.parametrize("backend", [
+    gns.PYTHON, pytest.param(gns.BACKEND, marks=pytest.mark.skipif(not library().exists(), reason="build GNS first"))
+])
+def test_v5_torus16_only(tmp_path, backend):
+    _generation_and_reload(tmp_path, MLV_ARCHITECTURE_ID, True, {"16": 1}, arena_size=16, backend=backend)
+
+
+def _generation_and_reload(tmp_path, architecture, golden2, weights, arena_size=9, backend=None):
     from gocube_golden.golden2 import referee_contract
     komi = {KOMI_ARCHITECTURE_ID: 3.5, MLV_ARCHITECTURE_ID: 6.5}.get(architecture, 1.5)
     referee = referee_contract(komi)
@@ -84,7 +100,6 @@ def test_mixed_generation_and_reload(tmp_path, architecture, golden2):
     scratch_parent(path, architecture)
     ref = CheckpointRef("torus9", "source", path.stem, 0, path.name, file_sha256(path))
     parent = SimpleNamespace(ref=ref, path=path, generation=0)
-    weights = {"19": 2, "13": 1, "9": 1}
     mix = BoardMix.parse(weights, 8, 4, referee=referee)
     base = EffectiveConfig(
         topology="torus9", compatibility={"input_channels": 5, "board_spec": asdict(TORUS9),
@@ -93,11 +108,16 @@ def test_mixed_generation_and_reload(tmp_path, architecture, golden2):
         replay={"cap": None}, execution={"training_master_seed": 7, "selfplay_master_seed": 99},
         extensions={"training_driver": SCHEMA, "scratch_parent": ref.to_dict()}).to_dict()
     job = example()
+    job["self_play"]["board_mix"] = weights
+    job["arena"]["board_size"] = arena_size
+    if backend:
+        job["self_play"]["search_backend"] = backend
+        job["override_reason"] = "Test Torus16 self-play with synthetic weights"
     settings = dict(job["training"], games_per_iteration=8, updates_per_iteration=4,
                     mcts_simulations=1, batch_size=2, replay_generations=2)
     if golden2:
         job["self_play"].update(referee="golden-2", komi=komi)
-    cfg = operator_job._effective(base, settings, job["arena"], dict(job["self_play"], board_mix=weights))
+    cfg = operator_job._effective(base, settings, job["arena"], job["self_play"])
     assert cfg["self_play"].get("referee") == cfg["arena"].get("referee") == referee
     cfg["execution"].update(device="cpu", workers=1)
     root, resolved = ProductionLineage(tmp_path).prepare(
@@ -119,11 +139,11 @@ def test_mixed_generation_and_reload(tmp_path, architecture, golden2):
         assert raw["validation_buckets"][0]["generation"] == 1
         train = load_replay(raw["replay_buckets"], split="train", mix=mix)
         held = load_replay(raw["validation_buckets"], split="validation", mix=mix)
-        assert len(train) == generation * 8 - 3 and len(held) == 3
+        assert len(train) == generation * 8 - len(weights) and len(held) == len(weights)
         if architecture == MLV_ARCHITECTURE_ID:
             assert all(g["komi"] == komi for g in (*train, *held))
         assert not {g["game_id"] for g in train} & {g["game_id"] for g in held}
-        assert {g["pi"].shape[1] for g in train} == {82, 170, 362}
+        assert {g["pi"].shape[1] for g in train} == {BOARDS[k].action_count for k in weights}
         summary = json.loads((root / f"iter-{generation:02d}-summary.json").read_text())
         metrics = json.loads((root / "training" / f"iter-{generation:02d}.json").read_text())
         assert [row["board_size"] for row in metrics["updates"]] == list(mix.schedule())
@@ -138,14 +158,14 @@ def test_mixed_generation_and_reload(tmp_path, architecture, golden2):
     with pytest.raises(ValueError, match="board_mix"):
         load_replay(raw["replay_buckets"], split="train")
     raw["replay_buckets"][0]["shards"][0]["board_size"] = "19"
-    with pytest.raises(ValueError, match="contract"):
+    with pytest.raises(ValueError, match="contract" if "19" in weights else "Unexpected board"):
         load_replay(raw["replay_buckets"], split="train", mix=mix)
     continued = operator_job.compile_job(
         {**job, "parent": "online/M2", "run_id": "continued"}, runs_root=tmp_path)
     plan = continued["workflow"]["steps"][0]["config"]
     assert f"|komi={komi}|" in plan["arena_profile"]
     assert plan["effective_config"]["replay"]["board_targets"] == mix.targets
-    assert "referee=golden-2" in plan["arena_profile"] and plan["arena_profile"].startswith("torus9|")
+    assert "referee=golden-2" in plan["arena_profile"] and plan["arena_profile"].startswith(f"torus{arena_size}|")
     if architecture in (KOMI_ARCHITECTURE_ID, MLV_ARCHITECTURE_ID):
         # Same optimizer, fresh training and validation data at the new komi.
         changed = dict(job["self_play"], komi=2.5, board_mix=weights)
@@ -162,6 +182,10 @@ def test_mixed_generation_and_reload(tmp_path, architecture, golden2):
         for split in ("validation_buckets", "replay_buckets"):
             assert [b["generation"] for b in saved[split]] == [3]
     base = operator_job._base_config(parent)
+    if backend == gns.BACKEND:
+        with pytest.raises(ValueError, match="explicitly select"):
+            operator_job._effective(base, settings, job["arena"])
+        return
     with pytest.raises(ValueError, match="explicit mix"):
         operator_job._effective(base, settings, job["arena"])
     with pytest.raises(ValueError, match="fresh scratch"):

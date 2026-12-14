@@ -103,10 +103,11 @@ def test_reuse_pause_and_release():
 
 
 @pytest.mark.parametrize("komi", [1.5, 5.5])
-def test_v5_interleaved_requests(komi):
-    board = BoardSpec(9, 9, komi)
+@pytest.mark.parametrize("size", [9, 16])
+def test_v5_interleaved_requests(komi, size):
+    board = BoardSpec(size, size, komi)
     model = new_model(board=board, hidden=16, blocks=2, architecture_id=MLV_ARCHITECTURE_ID).eval()
-    profile = get_profile(f"torus9|komi={komi}|5ch|backends=daoqi-native-v1,golden-python")
+    profile = get_profile(f"torus{size}|komi={komi}|5ch|backends=daoqi-native-v1,golden-python")
     state = initial_state(topology=board.graph, komi=komi)
     sessions = [gns.NativeSession(x, SearchSettings(simulations=3))
                 for x in (state, apply_action(state, 8).after)]
@@ -145,18 +146,18 @@ def test_profile_and_operator():
         parse_job(raw)
 
 
-def test_two_lanes_same_hash_swapped_roles():
+@pytest.mark.parametrize("size", [9, 16])
+def test_two_lanes_same_hash_swapped_roles(size):
     from queue import SimpleQueue
     from threading import Event
-    from tools.arena_profiles.torus9 import _select_starts
 
-    profile = get_profile("torus9|komi=1.5|simulations=3|5ch|tree_reuse=true|backends=daoqi-native-v1,golden-python")
+    profile = get_profile(f"torus{size}|komi=1.5|simulations=3|5ch|tree_reuse=true|backends=daoqi-native-v1,golden-python")
     tasks, replies = SimpleQueue(), [SimpleQueue(), SimpleQueue()]
-    start = _select_starts(77, 1, komi=1.5)[0]
+    start = next(iter(profile.select_starts(77, 1, komi=1.5)))
     for i in range(2):
         tasks.put(dict(start, game_id=str(i), run_id="test", candidate_black=bool(i), comparison="test",
                        pair_id="p", candidate_hash="h", reference_hash="h", komi=1.5, game_seed=i))
-    policy = torch.zeros(2, 82)
+    policy = torch.zeros(2, size**2 + 1)
     policy[:, -1] = 1
     event = Event()
     event.set()
@@ -169,7 +170,7 @@ def test_two_lanes_same_hash_swapped_roles():
                 self.last = msg
 
     broker = Broker()
-    profile.worker_main(0, tasks, 2, 0., "h", "h", torch.empty(2, 5, 81),
+    profile.worker_main(0, tasks, 2, 0., "h", "h", torch.empty(2, 5, size**2),
                         policy, torch.tensor([[0., 1., 0.]]*2), broker, replies, event)
     assert broker.last["kind"] == "done", broker.last
     records = broker.last["records"]
@@ -182,12 +183,15 @@ def test_two_lanes_same_hash_swapped_roles():
     assert summary["search_stats"]["reference"]["simulations"] == 6
 
 
-def test_selfplay_pause_at_move_with_noise():
+@pytest.mark.parametrize("size", [9, 16])
+def test_selfplay_pause_at_move_with_noise(size):
     from gocube_golden import torus9_monolith as core, torus9_selfplay as sp
     from gocube_golden.provenance import CodeIdentity
     from gocube_golden.torus9_adaptation import AdaptationSearchContract
 
+    board = BoardSpec(size, size, 1.5)
     ctx = sp.Torus9SelfPlayWorkerContext(
+        board=board,
         run_id="test", model_checkpoint_label="M0", checkpoint_artifact_hash="test",
         master_seed=1, profile_fingerprint="test", code_identity=CodeIdentity("a"*40, "b"*40, True),
         contract=AdaptationSearchContract(simulations=8, komi=1.5, tree_reuse=True),
@@ -198,7 +202,7 @@ def test_selfplay_pause_at_move_with_noise():
     def step(game):
         need = game.advance()
         while isinstance(need, sp.InferenceNeed):
-            game.resume(Evaluation((1.,)*82, (0., 1., 0.)))
+            game.resume(Evaluation((1.,)*board.action_count, (0., 1., 0.)))
             need = game.advance(pause_at_move=True)
         assert isinstance(need, sp.GameSuspended), game.error
         assert sum(game.positions[-1].pi) == pytest.approx(1)

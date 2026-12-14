@@ -10,14 +10,14 @@ from torch import Tensor
 from torch.nn import functional as F
 
 KOMI = (1.5, 2.5, 3.5, 4.5, 5.5, 6.5)
-BOARD_SIZES = (9, 13, 19)
+BOARD_SIZES = (9, 13, 16, 19)
 AREA_CHANNELS = 32
 
 
 def check_condition(size, komi, *, inference_only=False):
-    sizes = (9, 13, 16, 19) if inference_only else BOARD_SIZES
-    if size not in sizes:
-        raise ValueError(f"V5 requires a square torus with size in {sizes}")
+    """Training and inference share sizes. Keep inference_only for existing callers."""
+    if size not in BOARD_SIZES:
+        raise ValueError(f"V5 requires a square torus with size in {BOARD_SIZES}")
     if komi not in KOMI:
         raise ValueError("Unsupported V5 komi")
 

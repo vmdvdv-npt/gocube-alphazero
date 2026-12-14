@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from typing import Mapping
 
 
-TORUS_SIZES = (9, 13, 19)
+TORUS_SIZES = (9, 13, 16, 19)
 CUBE_FACES = ("front", "back", "left", "right", "top", "bottom")
 
 # Stable stone labels used by the pinned rule-reference bridge.  Rule

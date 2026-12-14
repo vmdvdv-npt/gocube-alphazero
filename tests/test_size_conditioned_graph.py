@@ -105,7 +105,7 @@ def test_checkpoint_rebuilds_geometry_and_rejects_ambiguous_v3():
         load_model(raw)
 
 
-@pytest.mark.parametrize("size", [9, 13, 19])
+@pytest.mark.parametrize("size", [9, 13, 16, 19])
 def test_komi_feature_sign_gradient_and_restoration(size):
     source = new_model(hidden=16, blocks=2, architecture_id=KOMI_ARCHITECTURE_ID)
     a, b = (shared_board_model(source, BoardSpec(size, size, k)) for k in (1.5, 3.5))

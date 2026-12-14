@@ -278,7 +278,7 @@ def test_replay_corruption(size):
     with pytest.raises(ValueError, match="Inconsistent terminal ownership"):
         validate_game(mixed, board=board)
 
-def test_16x128_job_transfers_one_checkpoint_to_both_larger_boards(tmp_path):
+def test_16x128_job_transfers_one_checkpoint_to_larger_boards(tmp_path):
     import json
     from pathlib import Path
 
@@ -300,7 +300,7 @@ def test_16x128_job_transfers_one_checkpoint_to_both_larger_boards(tmp_path):
                       "sampler": [seed, 2], "model_state_dict": trainer.model.state_dict(),
                       "optimizer_state_dict": trainer.optimizer.state_dict()})
     source = dict(trainer.model.named_parameters())
-    for size in (13, 19):
+    for size in (13, 16, 19):
         board = BoardSpec(size, size, komi=1.5)
         learner = OrdinaryTrainer(path, learning_rate=.0001, seed=seed, transfer_to=board)
         assert learner.model.board == board
