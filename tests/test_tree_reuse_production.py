@@ -138,12 +138,17 @@ def test_cube_reuse_wiring_includes_complete_observation_history():
     from tools.arena_profiles.cube_v2 import CubeV2ArenaProfile
     from gocube_golden.orchestrator_v2.cube_production import _selfplay_plan
     from gocube_golden.orchestrator_v2.topology_binding import _cube_arena_search
-    search_config = CubeSelfPlaySearchContract(tree_reuse=True)
+    search_config = CubeSelfPlaySearchContract(tree_reuse=True, root_noise=True)
     config = EffectiveConfig(topology='cube2', compatibility={'size': 2},
         self_play={**search_config.concrete_search_config_identity(), 'games_per_iteration': 2},
         arena={'simulations': 4, 'cpuct': 1.25, 'fpu': 0., 'watchdog': 100, 'tree_reuse': True})
     resolved = SimpleNamespace(effective_config=SimpleNamespace(config=config))
-    assert _selfplay_plan(resolved).search.tree_reuse is True
+    plan = _selfplay_plan(resolved)
+    assert plan.search.tree_reuse is True and plan.search.root_noise is True
+    for override in ({"root_noise": False}, {"dirichlet_epsilon": 0.0}):
+        invalid = replace(config, self_play={**config.self_play, **override})
+        with pytest.raises(ValueError, match="positive Dirichlet noise"):
+            _selfplay_plan(SimpleNamespace(effective_config=SimpleNamespace(config=invalid)))
     assert _cube_arena_search(config).tree_reuse is True
     arena = CubeArenaSearchConfig(simulations=4, cpuct=1.25, fpu=0., watchdog=100, tree_reuse=True)
     profile = CubeV2ArenaProfile(size=2, search_config=arena)

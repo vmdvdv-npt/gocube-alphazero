@@ -252,6 +252,8 @@ class ArenaRunner(_core.ArenaRunner):
                 raise ValueError("Daoqi Arena requires noise off and zero temperature")
 
     def run(self, request: ArenaRunRequest) -> ArenaRunResult:
+        if self.engine is _core.production_arena:
+            require_v2_process("gocube_golden.orchestrator_v2.ArenaRunnerV2")
         self._validate_comparison(request)
 
         def execute() -> ArenaRunResult:
@@ -270,7 +272,6 @@ class ArenaRunner(_core.ArenaRunner):
             boundary.begin(self._evaluation_id(request))
         announcement = permit = nullcontext()
         if self.engine is _core.production_arena:
-            require_v2_process("gocube_golden.orchestrator_v2.ArenaRunnerV2")
             if request.candidate.topology == "torus9":
                 from .game_policy import require_current_referee, require_mcts
                 require_mcts()
