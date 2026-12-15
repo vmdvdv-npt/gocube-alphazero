@@ -243,7 +243,7 @@ class OrdinaryTrainer(AdaptationTrainer):
             if measured('validate.negative', lambda: bool((state['exp_avg_sq'] < 0).any())):
                 raise ValueError('Negative Adam variance')
 
-    def batch(self, games, update):
+    def _draw_rows(self, games, update):
         # Rule-conditioned windows alternate profiles, then sample uniformly
         # over positions within the selected profile. Absolute update numbers
         # keep odd-sized batches balanced across pause and resume.
@@ -279,6 +279,12 @@ class OrdinaryTrainer(AdaptationTrainer):
         if getattr(self, "sampling_telemetry", None) is not None:
             self.sampling_telemetry.record(indices)
         sampled(indices, games)
+        return indices
+
+    def batch(self, games, update):
+        return self._stack_rows(self._draw_rows(games, update))
+
+    def _stack_rows(self, indices):
         device = next(self.model.parameters()).device
         return {k: transfer(k, measured('stack.' + k, lambda: torch.stack([g[k][i] for g, i in indices])), device)
                 for k in ('observation', 'pi', 'z', 'ownership', 'score')}
@@ -321,7 +327,23 @@ class OrdinaryTrainer(AdaptationTrainer):
                     totals[k] = totals.get(k, 0.) + float(value) / batches
             return totals
 
-    def step(self, games, *, board=None):
+    def _komi_losses(self, games, mix):
+        # Draw from the entire window before grouping. V5 shares parameters
+        # across board views, so these means form one ordinary Adam update.
+        groups = {}
+        for game, index in self._draw_rows(games, self.update + 1):
+            groups.setdefault(str(game["komi"]), []).append((game, index))
+        losses = {}
+        for komi, rows in groups.items():
+            view = self.board_model(mix.board(f"9@{komi}"))
+            view.train()
+            self.check_replay_view(view, [game for game, _ in rows])
+            terms, _ = self.losses(self._stack_rows(rows), model=view)
+            for key, value in terms.items():
+                losses[key] = losses.get(key, 0.) + value * (len(rows) / self.batch_size)
+        return losses, {k: len(rows) for k, rows in groups.items()}
+
+    def step(self, games, *, board=None, komi_plan=None):
         from .orchestrator_v2.execution_permit import require_engine_execution
         with span('execution_permit'):
             require_engine_execution(__name__, action='training', topology=self.model.board.name)
@@ -329,12 +351,16 @@ class OrdinaryTrainer(AdaptationTrainer):
             self.validate_clocks()
         with span('model.train'):
             model = self.board_model(board)
-            self.check_replay_view(model, games)
+            if komi_plan is None:
+                self.check_replay_view(model, games)
             model.train()
         with span('zero_grad'):
             self.optimizer.zero_grad(set_to_none=True)
         with span('batch_and_losses'):
-            losses, _ = self.losses(self.batch(games, self.update + 1), model=model)
+            if komi_plan is None:
+                losses, _ = self.losses(self.batch(games, self.update + 1), model=model)
+            else:
+                losses, draws = self._komi_losses(games, komi_plan)
         with span('loss.sum'):
             total = sum(losses.values())
         with span('loss.finite'):
@@ -359,6 +385,7 @@ class OrdinaryTrainer(AdaptationTrainer):
             return {'update': self.update, 'losses': dict(zip(losses, map(float, scalars[:-1]))),
                     'grad_norm_before_clip': float(scalars[-1]), 'learning_rate': self.learning_rate,
                     'gradient_clip': self.gradient_clip, 'batch_size': self.batch_size,
+                    **({'sampled_by_komi': draws} if komi_plan is not None else {}),
                     'l2_sp_coefficient': 0.}
 
     def save(self, path, *, config_hash, parent, replay_buckets, referee=None, validation_buckets=None, board_targets=None):
@@ -474,6 +501,21 @@ class OrdinaryReplayWindow(Sequence):
         return self
 
 
+def komi_position_counts(games, metrics, weights):
+    from bisect import bisect_left
+    counts = {k: {"available": 0, "after_cap": 0,
+                  "sampled": sum(row["sampled_by_komi"].get(k, 0) for row in metrics)}
+              for k in sorted(weights)}
+    previous = 0
+    for game, end in zip(games, games.cumulative):
+        row = counts[str(game["komi"])]
+        row["available"] += len(game["score"])
+        limit = end if games.eligible is None else bisect_left(games.eligible, end)
+        row["after_cap"] += limit - previous
+        previous = limit
+    return counts
+
+
 def read_replay_shard(path, sha, *, contract=FINGERPRINT):
     path = Path(path)
     if file_sha256(path) != sha:
@@ -508,14 +550,15 @@ def load_replay(buckets, *, split, contract=None, board=TORUS9, mix=None):
     if contract is None:
         contract = board.target_fingerprint()
     games, seen = [], set()
+    targets = mix.targets if mix else {}
     for bucket in buckets:
         for ref in bucket['shards']:
             if mix:
                 key = mix.shard_key(ref)
-                if key not in mix.games:
+                if key not in targets:
                     raise ValueError("Unexpected board in mixed replay")
                 board = mix.board(key)
-                contract = mix.targets[key]
+                contract = targets[key]
             elif 'board_size' in ref:
                 raise ValueError("Mixed replay requires board_mix")
             raw = read_replay_shard(ref['path'], ref['sha'], contract=contract)
@@ -529,6 +572,8 @@ def load_replay(buckets, *, split, contract=None, board=TORUS9, mix=None):
                 if game.get('split') != split:
                     continue
                 validate_game(game, contract=contract, board=board)
+                if mix and mix.scheduled and game.get("komi") != board.komi:
+                    raise ValueError("Scheduled replay requires explicit game komi")
                 if game['actor_hash'] != raw['actor_hash']:
                     raise ValueError('Replay actor mismatch')
                 if game['game_id'] in seen:
@@ -540,20 +585,31 @@ def load_replay(buckets, *, split, contract=None, board=TORUS9, mix=None):
     return OrdinaryReplayWindow.from_games(games)
 
 
-def board_mix(config):
+def board_mix(config, generation=None):
     if "board_mix" not in config.self_play:
-        if "board_targets" in config.replay:
+        if "board_targets" in config.replay or "komi_schedule" in config.self_play:
             raise ValueError("Missing board_mix")
         return None
     referee = config.to_dict()["self_play"].get("referee")
     board = BoardSpec(9, 9, config.self_play["komi"])
     if referee not in (None, golden2.referee_contract(board.komi)):
         raise ValueError("Unsupported board_mix referee")
+    completed = 0
+    if "komi_schedule" in config.self_play:
+        origin = config.extensions.get("komi_schedule_parent")
+        if (type(origin) is not int or origin < 0 or config.self_play["komi_schedule"] is None
+                or config.extensions.get("replay_sources") or "komi_cycle" in config.self_play):
+            raise ValueError("komi_schedule requires ordinary online self-play")
+        if generation is not None:
+            completed = generation - origin - 1
     mix = BoardMix.parse(config.self_play["board_mix"], config.self_play["games_per_iteration"],
                          config.training["optimizer_steps_per_iteration"], referee=referee,
-                         komi_mix=config.self_play.get("komi_mix"), mcts_mix=config.self_play.get("mcts_mix"))
+                         komi_mix=config.self_play.get("komi_mix"), mcts_mix=config.self_play.get("mcts_mix"),
+                         komi_schedule=config.self_play.get("komi_schedule"), completed=completed)
     if mix.komi_mix and (config.compatibility.get("architecture_id") != MLV_ARCHITECTURE_ID
-                         or referee is None or config.execution["workers"] < len(mix.komi_mix)):
+                         or referee is None or (not mix.scheduled and config.execution["workers"] < len(mix.komi_mix))):
+        if mix.scheduled:
+            raise ValueError("komi_schedule requires V5 and Golden-2")
         raise ValueError("komi_mix requires V5, Golden-2 and one worker per komi")
     if (config.topology != TORUS9.name or config.compatibility.get("architecture_id") not in SCRATCH_ARCHITECTURE_IDS
             or config.compatibility.get("target_fingerprint") != board.target_fingerprint(referee)
@@ -575,6 +631,8 @@ def single_board_search(config):
 def board_windows(games, mix):
     windows = {key: OrdinaryReplayWindow.from_games(g for g in games if g["contract"] == target)
                for key, target in mix.targets.items()}
+    if mix.scheduled:
+        windows = {k: w for k, w in windows.items() if w}
     if not all(windows.values()) or sum(map(len, windows.values())) != len(games):
         raise ValueError("Missing or unknown board in replay split")
     return windows
@@ -587,6 +645,9 @@ def evaluate_boards(trainer, games, mix):
             for key, window in board_windows(games, mix).items()}
     if not all(math.isfinite(v) for row in rows.values() for v in row.values()):
         raise FloatingPointError("Nonfinite board validation")
+    if mix.scheduled:
+        return {metric: sum(row[metric] for row in rows.values()) / len(rows)
+                for metric in next(iter(rows.values()))}, rows
     total = sum(mix.updates.values())
     return {metric: sum(row[metric] * mix.updates[k] for k, row in rows.items()) / total
             for metric in next(iter(rows.values()))}, rows
@@ -747,7 +808,7 @@ def publish_selfplay_shard(path, result, model, cfg, caps, *, expected, generati
     identity_path = path.with_suffix('.identity.json')
     referee = cfg.to_dict()['self_play'].get('referee') if 'referee' in cfg.self_play else None
     board = model.board
-    if 'komi_mix' in cfg.self_play:
+    if 'komi_mix' in cfg.self_play or 'komi_schedule' in cfg.self_play:
         referee = golden2.referee_contract(board.komi)
     contract = board.target_fingerprint(referee)
     if any(getattr(record, 'referee', None) != referee for record in result.records):
@@ -802,7 +863,7 @@ def publish_selfplay_shard(path, result, model, cfg, caps, *, expected, generati
         'selfplay_simulations': None if caps else expected.get('mcts_simulations', cfg.self_play['mcts_simulations']),
         **({'search_mode': 'pcr', 'pcr': dict(cfg.self_play['pcr'])} if caps else {})})
     shard = {'path': str(path), 'sha': file_sha256(path), 'games': number, **search}
-    if 'komi_mix' in cfg.self_play:
+    if 'komi_mix' in cfg.self_play or 'komi_schedule' in cfg.self_play:
         shard['komi'] = board.komi
     if mixed:
         shard.update(board_size=str(board.width), train_games=sum(g['split'] == 'train' for g in games),
@@ -835,7 +896,8 @@ def run_generation(resolved):
     cfg = resolved.effective_config.config
     require_engine_execution(__name__, action='training', topology=cfg.topology)
     board = validate_config(cfg)
-    mix = board_mix(cfg)
+    mix = board_mix(cfg, resolved.generation)
+    scheduled = mix is not None and mix.scheduled
     search_plan = mix or (single_board_search(cfg) if "mcts_mix" in cfg.self_play else None)
     if resolved.output_lineage.topology != board.name or resolved.parent_checkpoint.ref.topology != board.name:
         raise ValueError('Generation topology mismatch')
@@ -948,6 +1010,10 @@ def run_generation(resolved):
         if validation_buckets is None:
             raise ValueError('Missing historical validation buckets')
     new_validation = not validation_buckets
+    if scheduled:
+        active_key, = mix.games
+        new_validation = not any(mix.shard_key(shard) == active_key
+                                 for bucket in validation_buckets for shard in bucket["shards"])
     if new_validation and (offline is not None or cfg.self_play['games_per_iteration'] < 2):
         raise ValueError('A new validation split requires at least two fresh self-play games')
     validation = None if new_validation else load_replay(validation_buckets, split='validation', contract=contract, board=board, mix=mix)
@@ -1038,7 +1104,8 @@ def run_generation(resolved):
         fresh_path = root / 'replay' / f'iter-{generation:02d}-fresh.json'
         fresh_bucket = {'generation': generation, 'shards': fresh_shards}
         if new_validation:
-            validation_buckets = [{'generation': generation, 'shards': [fresh_shards[i] for i in validation_shards]}]
+            validation_buckets = [*validation_buckets, {'generation': generation,
+                                  'shards': [fresh_shards[i] for i in validation_shards]}]
             validation = load_replay(validation_buckets, split='validation', contract=contract, board=board, mix=mix)
             baseline, baseline_boards = evaluate_boards(trainer, validation, mix)
         atomic_write_json(fresh_path, fresh_bucket)
@@ -1048,8 +1115,9 @@ def run_generation(resolved):
         if {g['game_id'] for g in games} & {g['game_id'] for g in validation}:
             raise ValueError('Validation leaked into training')
         if mix:
-            windows = board_windows(games, mix)
-            schedule = list(mix.schedule())
+            if not scheduled:
+                windows = board_windows(games, mix)
+                schedule = list(mix.schedule())
             fresh_stats = {}
             for key, count in mix.games.items():
                 shards = [s for s in fresh_shards if mix.shard_key(s) == key]
@@ -1071,7 +1139,7 @@ def run_generation(resolved):
         available = games.positions
         cap = cfg.replay.get("cap")
         if cap is not None:
-            if mix:
+            if mix and not scheduled:
                 keys = sorted(windows)
                 limited = capped_windows([windows[k] for k in keys], cap, seed, generation)
                 windows = dict(zip(keys, limited))
@@ -1181,6 +1249,8 @@ def run_generation(resolved):
                     window = window.for_update(trainer.seed, trainer.update + 1)
                 metrics.append({**trainer.step(window, board=view), "source": name,
                                 "board_size": key or str(view.width), "komi": view.komi})
+            elif scheduled:
+                metrics.append(trainer.step(games, komi_plan=mix))
             elif mix:
                 key = schedule[i]
                 metrics.append({**trainer.step(windows[key], board=mix.board(key)), "board_size": key})
@@ -1265,7 +1335,12 @@ def run_generation(resolved):
                    'replay_available_positions': available, 'replay_cap': cap,
                    'validation':result_validation,'checkpoint_reload_verified':True}
         summary.update(performance, offline_replay=offline is not None)
-        if mix:
+        if scheduled:
+            summary["current_komi"] = mix.board(active_key).komi
+            summary["fresh"] = fresh_stats[active_key]
+            summary["positions_by_komi"] = komi_position_counts(games, metrics, mix.komi_mix)
+            summary["validation_by_komi"] = {str(mix.board(k).komi): v for k, v in validation_boards.items()}
+        elif mix:
             targets = mix.targets
             summary['boards'] = {key: {
                 'fresh': fresh_stats[key], 'updates': sum(row['board_size'] == key and row.get('source', 'online') == 'online' for row in metrics),

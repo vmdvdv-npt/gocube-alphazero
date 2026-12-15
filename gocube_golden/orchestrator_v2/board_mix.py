@@ -7,7 +7,7 @@ from dataclasses import dataclass, replace
 from fractions import Fraction
 from functools import cached_property
 from itertools import zip_longest
-from math import isfinite
+from math import gcd, isfinite
 
 from .. import golden2, multi_value
 from ..board_spec import BoardSpec, TORUS9
@@ -32,6 +32,26 @@ def allocate(weights, total, minimum, *, tie_break=float):
     return counts
 
 
+def scheduled_komi(weights, completed):
+    """Return the next komi and completed batch counts relative to the job parent."""
+    if (not isinstance(weights, Mapping) or len(weights) < 2
+            or not set(weights) <= {str(k) for k in multi_value.KOMI}
+            or any(type(w) is not int or w <= 0 for w in weights.values())):
+        raise ValueError("komi_schedule requires positive integer weights for at least two V5 komi values")
+    if completed < 0:
+        raise ValueError("komi_schedule generation precedes job parent")
+    divisor = gcd(*weights.values())
+    ratios = {k: weights[k] // divisor for k in sorted(weights)}
+    total = sum(ratios.values())
+    cycles, remainder = divmod(completed, total)
+    counts = dict.fromkeys(ratios, 0)
+    for i in range(1, remainder + 2):
+        key = max(ratios, key=lambda k: i * ratios[k] - total * counts[k])
+        if i <= remainder:
+            counts[key] += 1
+    return key, {k: cycles * ratios[k] + counts[k] for k in ratios}
+
+
 @dataclass(frozen=True)
 class BoardMix:
     games: dict[str, int]
@@ -39,9 +59,11 @@ class BoardMix:
     referee: dict | None = None
     komi_mix: Mapping | None = None
     mcts_mix: Mapping | None = None
+    scheduled: bool = False
 
     @classmethod
-    def parse(cls, weights, games, updates, *, referee=None, komi_mix=None, mcts_mix=None):
+    def parse(cls, weights, games, updates, *, referee=None, komi_mix=None, mcts_mix=None,
+              komi_schedule=None, completed=0):
         if (not isinstance(weights, Mapping) or not weights or not set(weights) <= BOARDS.keys()
                 or any(type(w) is not int or w <= 0 for w in weights.values())):
             raise ValueError("board_mix requires positive integer weights for one or more of 9, 13, 16, 19")
@@ -55,6 +77,11 @@ class BoardMix:
                 or any(type(w) not in (int, float) or w <= 0 or (type(w) is float and not isfinite(w))
                        for w in mcts_mix.values())):
             raise ValueError("mcts_mix requires positive finite weights for at least two positive integer budgets")
+        if komi_schedule is not None:
+            if set(weights) != {"9"} or komi_mix is not None or updates is None:
+                raise ValueError("komi_schedule requires online Torus9 training without komi_mix")
+            key, _ = scheduled_komi(komi_schedule, completed)
+            return cls({f"9@{key}": games}, {}, referee, komi_schedule, mcts_mix, scheduled=True)
         if komi_mix is None:
             return cls(sizes, steps, referee, None, mcts_mix)
         if (not isinstance(komi_mix, Mapping) or len(komi_mix) < 2
@@ -85,7 +112,8 @@ class BoardMix:
     @property
     def targets(self):
         targets = {}
-        for key in self.games:
+        keys = [f"9@{k}" for k in sorted(self.komi_mix)] if self.scheduled else self.games
+        for key in keys:
             board = self.board(key)
             referee = golden2.referee_contract(board.komi) if self.komi_mix else self.referee
             targets[key] = board.target_fingerprint(referee)
@@ -171,7 +199,7 @@ def generate_shard(selfplay, model, actor, *, play, run_id, generation, offset, 
             raise ValueError("mcts_mix requires a fixed shard budget")
     elif budget is not None:
         raise ValueError("Unexpected shard budget")
-    if "komi_mix" in play:
+    if "komi_mix" in play or "komi_schedule" in play:
         referee_options = {"referee": golden2.referee_contract(actor.board.komi)}
     ids = [f"{run_id}-g{generation:04d}-game-{i:04d}" for i in range(offset, offset + number)]
     result = selfplay(model, run_id=run_id, ids=ids, offset=offset,

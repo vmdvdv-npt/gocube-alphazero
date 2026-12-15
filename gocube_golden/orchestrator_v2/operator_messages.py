@@ -49,7 +49,7 @@ def format_training_started(*, topology: str, lineage_id: str, parent_label: str
         _line(lines, "Next generation", f"M{int(generation) + 1}")
     _line(lines, "Parent training seed", _pick(parent_training, "seed"))
     _line(lines, "Network", network)
-    _line(lines, "Arena komi" if "komi_mix" in self_play else "Komi", _pick(self_play, "komi"))
+    _line(lines, "Arena komi" if "komi_mix" in self_play or "komi_schedule" in self_play else "Komi", _pick(self_play, "komi"))
     if not offline:
         _line(lines, "Судья", _pick(_pick(self_play, "referee"), "name", "id") or "Golden GoCube")
     _line(lines, "Mode", "offline replay" if offline else "online training")
@@ -87,7 +87,11 @@ def format_training_started(*, topology: str, lineage_id: str, parent_label: str
         lines.append(f"replay={replay_generations} generations / {cap_text}")
     sampling = dict(replay.get("sampling") or {"mode": "uniform"})
     sampling_text = str(sampling["mode"]) + (" (offline)" if offline else " (online)")
-    if "board_mix" in self_play:
+    if "komi_schedule" in self_play:
+        _line(lines, "Self-play komi × batch weight", ", ".join(
+            f"{k} × {w}" for k, w in sorted(self_play["komi_schedule"].items())))
+        sampling_text = "uniform positions across available komi"
+    elif "board_mix" in self_play:
         from .board_mix import BoardMix
         mix = BoardMix.parse(self_play["board_mix"], games, steps, komi_mix=self_play.get("komi_mix"))
         entries = []
