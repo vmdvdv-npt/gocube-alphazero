@@ -29,7 +29,7 @@ from ..board_spec import TORUS9, TORUS9_RULES
 from ..torus9_rules import MODES, contract as rule_contract
 from ..torus9_five_channel_training import SCHEMA as DRIVER, PARAMETER_MODES, trainable, validate_config
 from .game_policy import require_current_referee, require_mcts
-from .board_mix import BOARDS, BoardMix, collection_topology
+from .board_mix import BOARDS, BoardMix, collection_topology, scheduled_komi
 from .continuous_training import ContinuousTrainingConfig
 from .experiment_plan import ExperimentConfig
 from .immutable_runtime import resolve_execution_commit
@@ -348,7 +348,11 @@ def new_parameters(value, runs_root):
                         **{k: arena[k] for k in ("tree_reuse", "board_size", "compare_to_parent", "master_seed", "execution") if k in arena},
                         **raw.get("arena", {})}
         raw["execution"] = {**{k: cfg["execution"][k] for k in EXECUTION_DEFAULTS}, **raw.get("execution", {})}
-        settings = {k: play[k] for k in ("rules", "board_mix", "komi_mix", "komi", "tree_reuse") if k in play}
+        settings = {k: play[k] for k in ("rules", "board_mix", "komi_mix", "komi_schedule", "komi", "tree_reuse") if k in play}
+        if "komi_schedule" in raw.get("self_play", {}):
+            settings.pop("komi_mix", None)
+        elif "komi_mix" in raw.get("self_play", {}):
+            settings.pop("komi_schedule", None)
         if not {"search_mode", "mcts_mix"}.intersection(raw.get("self_play", {})):
             settings.update({k: play[k] for k in ("search_mode", "pcr", "mcts_mix") if k in play})
         if "selfplay_master_seed" in cfg["execution"]:
@@ -527,13 +531,20 @@ def _parse_job(value):
 
     self_play = None
     if 'self_play' in raw:
-        self_play = _object(raw['self_play'], {'search_mode', 'pcr', 'master_seed', 'tree_reuse', 'search_backend', 'rules', 'board_mix', 'komi_mix', 'mcts_mix', 'generate_only', 'external_player', 'komi_cycle', 'root_noise', 'referee', 'komi'}, 'self_play')
+        self_play = _object(raw['self_play'], {'search_mode', 'pcr', 'master_seed', 'tree_reuse', 'search_backend', 'rules', 'board_mix', 'komi_mix', 'komi_schedule', 'mcts_mix', 'generate_only', 'external_player', 'komi_cycle', 'root_noise', 'referee', 'komi'}, 'self_play')
         require_current_referee(self_play.get('referee', golden2.ID))
         if 'search_backend' in self_play:
             from .. import gns
             if self_play['search_backend'] not in (gns.PYTHON, gns.BACKEND) or 'rules' in self_play:
                 raise ValueError('Explicit self_play.search_backend requires golden-2')
             self_play.setdefault('referee', golden2.ID)
+        if "komi_schedule" in self_play:
+            scheduled_komi(self_play["komi_schedule"], 0)
+            if ({"komi_mix", "komi_cycle", "external_player"}.intersection(self_play)
+                    or self_play.get("generate_only") or "replay_sources" in raw):
+                raise ValueError("komi_schedule requires ordinary online training without komi_mix, komi_cycle or external sources")
+            self_play.setdefault("board_mix", {"9": 1})
+            self_play.setdefault("referee", golden2.ID)
         if type(self_play.get("generate_only", False)) is not bool:
             raise ValueError("self_play.generate_only must be a boolean")
         if ("root_noise" in self_play or "komi_cycle" in self_play) and "external_player" not in self_play:
@@ -713,7 +724,8 @@ def _parse_job(value):
             raise ValueError("generate_only cannot run arenas")
         BoardMix.parse(self_play.get("board_mix", {"9": 1}), training["games_per_iteration"],
                        None if self_play.get("generate_only") else training["updates_per_iteration"],
-                       komi_mix=self_play.get("komi_mix"), mcts_mix=self_play.get("mcts_mix"))
+                       komi_mix=self_play.get("komi_mix"), mcts_mix=self_play.get("mcts_mix"),
+                       komi_schedule=self_play.get("komi_schedule"))
         if execution["workers"] < len(self_play.get("komi_mix", {})):
             raise ValueError("komi_mix requires at least one worker per komi")
     if self_play and "rules" in self_play:
@@ -990,9 +1002,14 @@ def _adaptation_replay(root, meta):
     }
 
 
-def _effective(base, training, arena, self_play=None, offline=None):
+def _effective(base, training, arena, self_play=None, offline=None, *, parent_generation=0):
     cfg = copy.deepcopy(base)
     cfg["extensions"].pop("replay_sources", None)
+    cfg["extensions"].pop("komi_schedule_parent", None)
+    cfg["self_play"].pop("komi_schedule", None)
+    if "komi_schedule" in (self_play or {}):
+        cfg["self_play"].pop("komi_mix", None)
+        cfg["extensions"]["komi_schedule_parent"] = parent_generation
     if (self_play or {}).get("search_mode") == "fixed":
         cfg["self_play"].pop("pcr", None)
     cfg["self_play"].pop("search_backend", None)
@@ -1077,9 +1094,10 @@ def _effective(base, training, arena, self_play=None, offline=None):
                 or "board_mix" not in (self_play or {})):
             raise ValueError("board_mix requires an explicit mix and online 5CH scratch parent")
         mix = BoardMix.parse(self_play["board_mix"], training["games_per_iteration"], training["updates_per_iteration"],
-                             referee=local_referee, komi_mix=self_play.get("komi_mix"), mcts_mix=self_play.get("mcts_mix"))
+                             referee=local_referee, komi_mix=self_play.get("komi_mix"), mcts_mix=self_play.get("mcts_mix"),
+                             komi_schedule=self_play.get("komi_schedule"))
         if mix.komi_mix and cfg["compatibility"]["architecture_id"] != MLV_ARCHITECTURE_ID:
-            raise ValueError("komi_mix requires V5")
+            raise ValueError("komi_schedule requires V5" if mix.scheduled else "komi_mix requires V5")
         if "komi_mix" in base["self_play"] and not mix.komi_mix:
             raise ValueError("Specify komi_mix explicitly when continuing a mixed parent")
         if cfg["compatibility"]["architecture_id"] == MLV_ARCHITECTURE_ID:
@@ -1217,19 +1235,23 @@ def compile_job(value, *, runs_root=None, resolver=None, execution_commit=None):
     policy = execution_policy(job)
     plan = _compile_workflow(job, resolver or ArtifactResolver(runs_root), execution_commit)
     allocations = {}
+    previews = {}
     budgets = {}
     for step in plan["workflow"]["steps"]:
         config = step["config"]
         if step["action"] == "continuous_training":
             config = config.get("effective_config", {})
         play = config.get("self_play", {})
-        if "komi_mix" in play or "mcts_mix" in play:
+        if "komi_schedule" in play:
+            previews[step["step_id"]] = [float(scheduled_komi(play["komi_schedule"], i)[0]) for i in range(12)]
+        elif "komi_mix" in play or "mcts_mix" in play:
             mix = BoardMix.parse(play.get("board_mix", {"9": 1}), play["games_per_iteration"], None,
                                  komi_mix=play.get("komi_mix"), mcts_mix=play.get("mcts_mix"))
             allocations[step["step_id"]] = mix.games
             if mix.mcts_mix:
                 budgets[step["step_id"]] = mix.budgets
     return {**plan, "referee_default": policy["referee_default"], "execution_policy": policy,
+            **({"komi_schedule_preview": previews} if previews else {}),
             **({"games_by_mcts": budgets} if budgets else {}),
             **({"games_per_iteration_by_condition": allocations} if allocations else {})}
 
@@ -1379,7 +1401,8 @@ def _compile_workflow(job, resolver, execution_commit):
             if base["compatibility"].get("input_channels") not in (5, TORUS9_RULES.input_channels):
                 raise ValueError("Simple jobs cannot launch retired 6-channel training")
             if training_requested:
-                main_config = _effective(base, job["training"], arena, job.get("self_play"))
+                main_config = _effective(base, job["training"], arena, job.get("self_play"),
+                                         parent_generation=parent.ref.generation)
                 if "replay_sources" in job:
                     from .replay_sources import allocation, references
                     if main_config["compatibility"]["architecture_id"] != MLV_ARCHITECTURE_ID:

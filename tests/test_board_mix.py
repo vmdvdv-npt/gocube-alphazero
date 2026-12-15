@@ -2,6 +2,7 @@
 from collections import Counter
 from dataclasses import asdict
 import json
+import random
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -534,3 +535,135 @@ def test_adaptation_notification():
                                    effective_config=cfg, arena_cadence=1, arena_config=SimpleNamespace(games=2))
     assert "komi_only" in text and "Trainable parameters: 128" in text
     assert "64 × 3" in text and "128 × 1" in text and "200 sims" not in text
+
+
+def test_scheduled_komi_cycles():
+    from gocube_golden.orchestrator_v2.board_mix import scheduled_komi
+    for weights in ({"1.5": 1, "5.5": 5}, {"6.5": 4, "2.5": 3, "1.5": 2}):
+        size = sum(weights.values())
+        scaled = {k: 2*w for k, w in reversed(weights.items())}
+        draws = []
+        for i in range(size * 3):
+            key, counts = scheduled_komi(weights, i)
+            assert (key, counts) == scheduled_komi(scaled, i)
+            assert Counter(draws) == +Counter(counts)
+            draws.append(key)
+        assert draws == draws[:size] * 3
+        assert Counter(draws[:size]) == weights
+        assert all(a != b for a, b in zip(draws, draws[1:]) if a == "1.5")
+
+
+@pytest.mark.parametrize("weights", [None, [], {}, {"1.5": 1}, {"1.5": 1, "7.5": 1},
+                                     {"1.5": True, "2.5": 1}, {"1.5": 1, "3.5": 0},
+                                     {"1.5": 1.5, "2.5": 1}, {"1.5": 1, "2.5": -1}])
+def test_invalid_komi_schedule(weights):
+    with pytest.raises(ValueError, match="komi_schedule"):
+        operator_job.parse_job(dict(example(), self_play={"komi_schedule": weights}))
+
+
+@pytest.mark.parametrize("extra", [{"komi_mix": {"1.5": 1, "4.5": 1}}, {"komi_cycle": [1.5, 4.5]},
+                                   {"generate_only": True}, {"board_mix": {"16": 1}}])
+def test_schedule_conflicts(extra):
+    with pytest.raises(ValueError, match="komi_schedule"):
+        operator_job.parse_job(dict(example(), self_play=dict(extra, komi_schedule={"1.5": 1, "4.5": 1})))
+
+
+@pytest.mark.parametrize("window", [1, 2])
+def test_schedule_resume_and_uniform_replay(tmp_path, monkeypatch, window):
+    from gocube_golden.orchestrator_v2.pause import GenerationPaused, PausePaths, RUNNING, SUSPEND
+    from gocube_golden.torus9_five_channel_training import board_mix
+    from gocube_golden.orchestrator_v2.production_entrypoint import launch_operator_job
+    torch.set_num_threads(1)
+    path = tmp_path / "S1.pt"
+    scratch_parent(path, MLV_ARCHITECTURE_ID)
+    ref = CheckpointRef("torus9", "source", path.stem, 0, path.name, file_sha256(path))
+    base = EffectiveConfig(
+        topology="torus9", compatibility={"input_channels": 5, "board_spec": asdict(TORUS9),
+            "architecture_id": MLV_ARCHITECTURE_ID, "target_fingerprint": TORUS9.target_fingerprint()},
+        self_play={"komi": 1.5}, training={"optimizer": "Adam", "weight_decay": 0., "l2_sp": False},
+        replay={"cap": None}, execution={"training_master_seed": 7, "selfplay_master_seed": 99},
+        extensions={"training_driver": SCHEMA, "scratch_parent": ref.to_dict()})
+    parent = SimpleNamespace(ref=ref, path=path, generation=0, effective_config=SimpleNamespace(config=base))
+    monkeypatch.setattr(operator_job, "resolve_parent", lambda *a, **kw: parent)
+    job = json.loads(Path("configs/operator/v5-torus9-komi-schedule.json").read_text())
+    job["training"].update(games_per_iteration=3, updates_per_iteration=3, batch_size=8,
+                           mcts_simulations=1, replay_generations=window)
+    job["self_play"]["komi_schedule"]["5.5"] = 1
+    job["execution"]["workers"] = 1
+    check = launch_operator_job(job, runs_root=tmp_path, check_only=True)
+    assert check["state"] == "VALIDATED"
+    plan = check["resolved"]
+    assert next(iter(plan["komi_schedule_preview"].values())) == [1.5, 5.5] * 6
+    cfg = plan["workflow"]["steps"][0]["config"]["effective_config"]
+    assert cfg["arena"]["komi"] == 1.5
+    cfg["execution"].update(device="cpu")
+    root, resolved = ProductionLineage(tmp_path).prepare(
+        topology="torus9", lineage_id="scheduled", parent=parent, effective_config=EffectiveConfig.from_dict(cfg),
+        experiment_id="test", arm_id="test")
+    signal = PausePaths(root).signal_path
+    signal.write_bytes(bytes([RUNNING]))
+    for generation, komi in enumerate((1.5, 5.5), 1):
+        request = ResolvedGenerationInput(parent, generation, resolved, OutputLineage("torus9", root.name, root))
+        runner = GenerationRunner(production_path_for("torus9"))
+        if generation == 2:
+            original = OrdinaryTrainer.step
+
+            def pause_after_step(trainer, *args, **kwargs):
+                row = original(trainer, *args, **kwargs)
+                with signal.open("r+b") as stream:
+                    stream.write(bytes([SUSPEND]))
+                return row
+
+            with monkeypatch.context() as patch, _test_authority(), pytest.raises(GenerationPaused) as paused:
+                patch.setattr(OrdinaryTrainer, "step", pause_after_step)
+                runner.run(request)
+            assert paused.value.progress["updates"] == 1
+            identities = {p: p.stat().st_mtime_ns for p in (root / "replay").glob("*.identity.json")}
+            assert len(identities) == 2
+            signal.write_bytes(bytes([RUNNING]))
+        with _test_authority():
+            result = runner.run(request)
+        parent = ArtifactResolver(tmp_path).checkpoint(result.checkpoint)
+        raw = torch.load(parent.path, weights_only=True)
+        assert raw["ordinary_update"] == generation * 3
+        shard, = raw["replay_buckets"][-1]["shards"]
+        assert shard["komi"] == komi and shard["games"] == 3
+        mix = board_mix(resolved.config, generation)
+        games = load_replay(raw["replay_buckets"], split="train", mix=mix)
+        assert len(games) == 2 * min(window, generation)
+        assert all(g["komi"] == komi for g in games[-2:])
+        assert all(g["score"].tolist() == pytest.approx([-komi/81.5, komi/81.5]) for g in games[-2:])
+        summary = json.loads((root / f"iter-{generation:02d}-summary.json").read_text())
+        assert summary["current_komi"] == komi
+        stats = summary["positions_by_komi"]
+        assert sum(row["sampled"] for row in stats.values()) == 24
+        positions = [str(g["komi"]) for g in games for _ in g["score"]]
+        report = json.loads((root / f"training/iter-{generation:02d}.json").read_text())
+        for row in report["updates"]:
+            rng = random.Random(7 + row["update"])
+            assert row["sampled_by_komi"] == Counter(rng.choice(positions) for _ in range(8))
+        assert sum(row["available"] for row in stats.values()) == games.positions
+        if generation == 2:
+            assert all(p.stat().st_mtime_ns == stamp for p, stamp in identities.items())
+            assert stats["5.5"]["sampled"] > 0
+            assert (stats["1.5"]["sampled"] > 0) == (window == 2)
+            assert len(raw["validation_buckets"]) == 2
+
+def test_schedule_status_from_committed_generations():
+    from gocube_golden.orchestrator_v2.operator_pause import _komi_status
+    job = operator_job.parse_job(json.loads(Path("configs/operator/v5-torus9-komi-schedule.json").read_text()))
+    lineage = {"parent_checkpoint": {"generation": 101}, "last_committed_generation": 109,
+               "active_generation": 110}
+    assert _komi_status(job, lineage) == {"current_komi": 1.5, "next_komi": 5.5,
+                                          "games_by_komi": {"1.5": 64, "5.5": 448}}
+    lineage.update(last_committed_generation=110, active_generation=None)
+    assert _komi_status(job, lineage)["games_by_komi"] == {"1.5": 128, "5.5": 448}
+
+
+def test_schedule_cap_does_not_reserve_positions():
+    from gocube_golden.torus9_five_channel_training import OrdinaryReplayWindow, capped_windows, komi_position_counts
+    window = OrdinaryReplayWindow.from_games([{"komi": k, "score": [0, 0]} for k in (1.5, 5.5, 1.5)])
+    capped, = capped_windows((window,), 1, 3, 1)
+    stats = komi_position_counts(capped, [], {"1.5": 1, "5.5": 5})
+    assert [v["available"] for v in stats.values()] == [4, 2]
+    assert sorted(v["after_cap"] for v in stats.values()) == [0, 1]

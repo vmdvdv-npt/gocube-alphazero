@@ -137,11 +137,29 @@ def _receipt(state, pending, busy):
             "acknowledged_request_id": (acknowledged or {}).get("id") if confirmed else None}
 
 
+def _komi_status(job, lineage):
+    weights = job.get("self_play", {}).get("komi_schedule")
+    if not weights:
+        return {}
+    from .board_mix import scheduled_komi
+    origin = lineage["parent_checkpoint"]["generation"]
+    done = lineage["last_committed_generation"] - origin
+    active = lineage.get("active_generation")
+    # Only committed generations contribute to totals. Partial shards may
+    # be replayed from durable identities on the next execution attempt.
+    key, counts = scheduled_komi(weights, done)
+    playing = active is not None and active > origin + done
+    following = scheduled_komi(weights, done + 1)[0] if playing else key
+    return {"current_komi": float(key) if playing else None, "next_komi": float(following),
+            "games_by_komi": {k: n * job["training"]["games_per_iteration"] for k, n in counts.items()}}
+
+
 class RegisteredTraining:
     def __init__(self, payload, runs_root):
         job = registered_parameters(payload, runs_root)
         self.scratch = "offline_scratch" in job
         self.job_id = job["run_id"]
+        self.job = job
         base = Path(runs_root).resolve() / job["topology"]
         self.plan = base / "orchestration" / "jobs" / self.job_id
         resolved = _read(self.plan / "resolved.json")
@@ -174,6 +192,7 @@ class RegisteredTraining:
         result = {"run_id": self.job_id, "state": lineage["state"], "controller_active": busy,
                   "pause_supported": lineage.get("pause_protocol") == 1,
                   "stage": lineage.get("active_phase"), "generation": lineage.get("active_generation")}
+        result.update(_komi_status(self.job, lineage))
         if lineage["state"] == "PAUSED":
             result.update(lineage["pause"])
         try:
@@ -327,9 +346,12 @@ def arena_control(payload, runs_root, *, request_stop=False, operation=None):
         request = pending_arena_stop(root, state)
         control = pending_control(root, state)
         training = None
+        komi = {}
         if (len(spec.steps) == 1 and spec.steps[0].action == "continuous_training"
                 and spec.steps[0].config.get("lineage_id")):
             paths = PausePaths(base.parent / "active" / spec.steps[0].config["lineage_id"])
+            if "komi_schedule" in job.get("self_play", {}) and paths.state.is_file():
+                komi = _komi_status(job, _read(paths.state))
             if state["state"] == "RUNNING":
                 training = paths.training_request()
                 if training and (operation or request_stop):
@@ -354,7 +376,7 @@ def arena_control(payload, runs_root, *, request_stop=False, operation=None):
             if request is None:
                 request = _request("stop-after-arena", spec_fingerprint=spec.fingerprint, match=active)
                 atomic_write_json(root / "runtime" / "stop-after-arena.json", request, strict=True)
-        return {"workflow_id": spec.workflow_id, "state": state["state"],
+        return {"workflow_id": spec.workflow_id, "state": state["state"], **komi,
                 "controller_active": busy, **_receipt(state, control or request or training, busy),
                 "error": state.get("failure"),
                 "boundary": "after Arena and selection" if active else "between committed operations",
