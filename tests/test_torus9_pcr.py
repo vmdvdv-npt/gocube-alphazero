@@ -79,14 +79,11 @@ def test_search_cap_noise_and_unchanged_temperature(monkeypatch, mode):
     assert settings.simulations == (3 if mode == 'cheap' else 7)
     assert settings.cpuct == 1.25 and settings.fpu == 0.
     transform = worker._session._transform
-    if mode == 'cheap':
-        assert transform is None
-    else:
-        state = worker.state
-        legal = core.prepare_legal_actions(state)
-        base = Evaluation(policy=(0.,)*81+(1.,), wdl=(0.,1.,0.))
-        transformed = transform(base, state, legal)
-        assert transformed != base and transformed.wdl == base.wdl
+    state = worker.state
+    legal = core.prepare_legal_actions(state)
+    base = Evaluation(policy=(0.,)*81+(1.,), wdl=(0.,1.,0.))
+    transformed = transform(base, state, legal)
+    assert transformed != base and transformed.wdl == base.wdl
     record = two_pass_game(monkeypatch, contract)
     for p in record.positions:
         expected = CAPS.mode(record.game_seed,p.ply) if mode != 'fixed' else 'fixed'

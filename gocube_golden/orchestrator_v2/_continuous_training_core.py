@@ -1326,6 +1326,9 @@ class ContinuousTrainingRunnerV2:
                 "ARENA_COMPLETED",
                 f"Arena completed for {current.checkpoint_id} vs {reference.checkpoint_id}: "
                 f"{result.validity} W/L/D={result.wld[0]}/{result.wld[1]}/{result.wld[2]}.",
+                payload={"evaluation_id": result.evaluation_id, "candidate": current.checkpoint_id,
+                         "root_noise": False, "temperature": 0.0,
+                         "reference": reference.checkpoint_id, "wld": list(result.wld)},
                 key_suffix=f"arena:{current.generation}:{result.evaluation_id}",
             )
         return result

@@ -46,7 +46,7 @@ _AUTHORITY: ContextVar[OrchestratorAuthority | None] = ContextVar(
 
 
 _JOB_ENTRY = ContextVar("operator_job_entry", default=False)
-_ANNOUNCED = ContextVar("announced_arena", default=None)
+_ANNOUNCED = ContextVar("announced_game", default=None)
 
 
 def require_job_entry():
@@ -54,19 +54,34 @@ def require_job_entry():
         raise RuntimeError("Use production_entrypoint job with an operator JSON file")
 
 
-@contextmanager
 def announced_arena(sink, event):
+    return _announced_game(sink, event, collection=False)
+
+
+def announced_selfplay(sink, event):
+    return _announced_game(sink, event, collection=True)
+
+
+@contextmanager
+def _announced_game(sink, event, *, collection):
     """Bind a durable start to this authority and match, including supervised retries."""
     from ..notifications import EventType, NotificationDispatcher
 
     owner = active_authority()
-    if owner is None or event.event_type != EventType.ARENA_STARTED.value:
-        raise RuntimeError("Arena requires an authorized start event")
+    expected = EventType.SELF_PLAY_STARTED if collection else EventType.ARENA_STARTED
+    if (owner is None or event.event_type != expected.value
+            or (owner.mode == "generate-only") != collection
+            or (collection and (event.owner_id != owner.run_id or event.payload.get("root_noise") is not True))):
+        raise RuntimeError("Game requires an authorized start event for the correct mode")
     if owner.mode != "test":
         if not isinstance(sink, NotificationDispatcher) or not sink.enabled or sink.transport is None:
-            raise RuntimeError("Arena requires the configured Telegram dispatcher")
-    sink.publish(event)
-    token = _ANNOUNCED.set((owner.launch_id, event.action_id))
+            raise RuntimeError("Game requires the configured Telegram dispatcher")
+    event.validate_game_mode()
+    recorded = sink.publish(event)
+    if (recorded.event_type != event.event_type or recorded.action_id != event.action_id
+            or recorded.to_dict()["payload"] != event.to_dict()["payload"]):
+        raise RuntimeError("Recorded start differs from the requested game")
+    token = _ANNOUNCED.set((owner.launch_id, event.action_id, expected.value))
     try:
         yield
     finally:
@@ -186,7 +201,7 @@ def _child_execution_permit(
             action_type != "collection" or run_id != authority.run_id or code_identity != authority.code_identity):
         raise RuntimeError("frozen_collection cannot launch child actions")
     if (action_type == "arena" and authority.mode != "test"
-            and _ANNOUNCED.get() != (authority.launch_id, run_id)):
+            and _ANNOUNCED.get() != (authority.launch_id, run_id, "ARENA_STARTED")):
         raise RuntimeError("Arena requires a recorded Telegram start event")
     payload, key = _permit_payload(
         authority=authority,
@@ -326,7 +341,7 @@ def require_engine_execution(entrypoint: str, *, action: str, topology: str | No
                 "selfplay_engine.py:run", "gocube_golden/selfplay_engine.py:run_cooperative_selfplay",
             }
             if (action != "selfplay" or (not engine and topology != authority.topology)
-                    or receipt is None or receipt[0] != authority.launch_id):
+                    or receipt is None or receipt[0] != authority.launch_id or receipt[2] != "SELF_PLAY_STARTED"):
                 raise RuntimeError(f"{entrypoint}: dataset collection authorizes only self-play on its declared board")
             return
         if authority.mode not in {"continuous", "experiment", "workflow",

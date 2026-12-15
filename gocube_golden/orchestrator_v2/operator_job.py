@@ -527,7 +527,7 @@ def _parse_job(value):
 
     self_play = None
     if 'self_play' in raw:
-        self_play = _object(raw['self_play'], {'search_mode', 'pcr', 'master_seed', 'tree_reuse', 'search_backend', 'rules', 'board_mix', 'komi_mix', 'mcts_mix', 'generate_only', 'external_player', 'referee', 'komi'}, 'self_play')
+        self_play = _object(raw['self_play'], {'search_mode', 'pcr', 'master_seed', 'tree_reuse', 'search_backend', 'rules', 'board_mix', 'komi_mix', 'mcts_mix', 'generate_only', 'external_player', 'komi_cycle', 'root_noise', 'referee', 'komi'}, 'self_play')
         require_current_referee(self_play.get('referee', golden2.ID))
         if 'search_backend' in self_play:
             from .. import gns
@@ -536,6 +536,17 @@ def _parse_job(value):
             self_play.setdefault('referee', golden2.ID)
         if type(self_play.get("generate_only", False)) is not bool:
             raise ValueError("self_play.generate_only must be a boolean")
+        if ("root_noise" in self_play or "komi_cycle" in self_play) and "external_player" not in self_play:
+            raise ValueError("root_noise and komi_cycle require external_player")
+        if "external_player" in self_play and self_play.setdefault("root_noise", True) is not True:
+            raise ValueError("Daoqi self-play requires root_noise=true")
+        if "komi_cycle" in self_play:
+            cycle = self_play["komi_cycle"]
+            if (not isinstance(cycle, list) or len(cycle) < 2 or "komi_mix" in self_play
+                    or "komi" in self_play):
+                raise ValueError("komi_cycle requires a list of at least two values and replaces komi and komi_mix")
+            for value in cycle:
+                multi_value.check_condition(9, _golden2_komi(value, golden2.ID))
         if "komi_mix" in self_play and self_play["komi_mix"] is None:
             raise ValueError("komi_mix requires weights")
         if "mcts_mix" in self_play:
@@ -1347,7 +1358,7 @@ def _compile_workflow(job, resolver, execution_commit):
                     for key in ("komi", "tree_reuse", "search_mode", "pcr"):
                         if key in cfg.self_play and not (key == "pcr" and play.get("search_mode") == "fixed"):
                             play.setdefault(key, cfg.self_play[key])
-                play.setdefault("komi", 1.5)
+                play.setdefault("komi", play.get("komi_cycle", [1.5])[0])
                 multi_value.check_condition(9, play["komi"])
                 play.setdefault("master_seed", 2026092901 if external else cfg.execution.get("selfplay_master_seed", 2026092901))
                 play.update({k: job["training"][k] for k in ("games_per_iteration", "mcts_simulations")})

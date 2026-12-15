@@ -4,7 +4,7 @@ from itertools import count
 
 import torch
 
-from tools.arena_daoqi import DaoqiAnalysis
+from tools.arena_daoqi import DaoqiAnalysis, DaoqiOptions
 from ..board_spec import BoardSpec
 from ..provenance import capture_code_identity
 from ..selfplay_engine import SelfPlayEngineConfig, SharedMemorySpec, run_cooperative_selfplay
@@ -12,6 +12,14 @@ from ..state import PASS
 from ..torus9_adaptation import BoardSearchContract
 from ..torus9_monolith import profile_id_for, search_id_for
 from ..torus9_selfplay import Torus9SelfPlayAdapter, Torus9SelfPlayWorkerContext
+
+
+class NoisyCollectionOptions(DaoqiOptions):
+    """Use native Dirichlet exploration for every self-play search."""
+
+    def settings(self, log_dir):
+        return {**super().settings(log_dir), "rootNoiseEnabled": "true",
+                "rootDirichletNoiseWeight": 0.25, "rootDirichletNoiseTotalConcentration": 10.83}
 
 
 @dataclass(frozen=True)
@@ -54,11 +62,17 @@ class DaoqiAdapter(Torus9SelfPlayAdapter):
 
 
 def play_games(player, *, board_model, log_dir, referee, run_id, seed, ids, workers, device,
-               progress, simulations, checkpoint, offset):
+               progress, simulations, checkpoint, offset, root_noise):
     board = board_model.board
     if player.path != checkpoint or player.options.visits != simulations:
         raise ValueError("Daoqi collection source mismatch")
-    player = replace(player, options=replace(player.options, board_size=board.width))
+    if root_noise is not True:
+        raise ValueError("Daoqi self-play requires root_noise=true")
+    options = NoisyCollectionOptions.from_dict(player.options.to_dict())
+    player = replace(player, options=replace(options, board_size=board.width))
+    settings = player.options.settings(log_dir)
+    if settings.get("rootNoiseEnabled") != "true" or settings.get("rootDirichletNoiseWeight") != 0.25:
+        raise ValueError("Daoqi self-play noise settings drifted")
     analysis = DaoqiAnalysis(player, log_dir, komi=board.komi, targets=True)
     try:
         analysis.start()

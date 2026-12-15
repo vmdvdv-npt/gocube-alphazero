@@ -31,7 +31,8 @@ def test_workers_reject_before_reading(tmp_path):
 
 def test_arena_permit_bound_to_recorded_event(tmp_path):
     event = operator_event("ARENA_STARTED", topology="torus9", owner_type="evaluation",
-                           owner_id="x", action_id="x")
+                           owner_id="x", action_id="x", payload=dict(evaluation_id="x", candidate="a",
+                           reference="b", root_noise=False, temperature=0))
     def permit(name):
         return permits._child_execution_permit(action_type="arena", topology="torus9",
                                                run_id=name, code_identity="commit")
@@ -129,7 +130,7 @@ def test_dataset_notifications_and_resume(tmp_path, monkeypatch, broken, mixed):
             with pytest.raises(ValueError, match="fake failure"):
                 frozen_collection.collect(plan, resolver=resolver, resume=False)
             assert json.loads((root / "runtime/state.json").read_text())["state"] == "FAILED"
-            assert sorted(message.split(" —")[0] for message in messages) == ["ARENA FAILED"] * 2 + ["ARENA STARTED"] * 2
+            assert sorted(message.split(" —")[0] for message in messages) == ["SELF-PLAY FAILED"] * 2 + ["SELF-PLAY STARTED"] * 2
             return
         write = frozen_collection.atomic_write_json
         def interrupt(path, *args, **kwargs):
@@ -178,8 +179,9 @@ def test_dataset_notifications_and_resume(tmp_path, monkeypatch, broken, mixed):
                             reason="synthetic test", useful_result="none")
     assert sorted(calls) == ([2, 2, 4, 4] if mixed else [4, 8])
     assert len(messages) == 2 * count
-    assert sum("ARENA COMPLETED" in m for m in messages) == count
-    assert all("generate_only" in m and "W/L/D" not in m for m in messages)
+    assert sum("SELF-PLAY COMPLETED" in m for m in messages) == count
+    assert all("weights frozen" in m and "W/L/D" not in m and "ARENA" not in m
+               and "Dirichlet noise: 25%" in m and "16×16" in m for m in messages)
 
 
 def test_sequence_waits_then_selects_winners(tmp_path, monkeypatch, capsys):
@@ -303,3 +305,55 @@ def test_frozen_v5_selfplay(tmp_path, monkeypatch):
     shards = [torch.load(path, weights_only=True) for path in (tmp_path / "torus9/active/frozen/replay").glob("*.pt")]
     assert {s["metadata"]["batch_komi"]: len(s["games"]) for s in shards} == {1.5: 1, 2.5: 2, 5.5: 5}
     assert all(g["komi"] == s["metadata"]["batch_komi"] for s in shards for g in s["games"])
+
+
+@pytest.mark.parametrize("phase", ["STARTED", "COMPLETED", "FAILED"])
+def test_notifications_require_evidence_of_game_mode(phase):
+    from gocube_golden.notifications import OperatorEvent, format_event
+    fields = dict(topology="torus16", owner_id="job", action_id="batch")
+    noisy = dict(model="Daoqi", root_noise=True, dirichlet_epsilon=0.25)
+    match = dict(evaluation_id="match", candidate="A", reference="B", root_noise=False, temperature=0)
+    for invalid in (match, {**noisy, "root_noise": False}, {**noisy, "dirichlet_epsilon": 0}):
+        with pytest.raises(ValueError, match="Self-play"):
+            operator_event("SELF_PLAY_" + phase, owner_type="lineage", payload=invalid, **fields)
+    for invalid in (noisy, {**match, "root_noise": True}, {**match, "temperature": 1},
+                    {**match, "generate_only": True}, {**match, "reference": None}):
+        with pytest.raises(ValueError, match="Arena"):
+            operator_event("ARENA_" + phase, owner_type="evaluation", payload=invalid, **fields)
+    event = operator_event("SELF_PLAY_" + phase, owner_type="lineage", payload=noisy, **fields)
+    assert format_event(OperatorEvent.from_dict(event.to_dict())).startswith("SELF-PLAY " + phase)
+    old = {**event.to_dict(), "event_type": "ARENA_" + phase,
+           "payload": {"profile": "generate_only / frozen self-play"}}
+    assert format_event(OperatorEvent.from_dict(old)).startswith("DATA COLLECTION " + phase)
+
+
+@pytest.mark.parametrize("override", [{"noise": True}, {"search": {"temperature": 1}},
+                                       {"root_noise": True}, {"deterministic_tie_break": False}])
+def test_arena_rejects_exploration_before_start(tmp_path, override):
+    from dataclasses import replace
+    from test_orchestrator_v2_arena_runner import _request
+    from gocube_golden.orchestrator_v2.arena_runner import ArenaRunner
+    with pytest.raises(ValueError, match="exploration"):
+        ArenaRunner(engine=lambda **kwargs: pytest.fail()).run(
+            replace(_request(tmp_path), scientific_contract=override))
+
+
+def test_generate_only_cannot_use_match_receipt():
+    event = operator_event("ARENA_STARTED", topology="torus9", owner_type="evaluation",
+                           owner_id="job", action_id="job", payload=dict(evaluation_id="job",
+                           candidate="a", reference="b", root_noise=False, temperature=0))
+    with operator_entry(), permits._production_authority(
+            mode="generate-only", topology="torus9", run_id="job", code_identity="commit"):
+        with pytest.raises(RuntimeError, match="correct mode"), permits.announced_arena(NullEventSink(), event):
+            pytest.fail()
+
+
+@pytest.mark.parametrize("settings", [{"root_noise": False}, {"dirichlet_epsilon": 0},
+                                      {"external_player": {"engine": "daoqi"}}])
+def test_reject_unverified_collection_before_lineage_creation(settings, tmp_path):
+    with operator_entry(), permits._production_authority(
+            mode="generate-only", topology="torus9", run_id="job", code_identity="commit"):
+        with pytest.raises(ValueError, match="root_noise"):
+            frozen_collection.collect({"run_id": "job", "self_play": settings},
+                                      resolver=SimpleNamespace(runs_root=tmp_path), resume=False)
+    assert not list(tmp_path.iterdir())

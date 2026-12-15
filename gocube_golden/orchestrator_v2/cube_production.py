@@ -65,16 +65,17 @@ def _selfplay_plan(resolved: ResolvedGenerationInput) -> CubeSelfPlayPlan:
     temperature = _required(raw, ("temperature_plies",), "Cube temperature plies")
     if not isinstance(temperature, (list, tuple)) or len(temperature) != 2:
         raise ValueError("Cube temperature_plies must contain exactly two plies")
+    epsilon = float(_required(raw, ("dirichlet_epsilon", "epsilon"), "Cube Dirichlet epsilon"))
+    if raw.get("root_noise") is not True or not 0 < epsilon <= 1:
+        raise ValueError("Cube self-play requires positive Dirichlet noise")
     search = CubeSelfPlaySearchContract(
         simulations=int(
             _required(raw, ("mcts_simulations", "simulations"), "Cube self-play simulations")
         ),
         cpuct=float(_required(raw, ("cpuct",), "Cube self-play cpuct")),
         fpu=float(_required(raw, ("fpu",), "Cube self-play fpu")),
-        root_noise=bool(_required(raw, ("root_noise",), "Cube self-play root_noise")),
-        dirichlet_epsilon=float(
-            _required(raw, ("dirichlet_epsilon", "epsilon"), "Cube Dirichlet epsilon")
-        ),
+        root_noise=True,
+        dirichlet_epsilon=epsilon,
         dirichlet_alpha=float(
             _required(raw, ("dirichlet_alpha", "alpha"), "Cube Dirichlet alpha")
         ),

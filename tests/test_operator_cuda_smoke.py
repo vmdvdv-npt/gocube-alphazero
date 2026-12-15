@@ -152,7 +152,7 @@ def _run_smoke(tmp_path, params, runs, *, collection, arena=False, size=9):
                     assert game["ownership"].shape[1] == size * size
                     assert shard["metadata"]["external_player"]["weights"]["sha256"] == game["actor_hash"]
                 assert not list((owner / "checkpoints").glob("*"))
-                assert len([m for m in messages if "ARENA STARTED" in m]) == 2
+                assert len([m for m in messages if "SELF-PLAY STARTED" in m]) == 2
                 return
             report = json.loads((owner / "report.json").read_text())
             assert report["optimizer_steps"] == 4

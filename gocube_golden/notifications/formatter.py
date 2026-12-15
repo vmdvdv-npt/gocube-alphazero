@@ -34,6 +34,29 @@ def _ref(value: object) -> str | None:
     return _value(value)
 
 
+def _format_selfplay(event: OperatorEvent) -> str:
+    data = event.payload
+    phase = event.event_type.rsplit("_", 1)[1]
+    lines = [f"SELF-PLAY {phase} — GoCube AlphaZero", ""]
+    _line(lines, "Model", data["model"])
+    _line(lines, "Board", event.topology if "board_size" not in data else
+          f"{data['board_size']}×{data['board_size']}")
+    _line(lines, "Games", data.get("games"))
+    _line(lines, "Komi", data.get("komi"))
+    _line(lines, "MCTS", data.get("simulations"))
+    _line(lines, "PCR cheap", data.get("cheap_simulations"))
+    _line(lines, "Dirichlet noise", f"{data['dirichlet_epsilon']:.0%}")
+    if "temperature_until_ply" in data:
+        lines.append(f"Temperature 1 for the first {data['temperature_until_ply']} moves, then 0")
+    if data.get("generate_only"):
+        lines.append("Training data collection · weights frozen")
+    for label, key in (("Valid games", "valid_games"), ("Positions", "positions"),
+                       ("Replay", "replay"), ("Error", "error_code")):
+        _line(lines, label, data.get(key))
+    _line(lines, "Action", event.action_id)
+    return "\n".join(lines)
+
+
 def _format_arena(event: OperatorEvent) -> str:
     payload = event.payload
     title = "🟢 ARENA COMPLETED" if event.event_type == "ARENA_COMPLETED" else event.event_type.replace("_", " ")
@@ -52,6 +75,8 @@ def _format_arena(event: OperatorEvent) -> str:
     _line(lines, "Candidate lineage", payload.get("candidate_lineage"))
     _line(lines, "Reference lineage", payload.get("reference_lineage"))
     _line(lines, "Profile", payload.get("profile"))
+    if payload.get("root_noise") is False and payload.get("temperature") == 0:
+        lines.append("Root noise OFF · Temperature 0")
     _line(lines, "MCTS sims", payload.get("simulations"))
     _line(lines, "Daoqi visits", payload.get("reference_visits"))
     _line(lines, "Daoqi precision", payload.get("reference_precision"))
@@ -112,8 +137,16 @@ def format_event(event: OperatorEvent, *, max_chars: int = DEFAULT_MESSAGE_BUDGE
         _line(lines, 'Rationale', payload['rationale'])
         _line(lines, 'Report', payload['report_ref'])
         text = '\n'.join(lines)
+    elif event.event_type.startswith("SELF_PLAY_"):
+        event.validate_game_mode()
+        text = _format_selfplay(event)
     elif event.event_type in {"ARENA_STARTED", "ARENA_COMPLETED", "ARENA_FAILED"}:
-        text = _format_arena(event)
+        # Old frozen collection events lack evidence of noise. Keep their IDs and
+        # delivery records, but never display them as matches or promise noise.
+        if event.payload.get("profile") == "generate_only / frozen self-play":
+            text = f"DATA COLLECTION {event.event_type.split('_')[-1]} — {event.action_id}"
+        else:
+            text = _format_arena(event)
     elif event.event_type in {"RUN_STOPPED", "RUN_COMPLETED"}:
         lines = ["🛑 ALL STOPPED — GoCube AlphaZero", ""]
         _line(lines, "Reason", event.payload.get("reason") or event.payload.get("legacy_message") or event.event_type.replace("_", " ").lower())
