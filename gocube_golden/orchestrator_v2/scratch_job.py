@@ -75,7 +75,7 @@ def normalize(raw):
     cfg = _object(raw["offline_scratch"], {
         "continue_sha256", "architecture_id", "blocks", "hidden", "initialization_seed", "initial_checkpoint", "training_seed",
         "dataset", "split", "batch_size", "adam", "schedule", "sampling", "gradient_clip",
-        "max_steps", "max_passes", "validate_every", "save_every", "arena",
+        "max_steps", "max_passes", "validate_every", "save_every", "arena", "parameter_mode",
     }, "offline_scratch")
     if cfg.get("architecture_id", SCRATCH_ARCHITECTURE_ID) not in SCRATCH_ARCHITECTURE_IDS:
         raise ValueError("Unsupported offline_scratch.architecture_id")
@@ -84,6 +84,10 @@ def normalize(raw):
     for key in ("initialization_seed", "training_seed"):
         if _integer(cfg.get(key), key, 0) >= 2**63:
             raise ValueError("seed exceeds signed 64-bit range")
+    if "parameter_mode" in cfg and (
+            cfg["parameter_mode"] != "komi_only" or "initial_checkpoint" not in cfg
+            or "replay_sources" not in raw or cfg.get("architecture_id") != MLV_ARCHITECTURE_ID):
+        raise ValueError("offline parameter_mode requires komi_only, V5, initial_checkpoint and replay_sources")
     if "initial_checkpoint" in cfg:
         _selector(cfg["initial_checkpoint"], "initial_checkpoint")
     if cfg.setdefault("sampling", "uniform") != "uniform":
@@ -265,11 +269,16 @@ def compile_scratch(job, resolver):
                 "sources": [source_record(resolver, owner, g) for g, owner in selected]}
     if "initial_checkpoint" in cfg:
         node = resolve_checkpoint(cfg["initial_checkpoint"], resolver=resolver)
-        if node.generation != 0 or not node.node.genesis or node.checkpoint_id != "S0":
+        adapting = cfg.get("parameter_mode") == "komi_only"
+        if adapting:
+            if node.effective_config.config.extensions.get("training_driver") != "offline_scratch":
+                raise ValueError("komi_only requires trained offline V5 weights")
+        elif node.generation != 0 or not node.node.genesis or node.checkpoint_id != "S0":
             raise ValueError("only a registered scratch initialization S0 may be reused")
         meta = json.loads(node.path.with_suffix(".metadata.json").read_text())
         if (meta["architecture_id"] != cfg.get("architecture_id", SCRATCH_ARCHITECTURE_ID)
-                or meta["optimizer_step"] != 0
+                or (meta["optimizer_step"] <= 0 if adapting else meta["optimizer_step"] != 0)
+                or node.checkpoint_id != f"S{meta['optimizer_step']}"
                 or meta["artifact_sha256"] != node.ref.sha256):
             raise ValueError("invalid scratch initialization metadata")
         for key in ("hidden", "blocks"):

@@ -720,3 +720,33 @@ def test_offline_sources_resume_and_stream(tmp_path, monkeypatch):
     raw["replay_sources"]["online"] = 1
     with pytest.raises(ValueError, match="online=0"):
         operator_job.parse_job(raw)
+
+
+def test_offline_komi_only_from_trained_v5(tmp_path):
+    torch.set_num_threads(1)
+    raw = mixed_fixture(tmp_path)
+    resolver = ArtifactResolver(tmp_path)
+    sink = RecordingEventSink()
+    original, _ = cpu(compiled(raw, resolver), resolver, sink)
+    raw["run_id"] = "adapt"
+    cfg = raw["offline_scratch"]
+    cfg["parameter_mode"] = "komi_only"
+    with pytest.raises(ValueError, match="initial_checkpoint"):
+        compiled(raw, resolver)
+    cfg["initial_checkpoint"] = "smoke/S0"
+    with pytest.raises(ValueError, match="initialization metadata"):
+        compiled(raw, resolver)
+    cfg["initial_checkpoint"] = "smoke/S4"
+    plan = compiled(raw, resolver)
+    decisions = iter([None, "PAUSED"])
+    _, paused = cpu(plan, resolver, sink, lambda: next(decisions))
+    assert paused["step"] == 1
+    root, result = cpu(plan, resolver, sink)
+    assert result["trainable_parameters"] == 12 and result["initial_validation"]["total"] > 0
+    before = torch.load(original / "checkpoints/S4.pt", weights_only=True)
+    after = torch.load(root / "checkpoints/S4.pt", weights_only=True)
+    assert {k for k, v in before["model_state_dict"].items()
+            if not torch.equal(v, after["model_state_dict"][k])} == {"komi_input.weight"}
+    adam = after["optimizer_state_dict"]
+    for group in adam["param_groups"]:
+        assert adam["state"][group["params"][0]]["step"] == (4 if group["name"] == "komi_input.weight" else 0)
