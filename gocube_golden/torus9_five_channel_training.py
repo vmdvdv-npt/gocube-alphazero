@@ -683,6 +683,7 @@ def inference_settings(execution, *, workers):
                 inference_batch_wait_ms=execution.get("inference_batch_wait_ms", 1.0),
                 prefetch_batches=execution.get("prefetch_batches", False),
                 prefetch_h2d=execution.get("prefetch_h2d", False),
+                overlap_delivery=execution.get("overlap_delivery", False),
                 inference_device_timing=execution.get("inference_device_timing", False),
                 cuda_graphs=execution.get("cuda_graphs"))
 

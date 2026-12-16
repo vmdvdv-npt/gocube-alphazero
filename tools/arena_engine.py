@@ -1614,20 +1614,22 @@ def run_arena(
         _terminate(processes)
         raise
     finally:
-        if preparation is not None:
-            preparation.close()
-        delivery_pool.shutdown(wait=True)
-        start_event.set()
-        if ingress is not None:
-            ingress.stop()
-        if analysis is not None:
-            analysis.close()
-        if hardware_sampler is not None:
-            hardware_sampler.stop()
-            hardware_summary = hardware_sampler.summary()
-        if process_tree_sampler is not None:
-            process_tree_sampler.stop()
-            process_tree_summary = process_tree_sampler.summary()
+        try:
+            if preparation is not None:
+                preparation.close()
+        finally:
+            delivery_pool.shutdown(wait=True)
+            start_event.set()
+            if ingress is not None:
+                ingress.stop()
+            if analysis is not None:
+                analysis.close()
+            if hardware_sampler is not None:
+                hardware_sampler.stop()
+                hardware_summary = hardware_sampler.summary()
+            if process_tree_sampler is not None:
+                process_tree_sampler.stop()
+                process_tree_summary = process_tree_sampler.summary()
 
     for process in processes:
         process.join(timeout=15.0)

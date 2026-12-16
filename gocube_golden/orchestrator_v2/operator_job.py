@@ -45,7 +45,7 @@ TRAINING_DEFAULTS = {
 }
 ARENA_DEFAULTS = {"every_iterations": 5, "games": 192, "mcts_simulations": 128}
 EXECUTION_DEFAULTS = {"device": "cuda", "workers": 16}
-SELFPLAY_EXECUTION_OPTIONS = {"prefetch_batches", "prefetch_h2d", "cuda_graphs", "inference_device_timing", "continuous_selfplay_queue",
+SELFPLAY_EXECUTION_OPTIONS = {"prefetch_batches", "prefetch_h2d", "overlap_delivery", "cuda_graphs", "inference_device_timing", "continuous_selfplay_queue",
                               "active_games_per_worker", "total_active_contexts",
                               "inference_batch_cap", "inference_batch_wait_ms"}
 ARENA_RUN_MASTER_SEED = 2026092902

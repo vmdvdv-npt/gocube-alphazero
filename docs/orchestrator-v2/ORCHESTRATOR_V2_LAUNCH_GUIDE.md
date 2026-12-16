@@ -1590,7 +1590,7 @@ Policy Surprise weight. This provenance does not change either sampler or Adam.
 маркера ломают contract test и блокируют новый запуск. Старые job продолжают
 исполняться на своём прежнем commit; новую инструкцию читайте вместе с этим pin.
 
-<!-- reviewed-interface-sha256: 5630f2d6fd175d65883f4f0ecb594719fd9329ca3ff3bf535b1e5bf7c084ad31 -->
+<!-- reviewed-interface-sha256: a5bd209434ea32b6c665dda399fe87d2187e444a67601f5f2b14968d2d3e37fd -->
 
 ## Архивный режим replay_budget
 
@@ -1784,6 +1784,9 @@ S2688 против S1536, 192 активные партии, MCTS 64, 5.5 Golden
 - `prefetch_h2d: true` (требует prefetch_batches): опционально начать
   H2D с закреплённой памятью на отдельном stream. Compute lane ждёт
   именно event этого входа. Этот режим не включён по умолчанию.
+- `overlap_delivery: true` (только self-play): один ограниченный
+  CPU-worker доставляет результаты готового батча одновременно со
+  следующим GPU-forward. В Arena такая доставка уже часть базового режима.
 - `cuda_graphs: true`: точные формы 64 и 96; `false`: обычный forward.
   Без явного выбора self-play сохраняет профиль графов исторической
   конфигурации. Хосты и одинаковые входы не дополняются фиктивными rows.

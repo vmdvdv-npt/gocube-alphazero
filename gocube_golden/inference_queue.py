@@ -216,7 +216,7 @@ class BatchPrefetch:
 
 def validate_execution_resources(execution):
     """Resource limits independent of routing, observation shape and game rules."""
-    for key in ("prefetch_batches", "prefetch_h2d", "cuda_graphs", "inference_device_timing", "continuous_selfplay_queue"):
+    for key in ("prefetch_batches", "prefetch_h2d", "overlap_delivery", "cuda_graphs", "inference_device_timing", "continuous_selfplay_queue"):
         if key in execution and type(execution[key]) is not bool:
             raise ValueError(f"execution.{key} must be boolean")
     for key, limit in (("active_games_per_worker", 1024), ("total_active_contexts", 1024),

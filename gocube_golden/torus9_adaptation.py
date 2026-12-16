@@ -217,7 +217,7 @@ def selfplay(model, *, checkpoint, run_id, ids, seed, device='cuda', workers=16,
              active_games_per_worker=4, total_active_contexts=None, inference_batch_cap=64,
              on_record=None, drain_requested=None, inference_batch_wait_ms=1.0,
              prefetch_batches=False, inference_device_timing=False, cuda_graphs=None,
-             committed_game_ids=(), retain_records=True, prefetch_h2d=False):
+             committed_game_ids=(), retain_records=True, prefetch_h2d=False, overlap_delivery=False):
     from gocube_golden.orchestrator_v2.execution_permit import require_engine_execution
     require_engine_execution('gocube_golden/torus9_adaptation.py:selfplay', action='selfplay',
                              topology=getattr(model, 'board', TORUS9).name)
@@ -287,7 +287,7 @@ def selfplay(model, *, checkpoint, run_id, ids, seed, device='cuda', workers=16,
             [key for key in ids if key not in completed] if completed else ids, adapter=adapter,
             engine_config=SelfPlayEngineConfig(workers=workers, inference_batch_cap=inference_batch_cap,
                 inference_batch_wait_ms=inference_batch_wait_ms, device=device, process_start_method='spawn',
-                prefetch_batches=prefetch_batches, prefetch_h2d=prefetch_h2d,
+                prefetch_batches=prefetch_batches, prefetch_h2d=prefetch_h2d, overlap_delivery=overlap_delivery,
                 lanes_per_worker=1, active_games_per_worker=active_games_per_worker),
             active_games_per_worker=active_games_per_worker,
             progress_callback=(lambda done, total: progress(previous + done, previous + total)) if previous and progress else progress,

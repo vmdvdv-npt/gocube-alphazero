@@ -68,10 +68,16 @@ unshare --keep-caps --map-current-user --mount bash -euo pipefail -c '
     python=$1 job=$2 out=$3 mode=$4
     shift 4
     while (( $# )); do
+        # Also protect the original spelling of this path inside the private
+        # namespace. Nothing remounts the production host filesystem.
+        mount --bind "$1" "$1"
+        mount -o remount,bind,ro "$1"
         mount --bind "$1" "$2"
         mount -o remount,bind,ro "$2"
-        opts=$(findmnt -n -o VFS-OPTIONS --mountpoint "$2")
-        [[ ",$opts," == *,ro,* ]] || exit 3
+        for readonly_path in "$1" "$2"; do
+            opts=$(findmnt -n -o VFS-OPTIONS --mountpoint "$readonly_path")
+            [[ ",$opts," == *,ro,* ]] || exit 3
+        done
         [[ "$(stat -c "%d:%i:%u:%g" "$1")" == "$(stat -c "%d:%i:%u:%g" "$2")" ]] || exit 3
         shift 2
     done

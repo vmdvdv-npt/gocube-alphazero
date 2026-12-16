@@ -293,6 +293,7 @@ def test_cube_four_games_use_four_real_lanes_and_central_batching(
             games_per_worker=4,
             inference_batch_rows=4,
             inference_batch_wait_ms=10.0,
+            prefetch_batches=workers == 2,
             device="cpu",
             strict_production=False,
             early_gate_enabled=False,

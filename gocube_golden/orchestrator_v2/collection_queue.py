@@ -224,6 +224,7 @@ def run_queue(plan, generation, mix, original, actor, source, provenance, output
                     inference_batch_wait_ms=plan["execution"].get("inference_batch_wait_ms", 1.0),
                     prefetch_batches=plan["execution"].get("prefetch_batches", False),
                     prefetch_h2d=plan["execution"].get("prefetch_h2d", False),
+                    overlap_delivery=plan["execution"].get("overlap_delivery", False),
                     inference_device_timing=plan["execution"].get("inference_device_timing", False),
                     cuda_graphs=plan["execution"].get("cuda_graphs"),
                     on_record=completed, drain_requested=requested, retain_records=False)
