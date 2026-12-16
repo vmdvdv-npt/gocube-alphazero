@@ -615,7 +615,8 @@ def board_mix(config, generation=None):
     mix = BoardMix.parse(config.self_play["board_mix"], config.self_play["games_per_iteration"],
                          config.training["optimizer_steps_per_iteration"], referee=referee,
                          komi_mix=config.self_play.get("komi_mix"), mcts_mix=config.self_play.get("mcts_mix"),
-                         komi_schedule=config.self_play.get("komi_schedule"), completed=completed)
+                         komi_schedule=config.self_play.get("komi_schedule"), completed=completed,
+                         komi_round=config.self_play.get("komi_round", False))
     if mix.komi_mix and (config.compatibility.get("architecture_id") != MLV_ARCHITECTURE_ID
                          or referee is None or (not mix.scheduled and config.execution["workers"] < len(mix.komi_mix))):
         if mix.scheduled:
@@ -661,6 +662,15 @@ def evaluate_boards(trainer, games, mix):
     total = sum(mix.updates.values())
     return {metric: sum(row[metric] * mix.updates[k] for k, row in rows.items()) / total
             for metric in next(iter(rows.values()))}, rows
+
+
+def selfplay_capacity(compatibility, play, execution):
+    """Capacity for newly compiled jobs. Older configs retain their recorded limit."""
+    if (compatibility.get("architecture_id") == MLV_ARCHITECTURE_ID
+            and execution.get("workers") == 16 and execution.get("device") == "cuda"
+            and set(play.get("board_mix", {"9": 1})) == {"9"} and not play.get("komi_mix")):
+        return 8
+    return 4
 
 
 def validate_config(config):
@@ -759,7 +769,10 @@ def validate_config(config):
     search = {'cpuct': 1.25, 'fpu': 0., 'dirichlet_alpha': .11,
               'dirichlet_epsilon': .25, 'watchdog': 500, 'root_noise': True,
               'resign': False, 'temperature_until_ply': 8, 'temperature_after': 0.}
-    execution = {'active_games_per_worker': 4, 'inference_batch_cap': 64,
+    slots = config.execution.get("active_games_per_worker", 4)
+    if type(slots) is not int or slots not in (4, selfplay_capacity(config.compatibility, config.self_play, config.execution)):
+        raise ValueError("Unsupported 5CH search/execution override")
+    execution = {'inference_batch_cap': 64,
                  'inference_batch_wait_ms': 1.}
     for values, expected_values in ((config.self_play, search), (config.execution, execution)):
         if any(values.get(k, v) != v for k, v in expected_values.items()):
@@ -1021,9 +1034,9 @@ def run_generation(resolved):
             raise ValueError('Missing historical validation buckets')
     new_validation = not validation_buckets
     if scheduled:
-        active_key, = mix.games
-        new_validation = not any(mix.shard_key(shard) == active_key
-                                 for bucket in validation_buckets for shard in bucket["shards"])
+        seen_validation_keys = {mix.shard_key(shard) for bucket in validation_buckets for shard in bucket["shards"]}
+        missing_validation_keys = set(mix.games) - seen_validation_keys
+        new_validation = bool(missing_validation_keys)
     if new_validation and (offline is not None or cfg.self_play['games_per_iteration'] < 2):
         raise ValueError('A new validation split requires at least two fresh self-play games')
     validation = None if new_validation else load_replay(validation_buckets, split='validation', contract=contract, board=board, mix=mix)
@@ -1088,20 +1101,22 @@ def run_generation(resolved):
                 result = generate_shard(selfplay, trainer.model, actor, play=cfg.self_play,
                     checkpoint=parent.path, run_id=root.name, generation=generation, number=number,
                     seed=int(cfg.execution['selfplay_master_seed']), device=device, workers=workers,
+                    active_games_per_worker=cfg.execution.get("active_games_per_worker", 4),
                     pause_signal=pause_signal, snapshot_factory=shard_snapshot, recovering=recovering,
                     offset=offset, referee_options=referee_options, budget=expected.get("mcts_simulations"),
                     progress=lambda d,n: mark('selfplay',offset+d,games_count))
                 return publish_selfplay_shard(
                     path, result, actor, cfg, caps, expected=expected, generation=generation,
                     offset=offset, number=number, games_count=games_count, mark=mark,
-                    heldout_ids=heldout_ids, new_validation=new_validation and first)
+                    heldout_ids=heldout_ids, new_validation=(new_validation and first and
+                        (not scheduled or f"{play_board.width}@{play_board.komi}" in missing_validation_keys)))
 
             for wave in waves:
                 # Build shared parameter views serially before starting inference.
                 actors = {item[2]: trainer.board_model(item[2]) for item in wave}
                 results = run_wave(play_shard, wave, int(cfg.execution['workers']))
                 for (_, _, _, first), (shard, telemetry) in zip(wave, results):
-                    if first:
+                    if first and (not scheduled or mix.shard_key(shard) in missing_validation_keys):
                         validation_shards.append(len(fresh_shards))
                     fresh_shards.append(shard)
                     if caps:
@@ -1346,8 +1361,13 @@ def run_generation(resolved):
                    'validation':result_validation,'checkpoint_reload_verified':True}
         summary.update(performance, offline_replay=offline is not None)
         if scheduled:
-            summary["current_komi"] = mix.board(active_key).komi
-            summary["fresh"] = fresh_stats[active_key]
+            if mix.komi_round:
+                summary["komi_round"] = [mix.board(k).komi for k in mix.games]
+                summary["fresh_by_komi"] = fresh_stats
+            else:
+                active_key, = mix.games
+                summary["current_komi"] = mix.board(active_key).komi
+                summary["fresh"] = fresh_stats[active_key]
             summary["positions_by_komi"] = komi_position_counts(games, metrics, mix.komi_mix)
             summary["validation_by_komi"] = {str(mix.board(k).komi): v for k, v in validation_boards.items()}
         elif mix:

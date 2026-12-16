@@ -87,6 +87,14 @@ checkpoint сохраняется до запуска следующего ма�
 свои бюджеты, время и seed. Проверьте через `job FILE --check`.
 
 ### Общая генерация self-play для V5
+Для новых онлайн-заданий V5 только на Torus9 при 16 процессах CUDA без
+параллельного `komi_mix` оператор задаёт `active_games_per_worker` равным 8.
+В режиме `komi_round` каждый процесс ведёт до 8 партий текущего коми.
+Итого доступны до 128 одновременных партий при лимите 64 позиции на батч.
+Проверьте поле в `effective_config.execution` через `job --check`.
+Размер поколения, бюджет поиска и параметры Arena не меняются.
+При возобновлении действует записанная конфигурация.
+
 Для Torus9 V5 на CUDA при 16 процессах, ширине до 128 и глубине до 16 блоков
 диспетчер self-play автоматически использует CUDA Graphs. Он сохраняет граф
 после 32 запросов одного размера, кратного четырём, до 64 позиций включительно.
@@ -194,6 +202,19 @@ Arena действует скалярное `self_play.komi` либо коми �
 показывает число train-позиций до лимита (`available`), после лимита
 (`after_cap`) и фактическое число выборок с повторами (`sampled`).
 В `training/iter-NN.json` каждый шаг содержит `sampled_by_komi`.
+
+### Sequential komi round (V5 Torus9)
+
+Set `self_play.komi_round: true` together with an equal-weight
+`self_play.komi_schedule`. The number of games per iteration must be divisible
+by the number of komi (at least two games per komi). For example, with 384 games,
+three komi and 64 updates, the runner plays three sequential cohorts of 128
+games in increasing komi order, all from the same checkpoint. It then performs
+64 optimizer steps on the shared rolling replay, mixing each position using
+its actual komi. Replay and periodic arenas count complete rounds as iterations.
+The check preview lists the sequence for each round; status shows the sequence
+and committed games per komi. Previously committed compatible online replay is
+retained when starting a child lineage from the old schedule.
 
 ### Адаптация коми и фиксированные бюджеты по партиям
 
@@ -1532,7 +1553,7 @@ Policy Surprise weight. This provenance does not change either sampler or Adam.
 маркера ломают contract test и блокируют новый запуск. Старые job продолжают
 исполняться на своём прежнем commit; новую инструкцию читайте вместе с этим pin.
 
-<!-- reviewed-interface-sha256: 3bb1262de34bbd2f44e82d719f6cdc80de5632b272205bcd197bbc60c117b181 -->
+<!-- reviewed-interface-sha256: fd2a3f5ceeb4f11ce7761f7f2f56ee13b82bb9f71f7c9e0c295262878f4e29fd -->
 
 ## Архивный режим replay_budget
 

@@ -38,3 +38,31 @@ def test_graph_matches_eager_across_shapes_and_repeated_inputs(komi):
             for head in ("policy", "wdl"):
                 torch.testing.assert_close(getattr(actual, head), getattr(expected, head), rtol=0, atol=0)
         assert set(cached._forward_policy_wdl_logits.graphs) == {32, 64}
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
+def test_eight_slot_adapter_uses_cuda_graphs(tmp_path):
+    from unittest.mock import patch
+    from gocube_golden import golden2, torus9_adaptation
+    from gocube_golden._selfplay_graph import _GraphForward
+    from gocube_golden.selfplay_engine import CooperativeSelfPlayResult
+
+    model = MultiValueGraphNet(hidden=16, blocks=2, board=replace(TORUS9, komi=4.5))
+    checkpoint = tmp_path / "synthetic.pt"
+    torch.save(model.state_dict(), checkpoint)
+    with patch.object(torus9_adaptation, "run_cooperative_selfplay",
+                      return_value=CooperativeSelfPlayResult((), {})) as engine:
+        torus9_adaptation.selfplay(
+            model, checkpoint=checkpoint, run_id="engine-regression", seed=7,
+            ids=[f"game-{i:03d}" for i in range(128)], device="cuda", workers=16,
+            active_games_per_worker=8, referee=golden2.referee_contract(4.5))
+    call = engine.call_args.kwargs
+    config = call["engine_config"]
+    assert config.workers == 16 and config.inference_batch_cap == 64
+    assert config.active_games_per_worker == call["active_games_per_worker"] == 8
+    owner = call["adapter"].owner
+    assert isinstance(owner._forward_policy_wdl_logits, _GraphForward)
+    batch = torch.randn(64, *model.board.observation_shape)
+    for _ in range(32):
+        owner.evaluate_shared_batch(batch)
+    assert 64 in owner._forward_policy_wdl_logits.graphs

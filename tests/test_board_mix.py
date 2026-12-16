@@ -427,9 +427,10 @@ def test_weighted_replay_generation(tmp_path, monkeypatch):
     history, _ = job["replay_sources"]["datasets"]
     history["shards"] = [dict(path=shard.name, sha256=file_sha256(shard))]
     job["replay_sources"]["datasets"] = [history]
+    job["execution"] = {"workers": 1}
     plan = operator_job.compile_job(job, runs_root=tmp_path)
     cfg = plan["workflow"]["steps"][0]["config"]["effective_config"]
-    cfg["execution"].update(device="cpu", workers=1)
+    cfg["execution"].update(device="cpu")
     root, config = ProductionLineage(tmp_path).prepare(
         topology="torus9", lineage_id="single", parent=parent, effective_config=EffectiveConfig.from_dict(cfg),
         experiment_id="test", arm_id="single")
@@ -569,7 +570,8 @@ def test_schedule_conflicts(extra):
 
 
 @pytest.mark.parametrize("window", [1, 2])
-def test_schedule_resume_and_uniform_replay(tmp_path, monkeypatch, window):
+@pytest.mark.parametrize("round_mode", [False, True])
+def test_schedule_resume_and_uniform_replay(tmp_path, monkeypatch, window, round_mode):
     from gocube_golden.orchestrator_v2.pause import GenerationPaused, PausePaths, RUNNING, SUSPEND
     from gocube_golden.torus9_five_channel_training import board_mix
     from gocube_golden.orchestrator_v2.production_entrypoint import launch_operator_job
@@ -589,11 +591,19 @@ def test_schedule_resume_and_uniform_replay(tmp_path, monkeypatch, window):
     job["training"].update(games_per_iteration=3, updates_per_iteration=3, batch_size=8,
                            mcts_simulations=1, replay_generations=window)
     job["self_play"]["komi_schedule"]["5.5"] = 1
+    if round_mode:
+        job["self_play"]["komi_schedule"] = {"4.5": 1, "5.5": 1, "6.5": 1}
+        job["self_play"]["komi_round"] = True
+        job["training"]["games_per_iteration"] = 9
+    full = launch_operator_job(job, runs_root=tmp_path, check_only=True)
+    execution = full["resolved"]["workflow"]["steps"][0]["config"]["effective_config"]["execution"]
+    assert execution["workers"] == 16 and execution["active_games_per_worker"] == 8
+    assert execution["inference_batch_cap"] == 64
     job["execution"]["workers"] = 1
     check = launch_operator_job(job, runs_root=tmp_path, check_only=True)
     assert check["state"] == "VALIDATED"
     plan = check["resolved"]
-    assert next(iter(plan["komi_schedule_preview"].values())) == [1.5, 5.5] * 6
+    assert next(iter(plan["komi_schedule_preview"].values())) == ([[4.5, 5.5, 6.5]] * 12 if round_mode else [1.5, 5.5] * 6)
     cfg = plan["workflow"]["steps"][0]["config"]["effective_config"]
     assert cfg["arena"]["komi"] == 1.5
     cfg["execution"].update(device="cpu")
@@ -605,6 +615,7 @@ def test_schedule_resume_and_uniform_replay(tmp_path, monkeypatch, window):
     for generation, komi in enumerate((1.5, 5.5), 1):
         request = ResolvedGenerationInput(parent, generation, resolved, OutputLineage("torus9", root.name, root))
         runner = GenerationRunner(production_path_for("torus9"))
+        round_parent = parent.ref.to_dict()
         if generation == 2:
             original = OrdinaryTrainer.step
 
@@ -619,22 +630,36 @@ def test_schedule_resume_and_uniform_replay(tmp_path, monkeypatch, window):
                 runner.run(request)
             assert paused.value.progress["updates"] == 1
             identities = {p: p.stat().st_mtime_ns for p in (root / "replay").glob("*.identity.json")}
-            assert len(identities) == 2
+            assert len(identities) == (6 if round_mode else 2)
             signal.write_bytes(bytes([RUNNING]))
         with _test_authority():
             result = runner.run(request)
         parent = ArtifactResolver(tmp_path).checkpoint(result.checkpoint)
         raw = torch.load(parent.path, weights_only=True)
         assert raw["ordinary_update"] == generation * 3
-        shard, = raw["replay_buckets"][-1]["shards"]
-        assert shard["komi"] == komi and shard["games"] == 3
+        shards = raw["replay_buckets"][-1]["shards"]
+        expected_komi = [4.5, 5.5, 6.5] if round_mode else [komi]
+        assert [(shard["komi"], shard["games"]) for shard in shards] == [(k, 3) for k in expected_komi]
         mix = board_mix(resolved.config, generation)
         games = load_replay(raw["replay_buckets"], split="train", mix=mix)
-        assert len(games) == 2 * min(window, generation)
-        assert all(g["komi"] == komi for g in games[-2:])
-        assert all(g["score"].tolist() == pytest.approx([-komi/81.5, komi/81.5]) for g in games[-2:])
+        expected_train_games = 2 * min(window, generation)
+        if round_mode:
+            expected_train_games = 9 * min(window, generation) - (3 if generation <= window else 0)
+            manifests = [json.loads(p.read_text())["request"]
+                         for p in (root / "replay").glob(f"g{generation:04d}-*.identity.json")]
+            assert len(manifests) == 3
+            assert all(m["parent"] == round_parent for m in manifests)
+        assert len(games) == expected_train_games
+        assert all(g["komi"] == expected_komi[-1] for g in games[-2:])
+        last_komi = expected_komi[-1]
+        assert all(g["score"].tolist() == pytest.approx([-last_komi/81.5, last_komi/81.5]) for g in games[-2:])
         summary = json.loads((root / f"iter-{generation:02d}-summary.json").read_text())
-        assert summary["current_komi"] == komi
+        if round_mode:
+            assert summary["komi_round"] == expected_komi
+            assert list(summary["fresh_by_komi"]) == ["9@4.5", "9@5.5", "9@6.5"]
+            assert len(raw["validation_buckets"]) == 1
+        else:
+            assert summary["current_komi"] == komi
         stats = summary["positions_by_komi"]
         assert sum(row["sampled"] for row in stats.values()) == 24
         positions = [str(g["komi"]) for g in games for _ in g["score"]]
@@ -646,8 +671,9 @@ def test_schedule_resume_and_uniform_replay(tmp_path, monkeypatch, window):
         if generation == 2:
             assert all(p.stat().st_mtime_ns == stamp for p, stamp in identities.items())
             assert stats["5.5"]["sampled"] > 0
-            assert (stats["1.5"]["sampled"] > 0) == (window == 2)
-            assert len(raw["validation_buckets"]) == 2
+            if not round_mode:
+                assert (stats["1.5"]["sampled"] > 0) == (window == 2)
+                assert len(raw["validation_buckets"]) == 2
 
 def test_schedule_status_from_committed_generations():
     from gocube_golden.orchestrator_v2.operator_pause import _komi_status

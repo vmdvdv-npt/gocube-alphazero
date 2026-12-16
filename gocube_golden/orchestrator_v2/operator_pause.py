@@ -147,6 +147,10 @@ def _komi_status(job, lineage):
     active = lineage.get("active_generation")
     # Only committed generations contribute to totals. Partial shards may
     # be replayed from durable identities on the next execution attempt.
+    if job["self_play"].get("komi_round"):
+        count = job["training"]["games_per_iteration"] // len(weights)
+        return {"komi_round": sorted(map(float, weights)),
+                "games_by_komi": {key: done * count for key in weights}}
     key, counts = scheduled_komi(weights, done)
     playing = active is not None and active > origin + done
     following = scheduled_komi(weights, done + 1)[0] if playing else key

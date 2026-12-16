@@ -27,7 +27,7 @@ from ..torus9_m137_5ch import (
 )
 from ..board_spec import TORUS9, TORUS9_RULES
 from ..torus9_rules import MODES, contract as rule_contract
-from ..torus9_five_channel_training import SCHEMA as DRIVER, PARAMETER_MODES, trainable, validate_config
+from ..torus9_five_channel_training import SCHEMA as DRIVER, PARAMETER_MODES, selfplay_capacity, trainable, validate_config
 from .game_policy import require_current_referee, require_mcts
 from .board_mix import BOARDS, BoardMix, collection_topology, scheduled_komi
 from .continuous_training import ContinuousTrainingConfig
@@ -348,11 +348,12 @@ def new_parameters(value, runs_root):
                         **{k: arena[k] for k in ("tree_reuse", "board_size", "compare_to_parent", "master_seed", "execution") if k in arena},
                         **raw.get("arena", {})}
         raw["execution"] = {**{k: cfg["execution"][k] for k in EXECUTION_DEFAULTS}, **raw.get("execution", {})}
-        settings = {k: play[k] for k in ("rules", "board_mix", "komi_mix", "komi_schedule", "komi", "tree_reuse") if k in play}
+        settings = {k: play[k] for k in ("rules", "board_mix", "komi_mix", "komi_schedule", "komi_round", "komi", "tree_reuse") if k in play}
         if "komi_schedule" in raw.get("self_play", {}):
             settings.pop("komi_mix", None)
         elif "komi_mix" in raw.get("self_play", {}):
             settings.pop("komi_schedule", None)
+            settings.pop("komi_round", None)
         if not {"search_mode", "mcts_mix"}.intersection(raw.get("self_play", {})):
             settings.update({k: play[k] for k in ("search_mode", "pcr", "mcts_mix") if k in play})
         if "selfplay_master_seed" in cfg["execution"]:
@@ -531,13 +532,15 @@ def _parse_job(value):
 
     self_play = None
     if 'self_play' in raw:
-        self_play = _object(raw['self_play'], {'search_mode', 'pcr', 'master_seed', 'tree_reuse', 'search_backend', 'rules', 'board_mix', 'komi_mix', 'komi_schedule', 'mcts_mix', 'generate_only', 'external_player', 'komi_cycle', 'root_noise', 'referee', 'komi'}, 'self_play')
+        self_play = _object(raw['self_play'], {'search_mode', 'pcr', 'master_seed', 'tree_reuse', 'search_backend', 'rules', 'board_mix', 'komi_mix', 'komi_schedule', 'komi_round', 'mcts_mix', 'generate_only', 'external_player', 'komi_cycle', 'root_noise', 'referee', 'komi'}, 'self_play')
         require_current_referee(self_play.get('referee', golden2.ID))
         if 'search_backend' in self_play:
             from .. import gns
             if self_play['search_backend'] not in (gns.PYTHON, gns.BACKEND) or 'rules' in self_play:
                 raise ValueError('Explicit self_play.search_backend requires golden-2')
             self_play.setdefault('referee', golden2.ID)
+        if type(self_play.get("komi_round", False)) is not bool or ("komi_round" in self_play and "komi_schedule" not in self_play):
+            raise ValueError("komi_round requires komi_schedule and a boolean value")
         if "komi_schedule" in self_play:
             scheduled_komi(self_play["komi_schedule"], 0)
             if ({"komi_mix", "komi_cycle", "external_player"}.intersection(self_play)
@@ -727,7 +730,7 @@ def _parse_job(value):
         BoardMix.parse(self_play.get("board_mix", {"9": 1}), training["games_per_iteration"],
                        None if self_play.get("generate_only") else training["updates_per_iteration"],
                        komi_mix=self_play.get("komi_mix"), mcts_mix=self_play.get("mcts_mix"),
-                       komi_schedule=self_play.get("komi_schedule"))
+                       komi_schedule=self_play.get("komi_schedule"), komi_round=self_play.get("komi_round", False))
         if execution["workers"] < len(self_play.get("komi_mix", {})):
             raise ValueError("komi_mix requires at least one worker per komi")
     if self_play and "rules" in self_play:
@@ -1009,6 +1012,7 @@ def _effective(base, training, arena, self_play=None, offline=None, *, parent_ge
     cfg["extensions"].pop("replay_sources", None)
     cfg["extensions"].pop("komi_schedule_parent", None)
     cfg["self_play"].pop("komi_schedule", None)
+    cfg["self_play"].pop("komi_round", None)
     if "komi_schedule" in (self_play or {}):
         cfg["self_play"].pop("komi_mix", None)
         cfg["extensions"]["komi_schedule_parent"] = parent_generation
@@ -1097,7 +1101,7 @@ def _effective(base, training, arena, self_play=None, offline=None, *, parent_ge
             raise ValueError("board_mix requires an explicit mix and online 5CH scratch parent")
         mix = BoardMix.parse(self_play["board_mix"], training["games_per_iteration"], training["updates_per_iteration"],
                              referee=local_referee, komi_mix=self_play.get("komi_mix"), mcts_mix=self_play.get("mcts_mix"),
-                             komi_schedule=self_play.get("komi_schedule"))
+                             komi_schedule=self_play.get("komi_schedule"), komi_round=self_play.get("komi_round", False))
         if mix.komi_mix and cfg["compatibility"]["architecture_id"] != MLV_ARCHITECTURE_ID:
             raise ValueError("komi_schedule requires V5" if mix.scheduled else "komi_mix requires V5")
         if "komi_mix" in base["self_play"] and not mix.komi_mix:
@@ -1130,6 +1134,10 @@ def _effective(base, training, arena, self_play=None, offline=None, *, parent_ge
             raise ValueError("Incompatible parent referee for Golden-2")
     elif cfg["self_play"].get("referee") is not None:
         raise ValueError("Historical Golden replay experiments cannot take a Daoqi parent")
+    if offline is None:
+        cfg["execution"].setdefault("inference_batch_cap", 64)
+        cfg["execution"]["active_games_per_worker"] = selfplay_capacity(
+            cfg["compatibility"], cfg["self_play"], cfg["execution"])
     result = EffectiveConfig.from_dict(cfg)
     validate_config(result)
     return result.to_dict()
@@ -1245,7 +1253,8 @@ def compile_job(value, *, runs_root=None, resolver=None, execution_commit=None):
             config = config.get("effective_config", {})
         play = config.get("self_play", {})
         if "komi_schedule" in play:
-            previews[step["step_id"]] = [float(scheduled_komi(play["komi_schedule"], i)[0]) for i in range(12)]
+            previews[step["step_id"]] = ([sorted(map(float, play["komi_schedule"])) for _ in range(12)]
+                if play.get("komi_round") else [float(scheduled_komi(play["komi_schedule"], i)[0]) for i in range(12)])
         elif "komi_mix" in play or "mcts_mix" in play:
             mix = BoardMix.parse(play.get("board_mix", {"9": 1}), play["games_per_iteration"], None,
                                  komi_mix=play.get("komi_mix"), mcts_mix=play.get("mcts_mix"))
