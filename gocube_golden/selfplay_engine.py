@@ -74,6 +74,7 @@ def run_cooperative_selfplay(
     restored_games: Mapping[str, object] | None = None,
     on_record: Callable[[object, int], None] | None = None,
     drain_requested: Callable[[], bool] | None = None,
+    retain_records: bool = True,
 ) -> CooperativeSelfPlayResult:
     """Run any cooperative scientific adapter through the one shared engine."""
 
@@ -100,6 +101,8 @@ def run_cooperative_selfplay(
         run_kwargs.update(on_record=on_record, drain_requested=drain_requested)
     if pause_signal is not None:
         run_kwargs.update(pause_signal=pause_signal, restored_games=restored_games)
+    if not retain_records:
+        run_kwargs["retain_records"] = False
     if worker_diagnostics_factory is not None:
         if "worker_diagnostics_factory" not in inspect.signature(engine.run).parameters:
             raise TypeError("SelfPlayEngine.run does not support worker diagnostics")

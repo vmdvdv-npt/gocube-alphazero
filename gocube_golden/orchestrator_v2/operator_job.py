@@ -45,6 +45,9 @@ TRAINING_DEFAULTS = {
 }
 ARENA_DEFAULTS = {"every_iterations": 5, "games": 192, "mcts_simulations": 128}
 EXECUTION_DEFAULTS = {"device": "cuda", "workers": 16}
+SELFPLAY_EXECUTION_OPTIONS = {"prefetch_batches", "prefetch_h2d", "cuda_graphs", "inference_device_timing", "continuous_selfplay_queue",
+                              "active_games_per_worker", "total_active_contexts",
+                              "inference_batch_cap", "inference_batch_wait_ms"}
 ARENA_RUN_MASTER_SEED = 2026092902
 
 
@@ -147,13 +150,16 @@ def _arena(value, *, defaults=ARENA_DEFAULTS):
 
 def _execution_settings(value):
     defaults = {"workers": 8, "games_per_worker": 8, "inference_batch_rows": 64,
-                "inference_batch_wait_ms": 4.0, "cuda_graphs": False, "inference_device_timing": False}
+                "inference_batch_wait_ms": 4.0, "cuda_graphs": False, "inference_device_timing": False,
+                "prefetch_batches": False, "prefetch_h2d": False}
     result = {**defaults, **_object(value, set(defaults), "Arena execution")}
     for key in ("workers", "games_per_worker", "inference_batch_rows"):
         _integer(result[key], f"Arena execution.{key}")
-    for flag in ("cuda_graphs", "inference_device_timing"):
+    for flag in ("cuda_graphs", "inference_device_timing", "prefetch_batches", "prefetch_h2d"):
         if type(result[flag]) is not bool:
             raise ValueError(f"Arena execution.{flag} must be boolean")
+    if result["prefetch_h2d"] and not result["prefetch_batches"]:
+        raise ValueError("Arena prefetch_h2d requires prefetch_batches")
     wait = result["inference_batch_wait_ms"]
     if type(wait) not in (float, int) or not math.isfinite(wait) or wait < 0:
         raise ValueError("Arena inference_batch_wait_ms must be finite and non-negative")
@@ -164,7 +170,8 @@ def _execution_settings(value):
 
 def _match_execution(value, defaults, *, diagnostic=False):
     settings = {"workers": 16, "games_per_worker": 4, "inference_batch_rows": 64,
-                "inference_batch_wait_ms": 1.0, "cuda_graphs": False, "inference_device_timing": False, **defaults}
+                "inference_batch_wait_ms": 1.0, "cuda_graphs": False, "inference_device_timing": False,
+                "prefetch_batches": False, "prefetch_h2d": False, **defaults}
     result = _execution_settings({**settings, **_object(value, set(settings), "Arena execution")})
     if not diagnostic:
         from tools.arena_profiles.torus9 import PRODUCTION_MIN_BATCH_ROWS, PRODUCTION_WORKERS
@@ -619,9 +626,11 @@ def _parse_job(value):
 
     execution = {
         **EXECUTION_DEFAULTS,
-        **_object(raw.get("execution", {}), EXECUTION_DEFAULTS, "execution"),
+        **_object(raw.get("execution", {}), set(EXECUTION_DEFAULTS) | SELFPLAY_EXECUTION_OPTIONS, "execution"),
     }
     _integer(execution["workers"], "execution.workers")
+    from ..inference_queue import validate_execution_resources
+    validate_execution_resources(execution)
     if execution["device"] != "cuda":
         raise ValueError("Production Torus9 job requires device=cuda")
 
@@ -639,7 +648,7 @@ def _parse_job(value):
             workers = execution["workers"]
             active = _integer(options.setdefault("active_games", min(128, 8 * workers)), "active_games")
             cap = _integer(options.setdefault("gpu_batch_cap", 64), "gpu_batch_cap")
-            if (active > 8 * workers or cap > 64 or active > workers * cap
+            if (active > 1024 or cap > 512 or active > workers * cap
                     or options.setdefault("mode", "continuous") not in ("serial", "continuous")):
                 raise ValueError("Invalid collection_queue mode or active/GPU capacity")
             self_play["collection_queue"] = options
@@ -1159,8 +1168,10 @@ def _effective(base, training, arena, self_play=None, offline=None, *, parent_ge
         raise ValueError("Historical Golden replay experiments cannot take a Daoqi parent")
     if offline is None:
         cfg["execution"].setdefault("inference_batch_cap", 64)
-        cfg["execution"]["active_games_per_worker"] = selfplay_capacity(
-            cfg["compatibility"], cfg["self_play"], cfg["execution"])
+        default_slots = selfplay_capacity(cfg["compatibility"], cfg["self_play"], cfg["execution"])
+        # An explicit execution object wins; parent selection supplies only
+        # the old machine defaults, not an inferred relationship to GPU rows.
+        cfg["execution"].setdefault("active_games_per_worker", default_slots)
     result = EffectiveConfig.from_dict(cfg)
     validate_config(result)
     return result.to_dict()
@@ -1322,6 +1333,9 @@ def _compile_workflow(job, resolver, execution_commit):
 
     def configured_parent(node, **options):
         base = _base_config(node, **options)
+        # These are operator choices, not properties of inherited weights.
+        for key in SELFPLAY_EXECUTION_OPTIONS:
+            base["execution"].pop(key, None)
         base["execution"].update(job["execution"])
         if (base["replay"].get("sampling") or {}).get("mode") == "policy_surprise":
             # The cache belongs to the old immutable window. A new window

@@ -215,7 +215,9 @@ def selfplay(model, *, checkpoint, run_id, ids, seed, device='cuda', workers=16,
              pause_signal=None, snapshot_factory=None, recovering=False, offset=0,
              referee=None, daoqi_oracle=None, board_model=None, search_backend=gns.PYTHON,
              active_games_per_worker=4, total_active_contexts=None, inference_batch_cap=64,
-             on_record=None, drain_requested=None):
+             on_record=None, drain_requested=None, inference_batch_wait_ms=1.0,
+             prefetch_batches=False, inference_device_timing=False, cuda_graphs=None,
+             committed_game_ids=(), retain_records=True, prefetch_h2d=False):
     from gocube_golden.orchestrator_v2.execution_permit import require_engine_execution
     require_engine_execution('gocube_golden/torus9_adaptation.py:selfplay', action='selfplay',
                              topology=getattr(model, 'board', TORUS9).name)
@@ -235,26 +237,40 @@ def selfplay(model, *, checkpoint, run_id, ids, seed, device='cuda', workers=16,
                                         referee=referee, daoqi_oracle=daoqi_oracle, search_backend=search_backend)
     # Full worker allocation excludes concurrent komi waves. Graphs live only
     # until this shard ends, before the trainer can mutate shared parameters.
-    if (workers == 16 and type(model) is MultiValueGraphNet and model.board.is_torus9_5ch
+    if inference_device_timing:
+        adapter.owner._measure_device = adapter.device.type == "cuda"
+    if cuda_graphs is True:
+        adapter.owner.enable_cuda_graphs()
+    elif (cuda_graphs is None and workers == 16 and type(model) is MultiValueGraphNet and model.board.is_torus9_5ch
             and model.hidden <= 128 and model.blocks_count <= 16 and adapter.device.type == "cuda"):
-        adapter.owner._enable_selfplay_graphs()
+        adapter.owner.enable_cuda_graphs(baseline=True)
     from .orchestrator_v2.pause import GenerationPaused
     completed, suspended = {}, {}
     options = {}
+    if not retain_records:
+        if pause_signal is not None or on_record is None:
+            raise ValueError("Nonretained records require a durable sink and no training snapshot")
+        options["retain_records"] = False
+    if pause_signal is not None and drain_requested is not None:
+        raise ValueError("Self-play must use exactly one control protocol")
     if on_record is not None:
-        if pause_signal is not None:
-            raise ValueError("Streaming collection and training snapshots cannot be combined")
-        options.update(on_record=on_record, drain_requested=drain_requested,
-                       total_active_contexts=total_active_contexts)
+        options.update(on_record=on_record, drain_requested=drain_requested)
+    if total_active_contexts is not None:
+        options["total_active_contexts"] = total_active_contexts
     if pause_signal is not None:
         saved = snapshot_factory().load(_GameUnpickler.load_snapshot) if recovering else None
         if saved is not None:
             context, completed, suspended = saved
-            if (context != adapter.worker_context or completed.keys() & suspended.keys()
-                    or not (completed.keys() | suspended.keys()) <= set(ids)
+            committed = frozenset(committed_game_ids)
+            requested = set(ids)
+            if (committed & requested or context != adapter.worker_context
+                    or completed.keys() & suspended.keys()
+                    or not completed.keys() <= (requested | committed)
+                    or not suspended.keys() <= requested
                     or any(game.context != context or game.game_id != key for key, game in suspended.items())
                     or any(record.game_id != key for key, record in completed.items())):
                 raise ValueError("saved self-play batch differs from generation request")
+            completed = {key: value for key, value in completed.items() if key in requested}
             for game in suspended.values():
                 game.context = adapter.worker_context
         if pause_signal[0]:
@@ -263,17 +279,21 @@ def selfplay(model, *, checkpoint, run_id, ids, seed, device='cuda', workers=16,
                                     **({"snapshot": snapshot_factory().reference()} if saved is not None else {})})
         options.update(pause_signal=pause_signal, restored_games=suspended)
     previous = len(completed)
+    if on_record is not None:
+        for value in completed.values():
+            on_record(value, 0)
     try:
         result = run_cooperative_selfplay(
             [key for key in ids if key not in completed] if completed else ids, adapter=adapter,
             engine_config=SelfPlayEngineConfig(workers=workers, inference_batch_cap=inference_batch_cap,
-                inference_batch_wait_ms=1.0, device=device, process_start_method='spawn',
+                inference_batch_wait_ms=inference_batch_wait_ms, device=device, process_start_method='spawn',
+                prefetch_batches=prefetch_batches, prefetch_h2d=prefetch_h2d,
                 lanes_per_worker=1, active_games_per_worker=active_games_per_worker),
             active_games_per_worker=active_games_per_worker,
             progress_callback=(lambda done, total: progress(previous + done, previous + total)) if previous and progress else progress,
             **options)
     except BatchSuspended as batch:
-        if on_record is not None:
+        if pause_signal is None:
             raise
         completed.update(batch.completed)
         suspended.update(batch.suspended)

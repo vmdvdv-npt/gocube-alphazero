@@ -179,7 +179,7 @@ def _preflight_action_config(action: str, config: Mapping[str, object]) -> None:
     raw_arena = _mapping(raw_arena, "workflow arena config")
     allowed = {
         "games", "workers", "games_per_worker", "inference_batch_rows",
-        "inference_batch_wait_ms", "inference_batch_cap", "inference_wait", "cuda_graphs", "inference_device_timing",
+        "inference_batch_wait_ms", "inference_batch_cap", "inference_wait", "cuda_graphs", "inference_device_timing", "prefetch_batches", "prefetch_h2d",
         "inference_wait_ms", "contexts", "device", "strict_production",
         "strict_performance", "monitoring_acceptance", "min_mean_inference_batch_rows",
         "min_effective_cpu_cores", "early_gate_enabled", "early_gate_min_forwards",

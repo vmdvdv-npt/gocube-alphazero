@@ -18,7 +18,7 @@ def test_cpu_forward_is_preserved():
     model = MultiValueGraphNet(hidden=16, blocks=2, board=TORUS9)
     callback = model
     owner = owner_for(model, "cpu", callback)
-    owner._enable_selfplay_graphs()
+    owner.enable_cuda_graphs(baseline=True)
     assert owner._forward_policy_wdl_logits is callback
 
 
@@ -28,7 +28,7 @@ def test_graph_matches_eager_across_shapes_and_repeated_inputs(komi):
     model = MultiValueGraphNet(hidden=128, blocks=16, board=replace(TORUS9, komi=komi))
     eager = owner_for(model, "cuda", model)
     cached = owner_for(model, "cuda", model)
-    cached._enable_selfplay_graphs()
+    cached.enable_cuda_graphs(baseline=True)
     with ThreadPoolExecutor(max_workers=1) as dispatcher:
         for rows, calls in [(32, 32), (64, 32), (7, 1), (32, 1), (64, 1)]:
             batch = torch.randn(rows, *model.board.observation_shape)
@@ -37,14 +37,14 @@ def test_graph_matches_eager_across_shapes_and_repeated_inputs(komi):
                 actual = dispatcher.submit(cached.evaluate_shared_batch, batch).result()
             for head in ("policy", "wdl"):
                 torch.testing.assert_close(getattr(actual, head), getattr(expected, head), rtol=0, atol=0)
-        assert set(cached._forward_policy_wdl_logits.graphs) == {32, 64}
+        assert {key[2][0] for key in cached._forward_policy_wdl_logits.cache} == {32, 64}
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
 def test_eight_slot_adapter_uses_cuda_graphs(tmp_path):
     from unittest.mock import patch
     from gocube_golden import golden2, torus9_adaptation
-    from gocube_golden._selfplay_graph import _GraphForward
+    from gocube_golden._inference_graph import CudaGraphForward as _GraphForward
     from gocube_golden.selfplay_engine import CooperativeSelfPlayResult
 
     model = MultiValueGraphNet(hidden=16, blocks=2, board=replace(TORUS9, komi=4.5))
@@ -65,4 +65,4 @@ def test_eight_slot_adapter_uses_cuda_graphs(tmp_path):
     batch = torch.randn(64, *model.board.observation_shape)
     for _ in range(32):
         owner.evaluate_shared_batch(batch)
-    assert 64 in owner._forward_policy_wdl_logits.graphs
+    assert 64 in {key[2][0] for key in owner._forward_policy_wdl_logits.cache}

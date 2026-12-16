@@ -1,0 +1,32 @@
+{
+  "schema": "gocube-operator-job-v1",
+  "run_id": "universal-inference-selfplay-ab",
+  "parent": "torus9-v5-s92000-mixed-lr3e4-20261216/S1536",
+  "training": {
+    "iterations": 1,
+    "games_per_iteration": 384,
+    "mcts_simulations": 512
+  },
+  "execution": {
+    "workers": 16,
+    "device": "cuda",
+    "prefetch_batches": true
+  },
+  "self_play": {
+    "generate_only": true,
+    "search_mode": "fixed",
+    "master_seed": 2026121707,
+    "referee": "golden-2",
+    "board_mix": {
+      "9": 1
+    },
+    "search_backend": "daoqi-native-v1",
+    "tree_reuse": false,
+    "komi": 4.5,
+    "collection_queue": {
+      "active_games": 128,
+      "gpu_batch_cap": 64,
+      "mode": "continuous"
+    }
+  }
+}

@@ -26,6 +26,11 @@ from typing import Any, Callable, Mapping, Protocol, Sequence
 
 import torch
 
+from gocube_golden.inference_metrics import Samples
+from gocube_golden.inference_queue import (
+    BatchPrefetch, CompatibleBatchScheduler as _ModelAwareBatchScheduler,
+    PendingInferenceQueue as _PendingModelQueue,
+)
 from gocube_golden.provenance import file_sha256, sha256_fingerprint
 from tools.arena_daoqi import DaoqiAnalysis, DaoqiPlayer
 
@@ -100,8 +105,14 @@ class ArenaExecutionConfig:
     early_gate_min_wall_sec: float = 5.0
     cuda_graphs: bool = False
     inference_device_timing: bool = False
+    prefetch_batches: bool = False
+    prefetch_h2d: bool = False
 
     def validate_base(self) -> None:
+        if type(self.prefetch_h2d) is not bool or (self.prefetch_h2d and not self.prefetch_batches):
+            raise ValueError("Arena prefetch_h2d requires prefetch_batches")
+        if type(self.prefetch_batches) is not bool:
+            raise ValueError("Arena prefetch_batches must be boolean")
         if type(self.inference_device_timing) is not bool:
             raise ValueError("Arena inference_device_timing must be boolean")
         if type(self.cuda_graphs) is not bool:
@@ -368,14 +379,17 @@ def _percentile(values: Sequence[int], fraction: float) -> int:
 
 def _numeric_summary(values: Sequence[float | int]) -> dict[str, float | int]:
     """Return stable summary statistics for execution-only telemetry."""
+    if isinstance(values, Samples):
+        return values.summary()
     if not values:
-        return {"count": 0, "mean": 0.0, "p50": 0.0, "p95": 0.0, "max": 0.0}
+        return {"count": 0, "mean": 0.0, "p50": 0.0, "p95": 0.0, "p99": 0.0, "max": 0.0}
     ordered = sorted(float(value) for value in values)
     return {
         "count": len(ordered),
         "mean": statistics.mean(ordered),
         "p50": ordered[len(ordered) // 2],
         "p95": ordered[min(len(ordered) - 1, max(0, math.ceil(0.95 * len(ordered)) - 1))],
+        "p99": ordered[min(len(ordered) - 1, max(0, math.ceil(0.99 * len(ordered)) - 1))],
         "max": max(ordered),
     }
 
@@ -394,12 +408,18 @@ def _percentile_float(values: Sequence[float], fraction: float) -> float:
 class _ServiceTimeline:
     """Overlap against previous synchronous GPU calls, without scanning history."""
 
-    def __init__(self):
+    def __init__(self, limit=4096):
         self.starts = []
         self.ends = []
         self.prefix = [0.0]
+        self.limit = limit
 
     def append(self, start, end):
+        if len(self.starts) >= 2 * self.limit:
+            shift = self.prefix[self.limit]
+            self.starts = self.starts[self.limit:]
+            self.ends = self.ends[self.limit:]
+            self.prefix = [value - shift for value in self.prefix[self.limit:]]
         self.starts.append(start)
         self.ends.append(end)
         self.prefix.append(self.prefix[-1] + end - start)
@@ -447,6 +467,11 @@ def _throughput(completions, started, process_started):
 
 def _batch_summary(values: Sequence[int]) -> dict[str, float | int]:
     """Return the standard batch telemetry shape for one model."""
+    if isinstance(values, Samples):
+        return {"forward_calls": len(values), "rows": int(values.total),
+                "mean_batch_rows": values.total / len(values) if values else 0.0,
+                "p50_batch_rows": values.percentile(.5), "p95_batch_rows": values.percentile(.95),
+                "p99_batch_rows": values.percentile(.99), "max_batch_rows": values.maximum or 0}
     return {
         "forward_calls": len(values),
         "rows": sum(values),
@@ -456,139 +481,6 @@ def _batch_summary(values: Sequence[int]) -> dict[str, float | int]:
         "p99_batch_rows": _percentile(values, 0.99),
         "max_batch_rows": max(values, default=0),
     }
-
-
-@dataclass
-class _PendingModelQueue:
-    """Pending inference requests for one model hash."""
-
-    requests: deque[Mapping[str, object]] = field(default_factory=deque)
-    rows: int = 0
-    first_broker_received_at: float | None = None
-
-    @staticmethod
-    def _broker_received_at(request: Mapping[str, object]) -> float:
-        """Return the broker timestamp without rewriting worker provenance.
-
-        ``enqueued_at`` is accepted only as a compatibility fallback for
-        scheduler unit tests and older in-process callers.  Production
-        requests always carry the explicit ``broker_received_at`` field.
-        """
-        value = request.get("broker_received_at", request.get("enqueued_at"))
-        if value is None:
-            raise ValueError("Arena inference request has no broker receive timestamp")
-        return float(value)
-
-    def append(self, request: Mapping[str, object]) -> None:
-        request_rows = int(request["rows"])
-        if request_rows <= 0:
-            raise ValueError("Arena inference request rows must be positive")
-        if not self.requests:
-            self.first_broker_received_at = self._broker_received_at(request)
-        self.requests.append(request)
-        self.rows += request_rows
-
-    def ready(self, *, cap: int, deadline: float, now: float) -> bool:
-        return bool(self.requests) and (self.rows >= cap or now >= deadline)
-
-    def pop_batch(self, cap: int) -> tuple[list[Mapping[str, object]], float]:
-        if not self.requests:
-            raise RuntimeError("Cannot dispatch an empty model-aware inference queue")
-        first_broker_received_at = self.first_broker_received_at
-        if first_broker_received_at is None:
-            raise RuntimeError(
-                "Model-aware inference queue lost its first broker receive time"
-            )
-        batch: list[Mapping[str, object]] = []
-        batch_rows = 0
-        while self.requests:
-            request = self.requests[0]
-            request_rows = int(request["rows"])
-            if batch and batch_rows + request_rows > cap:
-                break
-            if request_rows > cap:
-                raise RuntimeError(
-                    "Arena inference request exceeds the configured batch cap"
-                )
-            batch.append(self.requests.popleft())
-            batch_rows += request_rows
-            self.rows -= request_rows
-            if batch_rows == cap:
-                break
-        if self.requests:
-            self.first_broker_received_at = self._broker_received_at(self.requests[0])
-        else:
-            self.first_broker_received_at = None
-        return batch, first_broker_received_at
-
-
-class _ModelAwareBatchScheduler:
-    """Fair row-capped coalescing queues keyed by model hash.
-
-    Each model gets its own cap and deadline.  Ready models are dispatched in
-    round-robin order, so a continuously busy model cannot starve another
-    model whose independent deadline has expired.
-    """
-
-    def __init__(self, model_hashes: Sequence[str], *, cap: int, wait_ms: float) -> None:
-        if not model_hashes or len(set(model_hashes)) != len(model_hashes):
-            raise ValueError("Model-aware scheduler requires distinct model hashes")
-        if cap <= 0 or wait_ms < 0.0 or not math.isfinite(float(wait_ms)):
-            raise ValueError("Model-aware scheduler cap/wait is invalid")
-        self.cap = int(cap)
-        self.wait_seconds = float(wait_ms) / 1000.0
-        self.model_hashes = tuple(str(value) for value in model_hashes)
-        self.queues = {model_hash: _PendingModelQueue() for model_hash in self.model_hashes}
-        self._next_ready_index = 0
-        self._condition = threading.Condition()
-
-    @property
-    def condition(self) -> Any:
-        """Condition shared by the broker ingress and dispatch loop."""
-        return self._condition
-
-    def enqueue(self, request: Mapping[str, object]) -> None:
-        with self._condition:
-            model_hash = str(request["model_hash"])
-            if model_hash not in self.queues:
-                raise RuntimeError(
-                    f"Inference request references unknown model hash {model_hash}"
-                )
-            self.queues[model_hash].append(request)
-            self._condition.notify_all()
-
-    def pending_rows(self) -> int:
-        with self._condition:
-            return sum(queue.rows for queue in self.queues.values())
-
-    def pending_rows_by_model(self) -> dict[str, int]:
-        with self._condition:
-            return {model_hash: queue.rows for model_hash, queue in self.queues.items()}
-
-    def next_deadline(self) -> float | None:
-        with self._condition:
-            deadlines = [
-                queue.first_broker_received_at + self.wait_seconds
-                for queue in self.queues.values()
-                if queue.first_broker_received_at is not None
-            ]
-            return min(deadlines) if deadlines else None
-
-    def next_ready_model(self, now: float) -> str | None:
-        with self._condition:
-            for offset in range(len(self.model_hashes)):
-                index = (self._next_ready_index + offset) % len(self.model_hashes)
-                model_hash = self.model_hashes[index]
-                queue = self.queues[model_hash]
-                deadline = queue.first_broker_received_at + self.wait_seconds if queue.first_broker_received_at is not None else float("inf")
-                if queue.ready(cap=self.cap, deadline=deadline, now=now):
-                    self._next_ready_index = (index + 1) % len(self.model_hashes)
-                    return model_hash
-            return None
-
-    def pop_batch(self, model_hash: str) -> tuple[list[Mapping[str, object]], float]:
-        with self._condition:
-            return self.queues[model_hash].pop_batch(self.cap)
 
 
 class _ArenaBrokerIngress:
@@ -1069,6 +961,7 @@ def run_arena(
     ready: dict[int, Mapping[str, object]] = {}
     startup_deadline = time.monotonic() + 60.0
     ingress: _ArenaBrokerIngress | None = None
+    preparation = None
     analysis = DaoqiAnalysis(external_player, output_dir / "daoqi-analysis", komi=profile.komi) if external_player else None
     # Keep one CPU delivery in flight while the broker runs the next
     # forward. No CUDA work or model state crosses the thread boundary.
@@ -1129,31 +1022,32 @@ def run_arena(
         ).start()
         done: dict[int, Mapping[str, object]] = {}
         records: list[dict[str, object]] = []
-        batch_rows: list[int] = []
-        queue_wait_ms: list[float] = []
-        worker_to_broker_transport_ms: list[float] = []
-        broker_queue_wait_ms: list[float] = []
-        broker_collection_wait_ms: list[float] = []
-        end_to_end_inference_ms: list[float] = []
+        batch_rows = Samples(histogram=True)
+        queue_wait_ms = Samples()
+        worker_to_broker_transport_ms = Samples()
+        broker_queue_wait_ms = Samples()
+        broker_collection_wait_ms = Samples()
+        end_to_end_inference_ms = Samples()
         inference_request_count = 0
         graph_replays = graph_rows = 0
         graph_by_model = {model: {} for model in models_by_hash}
-        batch_fill_ms, busy_service_ms, ready_idle_ms = [], [], []
-        cpu_prepare_ms, reply_ms, reply_overlap_ms, reply_join_ms = [], [], [], []
-        detail_device_ms = {name: [] for name in ("h2d_device_ms", "forward_device_ms", "d2h_device_ms")}
+        batch_fill_ms, busy_service_ms, ready_idle_ms = Samples(), Samples(), Samples()
+        cpu_prepare_ms, reply_ms, reply_overlap_ms, reply_join_ms = Samples(), Samples(), Samples(), Samples()
+        preparation_overlap_ms = Samples()
+        detail_device_ms = {name: Samples() for name in ("h2d_device_ms", "forward_device_ms", "d2h_device_ms")}
         service = _ServiceTimeline()
         completed_at = []
-        h2d_ms: list[float] = []
-        model_forward_ms: list[float] = []
-        d2h_ms: list[float] = []
-        batch_worker_counts: list[int] = []
+        h2d_ms = Samples()
+        model_forward_ms = Samples()
+        d2h_ms = Samples()
+        batch_worker_counts = Samples()
         dispatch_reasons: dict[str, int] = {
             "cap_reached": 0,
             "deadline_reached": 0,
             "queue_drained": 0,
             "shutdown_tail": 0,
         }
-        rows_pending_at_dispatch: list[int] = []
+        rows_pending_at_dispatch = Samples()
         cap_hits = 0
         inference_started = time.perf_counter()
         model_hash_by_role = {
@@ -1206,6 +1100,7 @@ def run_arena(
             tuple(models_by_hash),
             cap=config.inference_batch_rows,
             wait_ms=config.inference_batch_wait_ms,
+            max_pending_rows=configured_context_capacity,
         )
         control_pending: deque[Mapping[str, object]] = deque()
         def dispatch_external_search(message: Mapping[str, object]) -> None:
@@ -1231,29 +1126,29 @@ def run_arena(
         pending_depth_by_model: dict[str, list[int]] = {
             model_hash: [0] for model_hash in model_hashes
         }
-        batch_rows_by_model: dict[str, list[int]] = {
-            model_hash: [] for model_hash in model_hashes
+        batch_rows_by_model = {
+            model_hash: Samples(histogram=True) for model_hash in model_hashes
         }
         batch_worker_counts_by_model: dict[str, list[int]] = {
-            model_hash: [] for model_hash in model_hashes
+            model_hash: Samples() for model_hash in model_hashes
         }
         queue_wait_ms_by_model: dict[str, list[float]] = {
-            model_hash: [] for model_hash in model_hashes
+            model_hash: Samples() for model_hash in model_hashes
         }
         worker_to_broker_transport_ms_by_model: dict[str, list[float]] = {
-            model_hash: [] for model_hash in model_hashes
+            model_hash: Samples() for model_hash in model_hashes
         }
         broker_queue_wait_ms_by_model: dict[str, list[float]] = {
-            model_hash: [] for model_hash in model_hashes
+            model_hash: Samples() for model_hash in model_hashes
         }
         end_to_end_inference_ms_by_model: dict[str, list[float]] = {
-            model_hash: [] for model_hash in model_hashes
+            model_hash: Samples() for model_hash in model_hashes
         }
         collection_wait_ms_by_model: dict[str, list[float]] = {
-            model_hash: [] for model_hash in model_hashes
+            model_hash: Samples() for model_hash in model_hashes
         }
-        model_forward_time_sec: dict[str, list[float]] = {
-            model_hash: [] for model_hash in model_hashes
+        model_forward_time_ms = {
+            model_hash: Samples() for model_hash in model_hashes
         }
 
         def record_pending_depth() -> None:
@@ -1341,7 +1236,7 @@ def run_arena(
                             "move_events": move_events,
                             "last_move_at": last_move_at,
                             "inference_batches": len(batch_rows),
-                            "inference_rows": sum(batch_rows),
+                            "inference_rows": int(batch_rows.total),
                             "active_contexts": active_contexts_current,
                         }
                     )
@@ -1376,48 +1271,25 @@ def run_arena(
             elif kind != "ready":
                 raise RuntimeError(f"Unexpected Arena control message: {message}")
 
-        def dispatch_model_batch(model_hash: str) -> None:
-            nonlocal delivery
-            nonlocal cap_hits
-            nonlocal inference_request_count, graph_replays, graph_rows
-            nonlocal first_worker_request_at
-            nonlocal first_cuda_forward_at
+        def take_ready(model_hash=None):
             with scheduler.condition:
+                while model_hash is None:
+                    if preparation.stop_requested.is_set():
+                        return None
+                    now = time.perf_counter()
+                    model_hash = scheduler.next_ready_model(now)
+                    if model_hash is None:
+                        deadline = scheduler.next_deadline()
+                        scheduler.condition.wait(timeout=.1 if deadline is None else max(0., deadline - now))
                 queue = scheduler.queues[model_hash]
                 queue_before_dispatch = queue.rows
-                queue_first_received = queue.first_broker_received_at
                 ready_at = _batch_ready_at(queue, scheduler.cap, scheduler.wait_seconds)
-                requests, first_broker_received_at = scheduler.pop_batch(model_hash)
-            if queue_before_dispatch >= config.inference_batch_rows:
-                dispatch_reasons["cap_reached"] += 1
-            elif queue_first_received is not None:
-                dispatch_reasons["deadline_reached"] += 1
-            else:
-                dispatch_reasons["queue_drained"] += 1
-            rows_pending_at_dispatch.append(queue_before_dispatch)
-            inference_request_count += len(requests)
-            dispatch_started = time.perf_counter()
-            if first_worker_request_at is None:
-                first_worker_request_at = dispatch_started
-            preparing_until = min(dispatch_started, ready_at)
-            during_service = service.overlap(first_broker_received_at, dispatch_started)
-            fill = max(0.0, preparing_until - first_broker_received_at
-                       - service.overlap(first_broker_received_at, preparing_until))
-            batch_fill_ms.append(1000.0 * fill)
-            busy_service_ms.append(1000.0 * during_service)
-            ready_idle_ms.append(1000.0 * max(0.0, dispatch_started - first_broker_received_at
-                                              - during_service - fill))
-            collection_wait_ms_by_model[model_hash].append(
-                max(0.0, dispatch_started - first_broker_received_at) * 1000.0
-            )
-            broker_collection_wait_ms.append(
-                max(0.0, dispatch_started - first_broker_received_at) * 1000.0
-            )
-            model = models_by_hash.get(model_hash)
-            if model is None:
-                raise RuntimeError(
-                    f"Inference request references unknown model hash {model_hash}"
-                )
+                requests, first = scheduler.pop_batch(model_hash)
+            return model_hash, queue_before_dispatch, ready_at, requests, first
+
+        def prepare_batch(batch):
+            start = time.perf_counter()
+            model_hash, _, _, requests, _ = batch
             segments: list[dict[str, object]] = []
             for request in requests:
                 raw_segments = request.get("segments")
@@ -1443,6 +1315,60 @@ def run_arena(
                     segment.setdefault("worker_id", request["worker_id"])
                     segment.setdefault("lane_id", request["lane_id"])
                     segments.append(segment)
+            slots = _batch_slots(segments, config.workers, config.games_per_worker)
+            if slots.numel() != sum(int(request["rows"]) for request in requests):
+                raise RuntimeError("Arena inference segment row count mismatch")
+            cpu_batch = shared_inputs.flatten(0, 1).index_select(0, slots)
+            if config.prefetch_h2d and hasattr(profile, "prepare_inference"):
+                cpu_batch = profile.prepare_inference(models_by_hash[model_hash], cpu_batch, device)
+            return batch, segments, slots, cpu_batch, start, time.perf_counter()
+
+        def discard_prepared(item):
+            batch = item[3]
+            if hasattr(batch, "wait_copy"):
+                batch.wait_copy()
+
+        def wake_dispatch():
+            with scheduler.condition:
+                scheduler.condition.notify_all()
+
+        def dispatch_model_batch(model_hash: str, staged=None) -> None:
+            nonlocal delivery
+            nonlocal cap_hits
+            nonlocal inference_request_count, graph_replays, graph_rows
+            nonlocal first_worker_request_at
+            nonlocal first_cuda_forward_at
+            if staged is None:
+                staged = prepare_batch(take_ready(model_hash))
+            (model_hash, queue_before_dispatch, ready_at, requests, first_broker_received_at), segments, slots, cpu_batch, prep_started, prep_finished = staged
+            if queue_before_dispatch >= config.inference_batch_rows:
+                dispatch_reasons["cap_reached"] += 1
+            else:
+                dispatch_reasons["deadline_reached"] += 1
+            rows_pending_at_dispatch.append(queue_before_dispatch)
+            inference_request_count += len(requests)
+            dispatch_started = time.perf_counter()
+            if first_worker_request_at is None:
+                first_worker_request_at = dispatch_started
+            preparing_until = min(dispatch_started, ready_at)
+            during_service = service.overlap(first_broker_received_at, dispatch_started)
+            fill = max(0.0, preparing_until - first_broker_received_at
+                       - service.overlap(first_broker_received_at, preparing_until))
+            batch_fill_ms.append(1000.0 * fill)
+            busy_service_ms.append(1000.0 * during_service)
+            ready_idle_ms.append(1000.0 * max(0.0, dispatch_started - first_broker_received_at
+                                              - during_service - fill))
+            collection_wait_ms_by_model[model_hash].append(
+                max(0.0, dispatch_started - first_broker_received_at) * 1000.0
+            )
+            broker_collection_wait_ms.append(
+                max(0.0, dispatch_started - first_broker_received_at) * 1000.0
+            )
+            model = models_by_hash.get(model_hash)
+            if model is None:
+                raise RuntimeError(
+                    f"Inference request references unknown model hash {model_hash}"
+                )
             for request in requests:
                 role = str(request.get("model_role", ""))
                 if role not in model_hash_by_role:
@@ -1464,12 +1390,9 @@ def run_arena(
                     max(0.0, broker_received_at - worker_enqueued_at) * 1000.0
                 )
                 broker_queue_wait_ms_by_model[model_hash].append(wait_ms)
-            slots = _batch_slots(segments, config.workers, config.games_per_worker)
-            if slots.numel() != sum(int(request["rows"]) for request in requests):
-                raise RuntimeError("Arena inference segment row count mismatch")
-            cpu_batch = shared_inputs.flatten(0, 1).index_select(0, slots)
             forward_started = time.perf_counter()
-            cpu_prepare_ms.append((forward_started - dispatch_started) * 1000.0)
+            cpu_prepare_ms.append((prep_finished - prep_started) * 1000.0)
+            preparation_overlap_ms.append(1000.0 * service.overlap(prep_started, prep_finished))
             if first_cuda_forward_at is None:
                 first_cuda_forward_at = forward_started
             try:
@@ -1497,8 +1420,8 @@ def run_arena(
                     value = timing.get(key)
                     if isinstance(value, (int, float)):
                         values.append(float(value))
-            model_forward_time_sec[model_hash].append(
-                forward_finished - forward_started
+            model_forward_time_ms[model_hash].append(
+                (forward_finished - forward_started) * 1000.0
             )
             if delivery is not None:
                 join_started = time.perf_counter()
@@ -1621,6 +1544,10 @@ def run_arena(
 
         broker_started_at = time.perf_counter()
         ingress.start()
+        if config.prefetch_batches:
+            preparation = BatchPrefetch(take_ready, prepare_batch, wake=wake_dispatch,
+                                        name="arena-batch-preparation", discard=discard_prepared)
+            preparation.start()
         startup_phases["broker_start"] = {
             "start_sec": broker_started_at - process_started_at,
             "end_sec": time.perf_counter() - process_started_at,
@@ -1638,6 +1565,7 @@ def run_arena(
             if delivery is not None and delivery.done():
                 delivery.result()
                 delivery = None
+            prepared = None
             with scheduler.condition:
                 if control_pending:
                     message = control_pending.popleft()
@@ -1652,9 +1580,16 @@ def run_arena(
                         raise RuntimeError(f"Arena worker process died during run: {dead}")
                     message = None
                     now = time.perf_counter()
-                    ready_model = scheduler.next_ready_model(now)
+                    if preparation is None:
+                        ready_model = scheduler.next_ready_model(now)
+                    else:
+                        try:
+                            prepared = preparation.pop(timeout=0)
+                        except Empty:
+                            prepared = None
+                        ready_model = prepared[0][0] if prepared is not None else None
                     if ready_model is None:
-                        deadline = scheduler.next_deadline()
+                        deadline = scheduler.next_deadline() if preparation is None else None
                         timeout = 1.0
                         if deadline is not None:
                             timeout = min(timeout, max(0.0, deadline - now))
@@ -1665,7 +1600,7 @@ def run_arena(
                 record_pending_depth()
                 continue
             if ready_model is not None:
-                dispatch_model_batch(ready_model)
+                dispatch_model_batch(ready_model, prepared)
                 check_early_performance_gate()
                 continue
 
@@ -1679,6 +1614,8 @@ def run_arena(
         _terminate(processes)
         raise
     finally:
+        if preparation is not None:
+            preparation.close()
         delivery_pool.shutdown(wait=True)
         start_event.set()
         if ingress is not None:
@@ -1764,7 +1701,7 @@ def run_arena(
         for index in sorted(done)
     ]
     effective_cpu_cores = sum(worker_cpu_seconds) / wall_time if wall_time else 0.0
-    mean_batch = statistics.mean(batch_rows) if batch_rows else 0.0
+    mean_batch = batch_rows.total / len(batch_rows) if batch_rows else 0.0
     cross_worker_calls = sum(count > 1 for count in batch_worker_counts)
     inference_by_model: dict[str, dict[str, object]] = {}
     for role, model_hash in model_hash_by_role.items():
@@ -1786,7 +1723,7 @@ def run_arena(
                 end_to_end_inference_ms_by_model[model_hash]
             ),
             "forward_time_ms": _numeric_summary(
-                [value * 1000.0 for value in model_forward_time_sec[model_hash]]
+                model_forward_time_ms[model_hash]
             ),
             "mean_workers_per_forward": (
                 statistics.mean(batch_worker_counts_by_model[model_hash])
@@ -1798,11 +1735,7 @@ def run_arena(
     def _model_metric(metric: str, role: str) -> object:
         return inference_by_model[role][metric]
 
-    all_forward_time_ms = [
-        value * 1000.0
-        for values in model_forward_time_sec.values()
-        for value in values
-    ]
+    all_forward_time_ms = [value for values in model_forward_time_ms.values() for value in values]
     process_tree_cpu_seconds = sum(worker_cpu_seconds) + parent_cpu_seconds
     process_tree_effective_cpu_cores = (
         process_tree_cpu_seconds / wall_time if wall_time else 0.0
@@ -1948,15 +1881,15 @@ def run_arena(
         ],
         "inference_forward_calls": len(batch_rows),
         "inference_requests": inference_request_count,
-        "inference_rows": sum(batch_rows),
+        "inference_rows": int(batch_rows.total),
         "inference_rows_per_sec": (
-            sum(batch_rows) / inference_wall if inference_wall else 0.0
+            int(batch_rows.total) / inference_wall if inference_wall else 0.0
         ),
         "mean_inference_batch_rows": mean_batch,
-        "p50_inference_batch_rows": _percentile(batch_rows, 0.50),
-        "p95_inference_batch_rows": _percentile(batch_rows, 0.95),
-        "p99_inference_batch_rows": _percentile(batch_rows, 0.99),
-        "max_inference_batch_rows": max(batch_rows, default=0),
+        "p50_inference_batch_rows": batch_rows.percentile(0.50),
+        "p95_inference_batch_rows": batch_rows.percentile(0.95),
+        "p99_inference_batch_rows": batch_rows.percentile(0.99),
+        "max_inference_batch_rows": batch_rows.maximum or 0,
         "inference_batch_rows_cap": config.inference_batch_rows,
         "inference_batch_wait_ms": config.inference_batch_wait_ms,
         "worker_local_inference_batch_wait_ms": 0.0,
@@ -2010,7 +1943,7 @@ def run_arena(
         "inference_by_model": inference_by_model,
         "inference": {
             "requests": inference_request_count,
-            "rows": sum(batch_rows),
+            "rows": int(batch_rows.total),
             "forward_calls": len(batch_rows),
             "cuda_graph_replays": graph_replays,
             "cuda_graph_rows": graph_rows,
@@ -2020,7 +1953,7 @@ def run_arena(
                 for role, model_hash in model_hash_by_role.items()
             },
             "batch_histogram_by_model": {
-                role: {str(rows): n for rows, n in sorted(Counter(batch_rows_by_model[model_hash]).items())}
+                role: {str(rows): n for rows, n in sorted(batch_rows_by_model[model_hash].histogram.items())}
                 for role, model_hash in model_hash_by_role.items()
             },
             "batch_rows": _batch_summary(batch_rows),
@@ -2078,11 +2011,12 @@ def run_arena(
         "model_forward_ms": _numeric_summary(model_forward_ms),
         "d2h_ms": _numeric_summary(d2h_ms),
         "inference_timing_split": {
-            "queue_scope": "per batch: first broker receipt to dispatch; exclusive wall-time buckets",
+            "queue_scope": "per batch: first broker receipt to dispatch; exclusive wall-time buckets over bounded service history",
             "batch_fill_idle_ms": _numeric_summary(batch_fill_ms),
             "waiting_on_previous_gpu_call_ms": _numeric_summary(busy_service_ms),
             "ready_dispatch_idle_ms": _numeric_summary(ready_idle_ms),
             "broker_cpu_prepare_ms": _numeric_summary(cpu_prepare_ms),
+            "cpu_prepare_gpu_overlap_ms": _numeric_summary(preparation_overlap_ms),
             "response_cpu_delivery_ms": _numeric_summary(reply_ms),
             "previous_delivery_overlap_ms": _numeric_summary(reply_overlap_ms),
             "previous_delivery_join_ms": _numeric_summary(reply_join_ms),
@@ -2091,7 +2025,7 @@ def run_arena(
         "throughput_phases": _throughput(completed_at, started, process_started_at),
         "model_forward_time_ms_by_model": {
             role: _numeric_summary(
-                [value * 1000.0 for value in model_forward_time_sec[model_hash]]
+                model_forward_time_ms[model_hash]
             )
             for role, model_hash in model_hash_by_role.items()
         },
@@ -2195,7 +2129,7 @@ def run_arena(
         summary["external_player"] = external_player.to_dict()
         summary["external_comparison"] = external_report(
             records, wall_time=wall_time, simulations=profile.simulations,
-            go_rows=sum(batch_rows), daoqi=analysis.measurements(), gpu_memory=gpu_memory,
+            go_rows=int(batch_rows.total), daoqi=analysis.measurements(), gpu_memory=gpu_memory,
             gpu_utilization=gpu_utilization,
         )
         if profile.profile_id == "torus16":
@@ -2228,6 +2162,8 @@ def run_arena(
                 "strict_production": config.strict_production,
                 "cuda_graphs": config.cuda_graphs,
                 "inference_device_timing": config.inference_device_timing,
+                "prefetch_batches": config.prefetch_batches,
+                "prefetch_h2d": config.prefetch_h2d,
                 "strict_performance": config.strict_performance,
             },
             "telemetry": telemetry,

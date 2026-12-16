@@ -241,3 +241,26 @@ def generate_shard(selfplay, model, actor, *, play, run_id, generation, offset, 
             for record in result.records for p in record.positions):
         raise ValueError("Fixed MCTS budget or position eligibility mismatch")
     return result
+
+
+def training_batches(waves, plan, continuous):
+    """Group consecutive single-condition waves without changing replay partition."""
+    items = []
+    key = None
+    for wave in waves:
+        if not continuous or len(wave) != 1:
+            if items:
+                yield len(items) > 1, items
+                items = []
+            yield False, wave
+            continue
+        offset, number, board, first = wave[0]
+        budget = plan.shard_budgets[offset] if plan is not None else None
+        condition = board, budget
+        if items and condition != key:
+            yield len(items) > 1, items
+            items = []
+        items.append(wave[0])
+        key = condition
+    if items:
+        yield len(items) > 1, items

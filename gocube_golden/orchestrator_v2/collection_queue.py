@@ -99,7 +99,7 @@ class QueueJournal:
         if game is None:
             self.failed.setdefault(slot, []).append(diagnostic)
         else:
-            self.valid[slot] = item
+            self.valid[slot] = (path, diagnostic["id"], item["seed"])
 
     def publish(self, mix, output, identity):
         """Same replay keys, stable offsets and row order as the legacy generator."""
@@ -109,7 +109,7 @@ class QueueJournal:
             shard = output / "replay" / (batch + ".pt")
             report = output / "metrics" / (batch + ".json")
             slots = range(offset, offset + n)
-            rows = [self.valid[i] for i in slots]
+            rows = [torch.load(self.valid[i][0], map_location="cpu", weights_only=True) for i in slots]
             games = [r["game"] for r in rows]
             traces = [r["trace"] for r in rows]
             diagnostics = [d for i in slots for d in self.failed.get(i, [])] + [r["diagnostic"] for r in rows]
@@ -206,7 +206,7 @@ def run_queue(plan, generation, mix, original, actor, source, provenance, output
         def completed(record, active):
             tail.observe(active)
             index = lookup.pop(record.game_id)
-            while futures and futures[0].done():
+            while futures and (len(futures) >= 16 or futures[0].done()):
                 futures.popleft().result()
             futures.append(writer.submit(save, index, record, active))
 
@@ -221,7 +221,12 @@ def run_queue(plan, generation, mix, original, actor, source, provenance, output
                     device=plan["execution"]["device"], referee_options={"referee": journal.referee},
                     active_games_per_worker=(capacity + workers - 1) // workers,
                     total_active_contexts=capacity, inference_batch_cap=gpu,
-                    on_record=completed, drain_requested=requested)
+                    inference_batch_wait_ms=plan["execution"].get("inference_batch_wait_ms", 1.0),
+                    prefetch_batches=plan["execution"].get("prefetch_batches", False),
+                    prefetch_h2d=plan["execution"].get("prefetch_h2d", False),
+                    inference_device_timing=plan["execution"].get("inference_device_timing", False),
+                    cuda_graphs=plan["execution"].get("cuda_graphs"),
+                    on_record=completed, drain_requested=requested, retain_records=False)
             except BatchSuspended:
                 for future in futures:
                     future.result()
@@ -229,7 +234,7 @@ def run_queue(plan, generation, mix, original, actor, source, provenance, output
                 raise RuntimeError("Collection drained without a control request")
             for future in futures:
                 future.result()
-        if lookup or len(result.records) != len(indices):
+        if lookup or result.telemetry["games_completed"] != len(indices):
             raise RuntimeError("Missing self-play completions")
         last = tail.last
         telemetry = result.telemetry
@@ -237,7 +242,10 @@ def run_queue(plan, generation, mix, original, actor, source, provenance, output
                          idle_slot_seconds=tail.idle_slot_seconds,
                          peak_active=telemetry["peak_concurrent_search_contexts"],
                          gpu_batch_cap=telemetry["inference_batch_cap"],
-                         engine_seconds=telemetry["wall_time_sec"]))
+                         engine_seconds=telemetry["wall_time_sec"],
+                         inference_timing=telemetry.get("inference_timing_split"),
+                         batch_histogram=telemetry.get("batch_histogram"),
+                         cuda_graph_outcomes=telemetry.get("cuda_graph_outcomes_by_rows")))
 
     try:
         if first:
@@ -254,7 +262,7 @@ def run_queue(plan, generation, mix, original, actor, source, provenance, output
         artifacts, positions = journal.publish(mix, output, identity)
         elapsed = last - start if start is not None else 0.0
         metrics = dict(common, resumed=resumed, active_limit=capacity, actor_sha256=journal.actor_hash,
-                       game_seeds={row["diagnostic"]["id"]: row["seed"] for row in journal.valid.values()},
+                       game_seeds={game_id: seed for _, game_id, seed in journal.valid.values()},
                        initial_valid=initial, valid_games=n, engine_calls=runs,
                        last_valid_seconds=elapsed, games_per_hour=(n - initial) * 3600 / elapsed if elapsed else None,
                        tail_seconds=sum(r["tail_seconds"] for r in runs),
