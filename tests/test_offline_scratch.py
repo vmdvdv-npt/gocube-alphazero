@@ -750,3 +750,16 @@ def test_offline_komi_only_from_trained_v5(tmp_path):
     adam = after["optimizer_state_dict"]
     for group in adam["param_groups"]:
         assert adam["state"][group["params"][0]]["step"] == (4 if group["name"] == "komi_input.weight" else 0)
+    from gocube_golden.torus9_five_channel_training import OrdinaryTrainer
+    opts = dict(seed=cfg["training_seed"], learning_rate=.0005, batch_size=2)
+    for mode in ("komi_only", "full"):
+        loaded = OrdinaryTrainer(root / "checkpoints/S4.pt", parameter_mode=mode, **opts)
+        assert loaded.clock_origin["komi_input.weight"] == 4
+        assert loaded.clock_origin["input_projection.weight"] == 0
+        assert loaded.model.input_projection.weight.requires_grad == (mode == "full")
+    frozen = next(g for g in adam["param_groups"] if g["name"] != "komi_input.weight")
+    adam["state"][frozen["params"][0]]["exp_avg"].fill_(.1)
+    bad = tmp_path / "bad.pt"
+    save_torch(bad, after)
+    with pytest.raises(ValueError, match="zero Adam moments"):
+        OrdinaryTrainer(bad, **opts)

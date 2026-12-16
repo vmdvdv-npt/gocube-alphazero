@@ -1518,7 +1518,7 @@ Policy Surprise weight. This provenance does not change either sampler or Adam.
 маркера ломают contract test и блокируют новый запуск. Старые job продолжают
 исполняться на своём прежнем commit; новую инструкцию читайте вместе с этим pin.
 
-<!-- reviewed-interface-sha256: 082f7f8c2dd42d4927231af00ca1ec4f97bcf42cfc9a7f14685c49d3f83bcebf -->
+<!-- reviewed-interface-sha256: 1b42fe7e71c06a815178f1da2a70c69c92582126b15465ceefd370d7939cc797 -->
 
 ## Архивный режим replay_budget
 
@@ -1835,7 +1835,10 @@ LR используется среднее значение validation с зад
 и обновляет только `komi_input.weight`. Головы и блоки остаются замороженными.
 В отчёте `initial_validation` содержит исходные метрики. Лучший из обученных
 чекпоинтов выбирается по validation. Без parameter_mode для инициализации
-по-прежнему разрешён только S0.
+по-прежнему разрешён только S0. При переходе на online счётчик Adam входа
+коми продолжается с выбранного шага. У замороженных параметров счётчики
+и моменты равны нулю. Для сохранения заморозки укажите в новом задании
+`training.parameter_mode: komi_only` явно.
 
 ### Обучение со свежими партиями
 
