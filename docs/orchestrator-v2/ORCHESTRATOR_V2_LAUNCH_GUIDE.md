@@ -96,6 +96,13 @@ Adam, создания checkpoint и запуска арен. Для друго�
 `run_id`. Старый вход `dataset_only` удалён вместе с отдельным пилотом
 и фиксированным расписанием коми.
 
+Для последовательного сбора V5 укажите `self_play.generate_only: true` и
+`self_play.komi_cycle: [1.5, 2.5, 3.5, 4.5, 5.5, 6.5]` без `komi` и `komi_mix`.
+При `training.games_per_iteration: 128` на Torus9 все workers играют 128 партий
+на одном коми. Следующая итерация переходит к следующему значению списка.
+После последнего значения цикл повторяется с первого. При `training.iterations: null`
+сбор продолжается до остановки. Веса остаются замороженными.
+
 Пример секции для обоих вариантов задания V5 с Golden-2 и MCTS.
 
 ```json
@@ -1518,7 +1525,7 @@ Policy Surprise weight. This provenance does not change either sampler or Adam.
 маркера ломают contract test и блокируют новый запуск. Старые job продолжают
 исполняться на своём прежнем commit; новую инструкцию читайте вместе с этим pin.
 
-<!-- reviewed-interface-sha256: 90b02a5eb84ce6f49dae85d5d769cdd36b007b656298bba28929e379de2a013d -->
+<!-- reviewed-interface-sha256: 01c8ea77a38cf65b11ef4421ae9e246c2e89ec6a957fc5c57f40726a9c902853 -->
 
 ## Архивный режим replay_budget
 
