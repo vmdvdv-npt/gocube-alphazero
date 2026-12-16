@@ -107,8 +107,11 @@ class ArenaExecutionConfig:
     inference_device_timing: bool = False
     prefetch_batches: bool = False
     prefetch_h2d: bool = False
+    inference_profile: str = "auto"
 
     def validate_base(self) -> None:
+        from gocube_golden.inference_queue import validate_inference_profile
+        validate_inference_profile(vars(self))
         if type(self.prefetch_h2d) is not bool or (self.prefetch_h2d and not self.prefetch_batches):
             raise ValueError("Arena prefetch_h2d requires prefetch_batches")
         if type(self.prefetch_batches) is not bool:
@@ -1784,6 +1787,8 @@ def run_arena(
         len(row.get("action_trace", ()))
         for row in records
     )
+    simulations = sum(int(move.get("simulations", 0))
+                      for row in records for move in row.get("action_trace", ()))
     telemetry: dict[str, object] = {
         "arena_engine": CANONICAL_ARENA_ENGINE,
         "arena_profile": profile.profile_id,
@@ -2068,6 +2073,9 @@ def run_arena(
         "gpu_memory_used_mib": gpu_memory.get("mean"),
         "moves": total_moves,
         "moves_per_sec": total_moves / wall_time if wall_time else 0.0,
+        "search_simulations": simulations or None,
+        "search_simulations_per_second": simulations / wall_time if wall_time and simulations else None,
+        "valid_games_per_hour": int(summary["valid_games"]) * 3600. / wall_time if wall_time else 0.0,
         "games_per_hour": (
             len(records) * 3600.0 / wall_time if wall_time else 0.0
         ),
@@ -2166,6 +2174,7 @@ def run_arena(
                 "inference_device_timing": config.inference_device_timing,
                 "prefetch_batches": config.prefetch_batches,
                 "prefetch_h2d": config.prefetch_h2d,
+                "inference_profile": config.inference_profile,
                 "strict_performance": config.strict_performance,
             },
             "telemetry": telemetry,

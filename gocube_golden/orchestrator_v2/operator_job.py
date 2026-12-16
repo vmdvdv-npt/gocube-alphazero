@@ -45,7 +45,7 @@ TRAINING_DEFAULTS = {
 }
 ARENA_DEFAULTS = {"every_iterations": 5, "games": 192, "mcts_simulations": 128}
 EXECUTION_DEFAULTS = {"device": "cuda", "workers": 16}
-SELFPLAY_EXECUTION_OPTIONS = {"prefetch_batches", "prefetch_h2d", "overlap_delivery", "cuda_graphs", "inference_device_timing", "continuous_selfplay_queue",
+SELFPLAY_EXECUTION_OPTIONS = {"inference_profile", "prefetch_batches", "prefetch_h2d", "overlap_delivery", "cuda_graphs", "inference_device_timing", "continuous_selfplay_queue",
                               "active_games_per_worker", "total_active_contexts",
                               "inference_batch_cap", "inference_batch_wait_ms"}
 ARENA_RUN_MASTER_SEED = 2026092902
@@ -151,13 +151,15 @@ def _arena(value, *, defaults=ARENA_DEFAULTS):
 def _execution_settings(value):
     defaults = {"workers": 8, "games_per_worker": 8, "inference_batch_rows": 64,
                 "inference_batch_wait_ms": 4.0, "cuda_graphs": False, "inference_device_timing": False,
-                "prefetch_batches": False, "prefetch_h2d": False}
+                "prefetch_batches": False, "prefetch_h2d": False, "inference_profile": "auto"}
     result = {**defaults, **_object(value, set(defaults), "Arena execution")}
     for key in ("workers", "games_per_worker", "inference_batch_rows"):
         _integer(result[key], f"Arena execution.{key}")
     for flag in ("cuda_graphs", "inference_device_timing", "prefetch_batches", "prefetch_h2d"):
         if type(result[flag]) is not bool:
             raise ValueError(f"Arena execution.{flag} must be boolean")
+    from ..inference_queue import validate_inference_profile
+    validate_inference_profile(result)
     if result["prefetch_h2d"] and not result["prefetch_batches"]:
         raise ValueError("Arena prefetch_h2d requires prefetch_batches")
     wait = result["inference_batch_wait_ms"]
@@ -171,7 +173,7 @@ def _execution_settings(value):
 def _match_execution(value, defaults, *, diagnostic=False):
     settings = {"workers": 16, "games_per_worker": 4, "inference_batch_rows": 64,
                 "inference_batch_wait_ms": 1.0, "cuda_graphs": False, "inference_device_timing": False,
-                "prefetch_batches": False, "prefetch_h2d": False, **defaults}
+                "prefetch_batches": False, "prefetch_h2d": False, "inference_profile": "auto", **defaults}
     result = _execution_settings({**settings, **_object(value, set(settings), "Arena execution")})
     if not diagnostic:
         from tools.arena_profiles.torus9 import PRODUCTION_MIN_BATCH_ROWS, PRODUCTION_WORKERS

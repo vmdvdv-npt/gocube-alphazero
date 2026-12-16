@@ -60,6 +60,8 @@ def _format_selfplay(event: OperatorEvent) -> str:
     for label, key in (("Valid games", "valid_games"), ("Positions", "positions"),
                        ("Replay", "replay"), ("Error", "error_code")):
         _line(lines, label, data.get(key))
+    from ..inference_queue import inference_lines
+    lines.extend(inference_lines(data.get("inference")))
     _line(lines, "Action", event.action_id)
     return "\n".join(lines)
 
@@ -100,6 +102,8 @@ def _format_arena(event: OperatorEvent) -> str:
         ("Mean batch", "inference_mean_batch_rows"),
     ):
         _line(lines, label, payload.get(key))
+    from ..inference_queue import inference_lines
+    lines.extend(inference_lines(payload.get("inference")))
     if event.event_type == "ARENA_FAILED":
         _line(lines, "Error", payload.get("error_code", payload.get("error")))
     return "\n".join(lines)
@@ -173,6 +177,8 @@ def format_event(event: OperatorEvent, *, max_chars: int = DEFAULT_MESSAGE_BUDGE
             label = key.replace("_", " ").title()
             if isinstance(value, (str, int, float, bool)):
                 _line(lines, label, value)
+        from ..inference_queue import inference_lines
+        lines.extend(inference_lines(event.payload.get("inference")))
         _line(lines, "Evidence", event.evidence_refs[0].get("ref") if event.evidence_refs else None)
         text = "\n".join(lines)
     limit = max(128, int(max_chars))

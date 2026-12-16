@@ -973,6 +973,7 @@ class SelfPlayEngine:
         on_record: Callable[[object, int], None] | None = None,
         drain_requested: Callable[[], bool] | None = None,
         retain_records: bool = True,
+        release_committed_ids: Callable[[], Sequence[str]] | None = None,
     ) -> tuple[object, ...]:
         from gocube_golden.orchestrator_v2.execution_permit import require_engine_execution
         from gocube_golden.orchestrator_v2.pause import SUSPEND
@@ -1117,6 +1118,18 @@ class SelfPlayEngine:
             raise
 
         completed: dict[str, object] = {}
+        released_records = 0
+
+        def release_committed():
+            nonlocal released_records
+            if release_committed_ids is not None:
+                for key in release_committed_ids():
+                    if key not in completed:
+                        raise RuntimeError("Replay writer acknowledged a game not yet completed")
+                    if completed[key] is not None:
+                        completed[key] = None
+                        released_records += 1
+
         failures: list[dict[str, object]] = []
         active = peak = 0
         active_samples: list[int] = []
@@ -1127,7 +1140,7 @@ class SelfPlayEngine:
         peak_processes = 0
         game_cpu_seconds = 0.0
         worker_process_cpu: dict[int, float] = {}
-        moves = technical = 0
+        moves = technical = simulations = neural_evaluations = 0
 
         draining = False
 
@@ -1231,6 +1244,8 @@ class SelfPlayEngine:
                     if record_metrics is not None:
                         metrics = record_metrics(record)
                         moves += int(metrics.get("moves", 0))
+                        simulations += int(metrics.get("simulations") or 0)
+                        neural_evaluations += int(metrics.get("neural_evaluations") or 0)
                         technical += int(bool(metrics.get("technical", False)))
                     if progress_callback is not None:
                         progress_callback(len(completed), len(ids))
@@ -1243,6 +1258,7 @@ class SelfPlayEngine:
                     assign_next(int(worker_id))
                     if on_record is not None:
                         on_record(record, len(ids) - len(pending) - len(completed))
+                    release_committed()
                     if len(completed) == len(ids):
                         send_stops()
                 else:
@@ -1277,6 +1293,7 @@ class SelfPlayEngine:
         service.stop()
         teardown_wall_time = max(0.0, time.perf_counter() - teardown_started)
 
+        release_committed()
         if draining:
             raise BatchSuspended(completed, suspended)
 
@@ -1286,7 +1303,7 @@ class SelfPlayEngine:
         if len(worker_process_cpu) != count:
             raise SelfPlayEngineError(f"self-play worker CPU telemetry incomplete: {len(worker_process_cpu)}/{count}")
         process_tree_cpu_seconds = worker_cpu_seconds + parent_cpu_seconds
-        result = tuple(completed[game_id] for game_id in ids) if retain_records else ()
+        result = tuple(completed[game_id] for game_id in ids if completed[game_id] is not None) if retain_records else ()
         game_count = len(completed)
         active_summary = _summary(active_samples)
         tail_duration = (
@@ -1328,7 +1345,12 @@ class SelfPlayEngine:
             "games_completed": game_count,
             "games_failed": len(failures),
             "technical_games": technical,
+            "released_replay_records": released_records,
             "total_moves": moves,
+            "search_simulations": simulations,
+            "search_simulations_per_second": simulations / wall_s if wall_s > 0 and simulations else None,
+            "neural_evaluations": neural_evaluations,
+            "valid_games_per_hour": (game_count - technical) * 3600. / wall_s if wall_s > 0 else 0.0,
             "games_per_sec": game_count / wall_s if wall_s > 0 else 0.0,
             "moves_per_sec": moves / wall_s if wall_s > 0 else 0.0,
             "wall_time_sec": wall_s,

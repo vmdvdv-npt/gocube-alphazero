@@ -309,6 +309,8 @@ def _torus9_record_metrics(record: object) -> Mapping[str, object]:
         raise TypeError("Torus9 worker returned the wrong record type")
     return {
         "moves": len(record.final_action_trace),
+        "simulations": sum(p.search_simulations or 0 for p in record.positions),
+        "neural_evaluations": record.nn_evaluations,
         "technical": record.technical_termination is not None,
     }
 

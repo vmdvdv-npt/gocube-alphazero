@@ -216,6 +216,7 @@ class BatchPrefetch:
 
 def validate_execution_resources(execution):
     """Resource limits independent of routing, observation shape and game rules."""
+    validate_inference_profile(execution)
     for key in ("prefetch_batches", "prefetch_h2d", "overlap_delivery", "cuda_graphs", "inference_device_timing", "continuous_selfplay_queue"):
         if key in execution and type(execution[key]) is not bool:
             raise ValueError(f"execution.{key} must be boolean")
@@ -233,3 +234,109 @@ def validate_execution_resources(execution):
     total = execution.get("total_active_contexts", slots * execution["workers"])
     if total > slots * execution["workers"] or min(slots, total) > cap:
         raise ValueError("Inference shared ticket width or total context cap is incompatible with execution")
+
+
+class FairDeviceLane:
+    """Serialize ready owners on one CUDA device, in admission order."""
+
+    def __init__(self):
+        self.condition = threading.Condition()
+        self.waiters = deque()
+
+    def __enter__(self):
+        token = object()
+        with self.condition:
+            self.waiters.append(token)
+            try:
+                self.condition.wait_for(lambda: self.waiters[0] is token)
+            except BaseException:
+                self.waiters.remove(token)
+                self.condition.notify_all()
+                raise
+        return self
+
+    def __exit__(self, *exc):
+        with self.condition:
+            self.waiters.popleft()
+            self.condition.notify_all()
+
+
+_device_lanes = {}
+_device_lanes_lock = threading.Lock()
+
+
+def fair_device_lane(device):
+    with _device_lanes_lock:
+        return _device_lanes.setdefault(device, FairDeviceLane())
+
+
+INFERENCE_FLAGS = ("prefetch_batches", "prefetch_h2d", "overlap_delivery",
+                   "cuda_graphs", "continuous_selfplay_queue")
+
+
+def validate_inference_profile(settings):
+    profile = settings.get("inference_profile", "auto")
+    if profile not in ("auto", "baseline"):
+        raise ValueError("inference_profile must be auto or baseline")
+    if profile == "baseline" and any(settings.get(flag) for flag in INFERENCE_FLAGS):
+        raise ValueError("baseline cannot enable experimental inference flags")
+    return profile
+
+
+def inference_selection(settings, *, mode, contexts=None, batch_cap=None,
+                        continuous=False, observed_graph=None):
+    """Settings and evidence summaries; no probing or device work on startup."""
+    profile = validate_inference_profile(settings)
+    start_flags = {}
+    for flag in INFERENCE_FLAGS:
+        value = settings.get(flag)
+        if flag == "continuous_selfplay_queue" and continuous:
+            status, reason = "ON", "resolved_collection_queue"
+        elif flag == "overlap_delivery" and mode == "arena":
+            status, reason = "ON", "existing_arena_delivery"
+        elif flag == "cuda_graphs" and value is True:
+            status, reason = "AUTO", "try_compatible_exact_shapes"
+        elif flag == "cuda_graphs" and value is None and profile == "auto" and mode != "arena":
+            status, reason = "LEGACY IF ELIGIBLE", "pinned_baseline_policy_until_a_b"
+        else:
+            status = "ON" if value else "OFF"
+            reason = "operator_override" if value is not None else (
+                "baseline" if profile == "baseline" else "not_yet_qualified")
+        start_flags[flag] = {"requested": value, "resolved": status, "reason": reason}
+    result = dict(engine="Universal", profile=profile.upper(), flags=start_flags,
+                  active_contexts=contexts, gpu_batch_cap=batch_cap)
+    if observed_graph is not None:
+        result["graph_outcomes"] = observed_graph
+    return result
+
+
+def graph_facts(outcomes):
+    from collections import Counter
+    combined = Counter()
+    for counts in outcomes:
+        for key, value in counts.items():
+            combined[key] += int(value)
+    total = sum(combined.values())
+    replays = combined.pop("replay", 0)
+    return {"graph_batches": replays, "eager_batches": total - replays, "total_batches": total,
+            "eager_reasons": dict(combined)}
+
+
+def inference_lines(selection):
+    if not selection:
+        return []
+    flags = selection.get("flags", {})
+    labels = (("prefetch_batches", "CPU prefetch"), ("prefetch_h2d", "Async H2D"),
+              ("overlap_delivery", "Delivery overlap"), ("cuda_graphs", "CUDA Graph"),
+              ("continuous_selfplay_queue", "Continuous queue"))
+    setting = " · ".join(f"{label}: {flags.get(key, {}).get('resolved', '?')}" for key, label in labels)
+    lines = [f"Inference: {selection['engine']} · {selection['profile']}", setting]
+    if selection.get("active_contexts") is not None:
+        lines.append(f"Active contexts: {selection['active_contexts']} · GPU batch cap: {selection['gpu_batch_cap']}")
+    facts = selection.get("graph_outcomes") or {}
+    if facts.get("total_batches"):
+        graph, eager = facts["graph_batches"], facts["eager_batches"]
+        lines.append(f"Graph used: {graph}/{graph + eager} · Eager: {eager}")
+        if facts["eager_reasons"]:
+            lines.append("Eager reasons: " + ", ".join(f"{key}={n}" for key, n in sorted(facts["eager_reasons"].items())))
+    return lines

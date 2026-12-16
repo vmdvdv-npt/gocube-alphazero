@@ -244,23 +244,29 @@ def generate_shard(selfplay, model, actor, *, play, run_id, generation, offset, 
 
 
 def training_batches(waves, plan, continuous):
-    """Group consecutive single-condition waves without changing replay partition."""
-    items = []
-    key = None
+    """Coalesce ordered waves only while every condition keeps its worker share.
+
+    The signature includes both board/komi and search budget. The original
+    wave order is retained for replay and validation after all lanes finish.
+    """
+    pending = []
+    signature = None
+
+    def emit(group):
+        if len(group) == 1:
+            return False, group[0]
+        return True, group
+
     for wave in waves:
-        if not continuous or len(wave) != 1:
-            if items:
-                yield len(items) > 1, items
-                items = []
+        if not continuous:
             yield False, wave
             continue
-        offset, number, board, first = wave[0]
-        budget = plan.shard_budgets[offset] if plan is not None else None
-        condition = board, budget
-        if items and condition != key:
-            yield len(items) > 1, items
-            items = []
-        items.append(wave[0])
-        key = condition
-    if items:
-        yield len(items) > 1, items
+        key = tuple((board, plan.shard_budgets.get(offset) if plan is not None else None)
+                    for offset, _, board, _ in wave)
+        if pending and key != signature:
+            yield emit(pending)
+            pending = []
+        pending.append(wave)
+        signature = key
+    if pending:
+        yield emit(pending)

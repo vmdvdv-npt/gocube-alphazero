@@ -271,6 +271,12 @@ class ContinuousTrainingRunnerV2(_core.ContinuousTrainingRunnerV2):
             acknowledge_stopped_execution=acknowledge_stopped_execution,
         )
         if getattr(self._event_sink, "structured", False):
+            report_path = child.owner_root / "training" / f"iter-{child.generation:02d}.json"
+            try:
+                report = json.loads(report_path.read_text())
+                inference = report.get("performance", {}).get("inference")
+            except (OSError, ValueError, TypeError):
+                inference = None
             self._event_sink.publish(
                 OperatorEvent.create(
                     EventType.GENERATION_COMMITTED,
@@ -282,6 +288,7 @@ class ContinuousTrainingRunnerV2(_core.ContinuousTrainingRunnerV2):
                         "lineage_id": self.config.lineage_id,
                         "generation": child.generation,
                         "checkpoint": child.ref.to_dict(),
+                        **({"inference": inference} if inference else {}),
                     },
                     evidence_refs=[
                         {"ref": str(child.owner_root / f"generation-{child.generation}.complete.json"), "kind": "generation-commit"},

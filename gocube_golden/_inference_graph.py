@@ -72,6 +72,12 @@ class CudaGraphForward:
                 return self.forward(batch)
             if self.revision is not None:
                 revision = self.revision()
+                if revision is None:
+                    self.cache.clear()
+                    self.seen.clear()
+                    self.current_revision = None
+                    self.outcome = "untracked_model_revision"
+                    return self.forward(batch)
                 if revision != self.current_revision:
                     self.cache.clear()
                     self.seen.clear()
@@ -137,12 +143,11 @@ def model_revision(model):
     well as storage/metadata so replacement, in-place mutation, device moves
     and BoardSpec/view changes invalidate a cached graph.
     """
-    def signature(t):
-        try:
-            version = t._version
-        except RuntimeError:
-            version = None  # inference tensor: storage replacement is still checked
-        return (id(t), t.data_ptr(), version, t.device, t.dtype, tuple(t.shape), tuple(t.stride()))
-    return (model.training, getattr(model, "architecture_id", None), getattr(model, "board", None),
-            tuple(signature(t) for t in model.parameters()),
-            tuple(signature(t) for t in model.buffers()))
+    tensors = (*model.parameters(), *model.buffers())
+    # Inference tensors deliberately omit version counters. Conservatively
+    # refuse to capture rather than miss an in-place mutable update.
+    if any(t.is_inference() for t in tensors):
+        return None
+    signature = tuple((id(t), t.data_ptr(), t._version, t.device, t.dtype,
+                       tuple(t.shape), tuple(t.stride())) for t in tensors)
+    return (model.training, getattr(model, "architecture_id", None), getattr(model, "board", None), signature)

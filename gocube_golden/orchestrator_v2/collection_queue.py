@@ -17,6 +17,7 @@ from ..torus9_adaptation import game_targets, save_torch, selfplay, validate_gam
 from ..torus9_selfplay import torus9_game_seed
 from .board_mix import game_identity, generate_shard
 from .execution_permit import active_authority, announced_selfplay
+from ..inference_queue import inference_selection, graph_facts
 
 
 class QueueJournal:
@@ -176,10 +177,14 @@ def run_queue(plan, generation, mix, original, actor, source, provenance, output
     action = f"{plan['run_id']}:{tag}-k{actor.board.komi}"
 
     def event(phase, active, **fields):
+        graph = graph_facts(counts for run in runs for counts in (run.get("cuda_graph_outcomes") or {}).values())
+        infer = inference_selection(plan["execution"], mode="collection", contexts=min(capacity, n),
+                                   batch_cap=gpu, continuous=mode=="continuous",
+                                   observed_graph=graph if phase == "COMPLETED" else None)
         return operator_event("SELF_PLAY_" + phase, topology=plan["lineage_topology"],
                               owner_type="lineage", owner_id=plan["run_id"],
                               action_id=action + (f":from-{len(journal.paths)}" if phase == "STARTED" else ""),
-                              payload=dict(common, active_games=active, saved_games=len(journal.valid), **fields),
+                              payload=dict(common, active_games=active, saved_games=len(journal.valid), inference=infer, **fields),
                               execution_code_commit=owner.code_identity)
 
     if shutil.disk_usage(output).free < 10 * 2**30:
@@ -226,7 +231,7 @@ def run_queue(plan, generation, mix, original, actor, source, provenance, output
                     prefetch_h2d=plan["execution"].get("prefetch_h2d", False),
                     overlap_delivery=plan["execution"].get("overlap_delivery", False),
                     inference_device_timing=plan["execution"].get("inference_device_timing", False),
-                    cuda_graphs=plan["execution"].get("cuda_graphs"),
+                    cuda_graphs=(False if plan["execution"].get("inference_profile") == "baseline" else plan["execution"].get("cuda_graphs")),
                     on_record=completed, drain_requested=requested, retain_records=False)
             except BatchSuspended:
                 for future in futures:
@@ -244,6 +249,9 @@ def run_queue(plan, generation, mix, original, actor, source, provenance, output
                          peak_active=telemetry["peak_concurrent_search_contexts"],
                          gpu_batch_cap=telemetry["inference_batch_cap"],
                          engine_seconds=telemetry["wall_time_sec"],
+                         moves_per_second=telemetry.get("moves_per_sec"),
+                         search_simulations_per_second=telemetry.get("search_simulations_per_second"),
+                         inference_rows_per_second=telemetry.get("inference_rows_per_sec"),
                          inference_timing=telemetry.get("inference_timing_split"),
                          batch_histogram=telemetry.get("batch_histogram"),
                          cuda_graph_outcomes=telemetry.get("cuda_graph_outcomes_by_rows")))

@@ -217,7 +217,7 @@ def selfplay(model, *, checkpoint, run_id, ids, seed, device='cuda', workers=16,
              active_games_per_worker=4, total_active_contexts=None, inference_batch_cap=64,
              on_record=None, drain_requested=None, inference_batch_wait_ms=1.0,
              prefetch_batches=False, inference_device_timing=False, cuda_graphs=None,
-             committed_game_ids=(), retain_records=True, prefetch_h2d=False, overlap_delivery=False):
+             committed_game_ids=(), retain_records=True, prefetch_h2d=False, overlap_delivery=False, release_committed_ids=None):
     from gocube_golden.orchestrator_v2.execution_permit import require_engine_execution
     require_engine_execution('gocube_golden/torus9_adaptation.py:selfplay', action='selfplay',
                              topology=getattr(model, 'board', TORUS9).name)
@@ -239,14 +239,26 @@ def selfplay(model, *, checkpoint, run_id, ids, seed, device='cuda', workers=16,
     # until this shard ends, before the trainer can mutate shared parameters.
     if inference_device_timing:
         adapter.owner._measure_device = adapter.device.type == "cuda"
+    if prefetch_batches or overlap_delivery or cuda_graphs is True:
+        adapter.owner.use_fair_device_lane()
     if cuda_graphs is True:
         adapter.owner.enable_cuda_graphs()
     elif (cuda_graphs is None and workers == 16 and type(model) is MultiValueGraphNet and model.board.is_torus9_5ch
             and model.hidden <= 128 and model.blocks_count <= 16 and adapter.device.type == "cuda"):
         adapter.owner.enable_cuda_graphs(baseline=True)
+    actual_graph = getattr(adapter.owner, "_forward_policy_wdl_logits", None)
+    actual_graph = hasattr(actual_graph, "cache")
+    import json
+    print(json.dumps(dict(event="inference_selected", engine="Universal", active_contexts=min(
+            len(ids), total_active_contexts or workers * active_games_per_worker),
+        gpu_batch_cap=inference_batch_cap, cpu_prefetch=prefetch_batches,
+        async_h2d=bool(prefetch_h2d and adapter.device.type == "cuda"), delivery_overlap=overlap_delivery,
+        cuda_graph_selected=actual_graph, cuda_graph_requested=cuda_graphs)), flush=True)
     from .orchestrator_v2.pause import GenerationPaused
     completed, suspended = {}, {}
     options = {}
+    if release_committed_ids is not None and on_record is None:
+        raise ValueError("Durable record release requires an on_record sink")
     if not retain_records:
         if pause_signal is not None or on_record is None:
             raise ValueError("Nonretained records require a durable sink and no training snapshot")
@@ -279,6 +291,21 @@ def selfplay(model, *, checkpoint, run_id, ids, seed, device='cuda', workers=16,
                                     **({"snapshot": snapshot_factory().reference()} if saved is not None else {})})
         options.update(pause_signal=pause_signal, restored_games=suspended)
     previous = len(completed)
+    released_restored = 0
+
+    def release_live():
+        nonlocal released_restored
+        live = []
+        for key in release_committed_ids():
+            if key in completed:
+                del completed[key]
+                released_restored += 1
+            else:
+                live.append(key)
+        return live
+
+    if release_committed_ids is not None:
+        options["release_committed_ids"] = release_live
     if on_record is not None:
         for value in completed.values():
             on_record(value, 0)
@@ -295,18 +322,20 @@ def selfplay(model, *, checkpoint, run_id, ids, seed, device='cuda', workers=16,
     except BatchSuspended as batch:
         if pause_signal is None:
             raise
-        completed.update(batch.completed)
+        released = {key for key, value in batch.completed.items() if value is None}
+        completed.update({key: value for key, value in batch.completed.items() if key not in released})
         suspended.update(batch.suspended)
         for key in completed:
             suspended.pop(key, None)
         snapshot = snapshot_factory()
         snapshot.save(lambda stream: pickle.dump((adapter.worker_context, completed, suspended),
                                                   stream, protocol=5))
-        raise GenerationPaused({"stage": "selfplay", "completed_games": offset + len(completed),
+        raise GenerationPaused({"stage": "selfplay", "completed_games": offset + len(completed) + len(released) + released_restored + len(committed_game_ids),
                                 "saved_games": len(suspended), "snapshot": snapshot.reference()}) from None
     if previous:
         completed.update({record.game_id: record for record in result.records})
-        result = CooperativeSelfPlayResult(tuple(completed[key] for key in sorted(ids)), result.telemetry)
+        result = CooperativeSelfPlayResult(tuple(completed[key] for key in sorted(ids) if key in completed),
+                                           result.telemetry)
         result.telemetry["previously_completed_games"] = previous
     result.telemetry.update(
         tree_reuse=tree_reuse,

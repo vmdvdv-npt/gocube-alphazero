@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from ..torus9_pcr import search_description
+from ..inference_queue import inference_selection, inference_lines
 
 
 def _pick(mapping: object, *names: str) -> object | None:
@@ -69,6 +70,9 @@ def format_training_started(*, topology: str, lineage_id: str, parent_label: str
         _line(lines, "Search backend", _pick(self_play, "search_backend"))
         _line(lines, "Self-play seed", _pick(execution, "selfplay_master_seed"))
         _line(lines, "Contexts", contexts)
+        lines.extend(inference_lines(inference_selection(
+            execution, mode="selfplay", contexts=contexts,
+            batch_cap=execution.get("inference_batch_cap", 64))))
     lines.extend(["", "Training:"])
     if lr is not None:
         lines.append(f"LR={lr}")

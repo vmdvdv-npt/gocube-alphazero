@@ -12,15 +12,19 @@ def test_continuous_coalesces_identical_board_and_budget_only():
     waves = [[item] for item in items]
     plan = SimpleNamespace(shard_budgets={0: 512, 128: 512, 256: 128, 384: 128})
     assert list(training_batches(waves, plan, True)) == [
-        (True, items[:2]), (False, items[2:3]), (False, items[3:])]
+        (True, waves[:2]), (False, items[2:3]), (False, items[3:])]
     assert list(training_batches(waves, plan, False)) == [(False, wave) for wave in waves]
 
 
-def test_parallel_mixed_waves_are_not_reordered_or_coalesced():
+def test_parallel_mixed_waves_keep_order_and_worker_shares():
     first, second = object(), object()
     mixed = [[(0, 128, first, True), (256, 128, second, True)],
              [(128, 128, first, False), (384, 128, second, False)]]
-    assert list(training_batches(mixed, None, True)) == [(False, wave) for wave in mixed]
+    assert list(training_batches(mixed, None, True)) == [(True, mixed)]
+    tail = [(512, 128, second, False)]
+    assert list(training_batches(mixed + [tail], None, True)) == [(True, mixed), (False, tail)]
+    changed = [mixed[0], list(reversed(mixed[1]))]
+    assert list(training_batches(changed, None, True)) == [(False, wave) for wave in changed]
 
 
 def test_ordinary_pcr_generation_streams_replay_without_changing_targets(tmp_path, monkeypatch):
@@ -63,7 +67,7 @@ def test_ordinary_pcr_generation_streams_replay_without_changing_targets(tmp_pat
     monkeypatch.setattr(operator_job, "resolve_parent", lambda *a, **kw: parent)
 
     def two_shards(mix):
-        board = mix.board("9")
+        board = mix.board(next(iter(mix.games)))
         yield [(0, 3, board, True)]
         yield [(3, 3, board, False)]
 
@@ -76,7 +80,8 @@ def test_ordinary_pcr_generation_streams_replay_without_changing_targets(tmp_pat
                             "mcts_simulations": 2, "batch_size": 2},
                "execution": {"workers": 1, "active_games_per_worker": 2,
                              "prefetch_batches": streaming, "continuous_selfplay_queue": streaming},
-               "self_play": {"board_mix": {"9": 1}, "referee": "golden-2", "search_mode": "pcr",
+               "self_play": {"board_mix": {"9": 1}, "komi_schedule": {"1.5": 1, "2.5": 1},
+                             "referee": "golden-2", "search_mode": "pcr",
                              "pcr": {"cheap_simulations": 1, "full_simulations": 2, "full_probability": .995}}}
         plan = operator_job.compile_job(raw, runs_root=runs)
         cfg = plan["workflow"]["steps"][0]["config"]["effective_config"]
