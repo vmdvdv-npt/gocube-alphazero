@@ -58,6 +58,11 @@ class BatchedPolicyWDLInferenceOwner:
         if callable(eval_method):
             eval_method()
 
+    def _enable_selfplay_graphs(self):
+        from ._selfplay_graph import _GraphForward
+        if self.device.type == "cuda" and self._forward_policy_wdl_logits is self.model:
+            self._forward_policy_wdl_logits = _GraphForward(self.model)
+
     def _default_forward(self, batch: Any) -> object:
         forward = getattr(self.model, "forward", None)
         if not callable(forward):

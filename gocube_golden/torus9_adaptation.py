@@ -231,6 +231,11 @@ def selfplay(model, *, checkpoint, run_id, ids, seed, device='cuda', workers=16,
                                         seed=seed, device=device, simulations=simulations,
                                         search_mode=search_mode, pcr=pcr, tree_reuse=tree_reuse,
                                         referee=referee, daoqi_oracle=daoqi_oracle, search_backend=search_backend)
+    # Full worker allocation excludes concurrent komi waves. Graphs live only
+    # until this shard ends, before the trainer can mutate shared parameters.
+    if (workers == 16 and type(model) is MultiValueGraphNet and model.board.is_torus9_5ch
+            and model.hidden <= 128 and model.blocks_count <= 16 and adapter.device.type == "cuda"):
+        adapter.owner._enable_selfplay_graphs()
     from .orchestrator_v2.pause import GenerationPaused
     completed, suspended = {}, {}
     options = {}
