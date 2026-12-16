@@ -9,7 +9,8 @@ Game/topology semantics live in ArenaProfile adapters under tools/arena_profiles
 
 from __future__ import annotations
 
-from collections import deque
+from bisect import bisect_right
+from collections import Counter, deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -97,8 +98,14 @@ class ArenaExecutionConfig:
     early_gate_enabled: bool = True
     early_gate_min_forwards: int = 128
     early_gate_min_wall_sec: float = 5.0
+    cuda_graphs: bool = False
+    inference_device_timing: bool = False
 
     def validate_base(self) -> None:
+        if type(self.inference_device_timing) is not bool:
+            raise ValueError("Arena inference_device_timing must be boolean")
+        if type(self.cuda_graphs) is not bool:
+            raise ValueError("Arena cuda_graphs must be boolean")
         if self.games <= 0 or self.games % 2:
             raise ValueError("Arena games must be a positive even number")
         if self.workers <= 0 or self.games_per_worker <= 0:
@@ -382,6 +389,60 @@ def _percentile_float(values: Sequence[float], fraction: float) -> float:
         max(0, math.ceil(fraction * len(ordered)) - 1),
     )
     return ordered[index]
+
+
+class _ServiceTimeline:
+    """Overlap against previous synchronous GPU calls, without scanning history."""
+
+    def __init__(self):
+        self.starts = []
+        self.ends = []
+        self.prefix = [0.0]
+
+    def append(self, start, end):
+        self.starts.append(start)
+        self.ends.append(end)
+        self.prefix.append(self.prefix[-1] + end - start)
+
+    def until(self, at):
+        complete = bisect_right(self.ends, at)
+        total = self.prefix[complete]
+        if complete < len(self.starts):
+            total += max(0.0, at - self.starts[complete])
+        return total
+
+    def overlap(self, start, end):
+        return max(0.0, self.until(end) - self.until(start))
+
+
+def _batch_ready_at(queue, cap, wait_s):
+    first = queue.first_broker_received_at
+    if first is None:
+        raise ValueError("Cannot time an empty queue")
+    deadline = first + wait_s
+    if queue.rows < cap:
+        return deadline
+    rows = 0
+    for request in queue.requests:
+        rows += int(request["rows"])
+        if rows >= cap:
+            return min(deadline, queue._broker_received_at(request))
+    raise RuntimeError("Queue row count inconsistent")
+
+
+def _throughput(completions, started, process_started):
+    if not completions:
+        return {}
+    ordered = sorted(completions)
+    split = max(1, int(len(ordered) * .9))
+    total = max(0., ordered[-1] - started)
+    bulk = max(0., ordered[split - 1] - started)
+    tail = total - bulk
+    return {"time_to_last_game_sec": total,
+            "process_start_to_last_game_sec": max(0., ordered[-1] - process_started),
+            "games_per_hour": len(ordered) * 3600 / total if total else None,
+            "bulk_first_90pct_seconds": bulk, "bulk_games_per_hour": split * 3600 / bulk if bulk else None,
+            "tail_last_10pct_seconds": tail, "tail_games_per_hour": (len(ordered) - split) * 3600 / tail if tail else None}
 
 
 def _batch_summary(values: Sequence[int]) -> dict[str, float | int]:
@@ -774,6 +835,12 @@ def run_arena(
         lambda: (config.validate_base(), profile.validate_execution_config(config)),
     )
 
+    configure_inference = getattr(profile, "configure_inference", None)
+    if configure_inference is not None:
+        configure_inference(config)
+    elif config.cuda_graphs:
+        raise ValueError("Arena profile does not support CUDA Graphs")
+
     candidate_path, reference_path = measure_startup_phase(
         "checkpoint_discovery",
         lambda: (candidate_path.resolve(), (reference_path or candidate_path).resolve()),
@@ -812,8 +879,10 @@ def run_arena(
         raise ValueError("Arena external player does not match the pinned weights")
 
     device = torch.device(config.device)
-    if device.type == "cuda" and not torch.cuda.is_available():
-        raise RuntimeError("CUDA Arena requested but CUDA is unavailable")
+    if device.type == "cuda":
+        if not torch.cuda.is_available():
+            raise RuntimeError("CUDA Arena requested but CUDA is unavailable")
+        torch.cuda.reset_peak_memory_stats(device)
 
     candidate_label = candidate_label or candidate_path.stem
     reference_label = reference_label or reference_path.stem
@@ -1004,7 +1073,7 @@ def run_arena(
     # Keep one CPU delivery in flight while the broker runs the next
     # forward. No CUDA work or model state crosses the thread boundary.
     delivery_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="arena-delivery")
-    delivery: Future[None] | None = None
+    delivery: Future[tuple[float, float]] | None = None
     try:
         ready_barrier_started_at = time.perf_counter()
         while len(ready) < config.workers:
@@ -1068,6 +1137,12 @@ def run_arena(
         end_to_end_inference_ms: list[float] = []
         inference_request_count = 0
         graph_replays = graph_rows = 0
+        graph_by_model = {model: {} for model in models_by_hash}
+        batch_fill_ms, busy_service_ms, ready_idle_ms = [], [], []
+        cpu_prepare_ms, reply_ms, reply_overlap_ms, reply_join_ms = [], [], [], []
+        detail_device_ms = {name: [] for name in ("h2d_device_ms", "forward_device_ms", "d2h_device_ms")}
+        service = _ServiceTimeline()
+        completed_at = []
         h2d_ms: list[float] = []
         model_forward_ms: list[float] = []
         d2h_ms: list[float] = []
@@ -1234,6 +1309,7 @@ def run_arena(
                         steady_state_started_at = at
             elif event == "game_completed":
                 completed_games += 1
+                completed_at.append(at)
                 active_contexts_current = max(0, active_contexts_current - 1)
                 if worker_id in per_worker_active:
                     per_worker_active[worker_id] = max(
@@ -1307,8 +1383,11 @@ def run_arena(
             nonlocal first_worker_request_at
             nonlocal first_cuda_forward_at
             with scheduler.condition:
-                queue_before_dispatch = scheduler.queues[model_hash].rows
-                queue_first_received = scheduler.queues[model_hash].first_broker_received_at
+                queue = scheduler.queues[model_hash]
+                queue_before_dispatch = queue.rows
+                queue_first_received = queue.first_broker_received_at
+                ready_at = _batch_ready_at(queue, scheduler.cap, scheduler.wait_seconds)
+                requests, first_broker_received_at = scheduler.pop_batch(model_hash)
             if queue_before_dispatch >= config.inference_batch_rows:
                 dispatch_reasons["cap_reached"] += 1
             elif queue_first_received is not None:
@@ -1316,11 +1395,18 @@ def run_arena(
             else:
                 dispatch_reasons["queue_drained"] += 1
             rows_pending_at_dispatch.append(queue_before_dispatch)
-            requests, first_broker_received_at = scheduler.pop_batch(model_hash)
             inference_request_count += len(requests)
             dispatch_started = time.perf_counter()
             if first_worker_request_at is None:
                 first_worker_request_at = dispatch_started
+            preparing_until = min(dispatch_started, ready_at)
+            during_service = service.overlap(first_broker_received_at, dispatch_started)
+            fill = max(0.0, preparing_until - first_broker_received_at
+                       - service.overlap(first_broker_received_at, preparing_until))
+            batch_fill_ms.append(1000.0 * fill)
+            busy_service_ms.append(1000.0 * during_service)
+            ready_idle_ms.append(1000.0 * max(0.0, dispatch_started - first_broker_received_at
+                                              - during_service - fill))
             collection_wait_ms_by_model[model_hash].append(
                 max(0.0, dispatch_started - first_broker_received_at) * 1000.0
             )
@@ -1383,17 +1469,26 @@ def run_arena(
                 raise RuntimeError("Arena inference segment row count mismatch")
             cpu_batch = shared_inputs.flatten(0, 1).index_select(0, slots)
             forward_started = time.perf_counter()
+            cpu_prepare_ms.append((forward_started - dispatch_started) * 1000.0)
             if first_cuda_forward_at is None:
                 first_cuda_forward_at = forward_started
             try:
                 policy, wdl = profile.infer_batch(model, cpu_batch, device)
             finally:
                 forward_finished = time.perf_counter()
+            service.append(forward_started, forward_finished)
             timing = getattr(profile, "last_infer_timing", {})
             if isinstance(timing, Mapping):
                 if timing.get("cuda_graph_replayed"):
                     graph_replays += 1
                     graph_rows += int(cpu_batch.shape[0])
+                row_count = int(cpu_batch.shape[0])
+                if device.type == "cuda":
+                    graph_by_model[model_hash].setdefault(row_count, Counter())[str(
+                        timing.get("cuda_graph_outcome", "unsupported_profile"))] += 1
+                for key, values in detail_device_ms.items():
+                    if key in timing:
+                        values.append(float(timing[key]))
                 for values, key in (
                     (h2d_ms, "h2d_ms"),
                     (model_forward_ms, "forward_ms"),
@@ -1406,7 +1501,11 @@ def run_arena(
                 forward_finished - forward_started
             )
             if delivery is not None:
-                delivery.result()
+                join_started = time.perf_counter()
+                delivered_from, delivered_until = delivery.result()
+                reply_join_ms.append((time.perf_counter() - join_started) * 1000.0)
+                reply_overlap_ms.append(1000.0 * max(0.0, min(forward_finished, delivered_until)
+                                                      - max(dispatch_started, delivered_from)))
 
             # Group only rows of this completed forward. Never wait for another
             # model, worker or batch to fill an outgoing message.
@@ -1414,7 +1513,8 @@ def run_arena(
             for segment in segments:
                 by_worker.setdefault(int(segment["worker_id"]), []).append(segment)
 
-            def deliver() -> None:
+            def deliver() -> tuple[float, float]:
+                begin_delivery = time.perf_counter()
                 _scatter_heads(shared_policy, shared_wdl, slots, policy, wdl)
                 for wid, group in by_worker.items():
                     replies = [
@@ -1440,6 +1540,10 @@ def run_arena(
                         ) * 1000.0
                         end_to_end_inference_ms.append(elapsed_ms)
                         end_to_end_inference_ms_by_model[model_hash].append(elapsed_ms)
+
+                end_delivery = time.perf_counter()
+                reply_ms.append((end_delivery - begin_delivery) * 1000.0)
+                return begin_delivery, end_delivery
 
             delivery = delivery_pool.submit(deliver)
             rows_this_call = int(cpu_batch.shape[0])
@@ -1910,6 +2014,15 @@ def run_arena(
             "forward_calls": len(batch_rows),
             "cuda_graph_replays": graph_replays,
             "cuda_graph_rows": graph_rows,
+            "cuda_graphs_requested": config.cuda_graphs,
+            "cuda_graph_outcomes_by_model_and_rows": {
+                role: {str(rows): dict(counts) for rows, counts in graph_by_model.get(model_hash, {}).items()}
+                for role, model_hash in model_hash_by_role.items()
+            },
+            "batch_histogram_by_model": {
+                role: {str(rows): n for rows, n in sorted(Counter(batch_rows_by_model[model_hash]).items())}
+                for role, model_hash in model_hash_by_role.items()
+            },
             "batch_rows": _batch_summary(batch_rows),
             "workers_per_batch": workers_per_batch_summary,
             "rows_pending_at_dispatch": _numeric_summary(rows_pending_at_dispatch),
@@ -1964,6 +2077,18 @@ def run_arena(
         "h2d_ms": _numeric_summary(h2d_ms),
         "model_forward_ms": _numeric_summary(model_forward_ms),
         "d2h_ms": _numeric_summary(d2h_ms),
+        "inference_timing_split": {
+            "queue_scope": "per batch: first broker receipt to dispatch; exclusive wall-time buckets",
+            "batch_fill_idle_ms": _numeric_summary(batch_fill_ms),
+            "waiting_on_previous_gpu_call_ms": _numeric_summary(busy_service_ms),
+            "ready_dispatch_idle_ms": _numeric_summary(ready_idle_ms),
+            "broker_cpu_prepare_ms": _numeric_summary(cpu_prepare_ms),
+            "response_cpu_delivery_ms": _numeric_summary(reply_ms),
+            "previous_delivery_overlap_ms": _numeric_summary(reply_overlap_ms),
+            "previous_delivery_join_ms": _numeric_summary(reply_join_ms),
+            **{key: _numeric_summary(samples) for key, samples in detail_device_ms.items()},
+        },
+        "throughput_phases": _throughput(completed_at, started, process_started_at),
         "model_forward_time_ms_by_model": {
             role: _numeric_summary(
                 [value * 1000.0 for value in model_forward_time_sec[model_hash]]
@@ -1995,6 +2120,8 @@ def run_arena(
         "gpu": {
             "utilization_percent": gpu_utilization,
             "memory_used_mib": gpu_memory,
+            "broker_peak_allocated_mib": torch.cuda.max_memory_allocated(device) / 2**20 if device.type == "cuda" else None,
+            "broker_peak_reserved_mib": torch.cuda.max_memory_reserved(device) / 2**20 if device.type == "cuda" else None,
             "temperature_c": gpu_temperature,
             "power_w": gpu_power,
         },
@@ -2099,6 +2226,8 @@ def run_arena(
                 "inference_batch_wait_ms": config.inference_batch_wait_ms,
                 "device": str(device),
                 "strict_production": config.strict_production,
+                "cuda_graphs": config.cuda_graphs,
+                "inference_device_timing": config.inference_device_timing,
                 "strict_performance": config.strict_performance,
             },
             "telemetry": telemetry,

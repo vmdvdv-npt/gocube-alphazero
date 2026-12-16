@@ -147,10 +147,13 @@ def _arena(value, *, defaults=ARENA_DEFAULTS):
 
 def _execution_settings(value):
     defaults = {"workers": 8, "games_per_worker": 8, "inference_batch_rows": 64,
-                "inference_batch_wait_ms": 4.0}
+                "inference_batch_wait_ms": 4.0, "cuda_graphs": False, "inference_device_timing": False}
     result = {**defaults, **_object(value, set(defaults), "Arena execution")}
     for key in ("workers", "games_per_worker", "inference_batch_rows"):
         _integer(result[key], f"Arena execution.{key}")
+    for flag in ("cuda_graphs", "inference_device_timing"):
+        if type(result[flag]) is not bool:
+            raise ValueError(f"Arena execution.{flag} must be boolean")
     wait = result["inference_batch_wait_ms"]
     if type(wait) not in (float, int) or not math.isfinite(wait) or wait < 0:
         raise ValueError("Arena inference_batch_wait_ms must be finite and non-negative")
@@ -161,7 +164,7 @@ def _execution_settings(value):
 
 def _match_execution(value, defaults, *, diagnostic=False):
     settings = {"workers": 16, "games_per_worker": 4, "inference_batch_rows": 64,
-                "inference_batch_wait_ms": 1.0, **defaults}
+                "inference_batch_wait_ms": 1.0, "cuda_graphs": False, "inference_device_timing": False, **defaults}
     result = _execution_settings({**settings, **_object(value, set(settings), "Arena execution")})
     if not diagnostic:
         from tools.arena_profiles.torus9 import PRODUCTION_MIN_BATCH_ROWS, PRODUCTION_WORKERS
