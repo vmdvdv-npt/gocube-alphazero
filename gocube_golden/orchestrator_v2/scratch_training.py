@@ -40,6 +40,7 @@ class ScratchTrainer(OrdinaryTrainer):
     """Keep the ordinary sampler, model-specific losses, gradient and Adam clock checks."""
 
     def __init__(self, cfg, device, *, initial=None, board=TORUS9):
+        self.parameter_mode = cfg.get("parameter_mode", "full")
         self.batch_size = cfg["batch_size"]
         self.gradient_clip = cfg["gradient_clip"]
         self.seed = cfg["training_seed"]
@@ -53,10 +54,12 @@ class ScratchTrainer(OrdinaryTrainer):
         if initial is not None:
             raw = torch.load(initial, map_location="cpu", weights_only=True)
             meta = raw["metadata"]
-            if (meta["optimizer_step"] != 0 or meta["architecture_config"] != self.model.architecture_config
+            adapting = self.parameter_mode == "komi_only"
+            if ((meta["optimizer_step"] <= 0 if adapting else meta["optimizer_step"] != 0)
+                    or meta["architecture_config"] != self.model.architecture_config
                     or meta["initialization_seed"] != cfg["initialization_seed"]
-                    or meta["model_hash"] != model_hash(self.model)):
-                raise ValueError("not the requested random initialization")
+                    or (not adapting and meta["model_hash"] != model_hash(self.model))):
+                raise ValueError("not the requested initialization")
             restore_model(self.model, raw)
         self.model.to(device)
         self.update = 0
@@ -67,6 +70,7 @@ class ScratchTrainer(OrdinaryTrainer):
             [{"name": n, "params": [p]} for n, p in self.model.named_parameters()],
             lr=self.learning_rate, betas=(adam["beta1"], adam["beta2"]),
             eps=adam["eps"], weight_decay=adam["weight_decay"])
+        self.apply_parameter_mode()
         # OrdinaryTrainer verifies every clock before the first update.
         for p in self.model.parameters():
             self.optimizer.state[p] = {"step": torch.tensor(0.), "exp_avg": torch.zeros_like(p),
@@ -75,7 +79,8 @@ class ScratchTrainer(OrdinaryTrainer):
 
     def restore(self, raw, identity):
         meta = raw["metadata"]
-        if (identity != meta["identity"] or self.model.architecture_config != meta["architecture_config"]
+        if (meta.get("offline_parameter_mode", "full") != self.parameter_mode
+                or identity != meta["identity"] or self.model.architecture_config != meta["architecture_config"]
                 or raw["sampler"] != [self.seed, meta["optimizer_step"] + 1]):
             raise ValueError("scratch checkpoint identity mismatch")
         restore_model(self.model, raw)
@@ -178,9 +183,11 @@ class Checkpoints:
             if self.last != manifest.get("continuation_tip", parent) or hashes.get(self.last["path"]) != self.last["sha256"]:
                 raise ValueError("invalid continuation cursor")
             return
+        first = manifest.get("parent_checkpoint") if "initial_checkpoint" in cfg else None
+        first_generation = first["generation"] if first else (0 if "initial_checkpoint" in cfg else -1)
         if hashes and (not self.last or hashes.get(self.last["path"]) != self.last["sha256"]
                        or self.last["lineage_id"] != root.name
-                       or self.last["generation"] != len(hashes) - (0 if "initial_checkpoint" in cfg else 1)):
+                       or self.last["generation"] != len(hashes) + first_generation):
             raise ValueError("missing or stale scratch resume cursor")
 
     def commit(self):
@@ -236,6 +243,8 @@ class Checkpoints:
         meta = {**model_metadata(model),
                 "initialization_seed": self.cfg["initialization_seed"], "identity": self.identity,
                 "optimizer_step": step, "learning_rate": trainer.learning_rate}
+        if trainer.parameter_mode == "komi_only":
+            meta["offline_parameter_mode"] = trainer.parameter_mode
         save_torch(self.staged, {"metadata": meta, "model_state_dict": model.state_dict(),
                    "optimizer_state_dict": trainer.optimizer.state_dict(), "progress": progress,
                    "sampler": [trainer.seed, step + 1], "python_rng": random.getstate(),
@@ -245,6 +254,29 @@ class Checkpoints:
                             f"checkpoints/{label}.pt", file_sha256(self.staged))
         atomic_write_json(self.pending, {"ref": ref.to_dict(), "parent": self.last}, strict=True)
         self.commit()
+
+
+def cosine_lr(start, end, step, budget):
+    if not 1 <= step <= budget or budget < 2:
+        raise ValueError("cosine decay requires at least two steps")
+    if step == 1:
+        return start
+    return end + (start - end) * (1 + math.cos(math.pi * (step - 1) / (budget - 1))) / 2
+
+
+def balanced_komi_window(panels):
+    from dataclasses import replace
+    from ..torus9_five_channel_training import OrdinaryReplayWindow
+    from .board_mix import BoardMix
+    # Keep references to memory-mapped train tensors. Never include held-out games.
+    groups = {}
+    for board, window, _, _ in panels.values():
+        groups.setdefault(str(board.komi), []).extend(window)
+    strata = tuple(OrdinaryReplayWindow.from_games(groups[k]) for k in sorted(groups))
+    # The ordinary sampler rotates the first stratum by absolute update number.
+    pool = OrdinaryReplayWindow.from_games(g for w in strata for g in w)
+    pool = replace(pool, rule_windows=strata)
+    return pool, BoardMix({}, {}, komi_mix=dict.fromkeys(groups, 1))
 
 
 def train(plan, resolver, root, *, device, mark, control, sink, completed_arena=0):
@@ -279,7 +311,10 @@ def train(plan, resolver, root, *, device, mark, control, sink, completed_arena=
     budget = min(limits.values())
     if not budget:
         raise ValueError("pass budget smaller than one batch")
-    if spec:
+    mixed = cfg.get("sampling") == "balanced_komi"
+    if mixed:
+        pool, komi_plan = balanced_komi_window(panels)
+    elif spec:
         allocation = quotas(spec, budget)
         batches = BoardMix({}, allocation).schedule()
     continuation = plan.get("continuation")
@@ -317,22 +352,30 @@ def train(plan, resolver, root, *, device, mark, control, sink, completed_arena=
                     "validation": [], "best": None, "gpu_seconds": 0., "finished": None}
         if initial:
             store.last = plan["initial"]
+            if trainer.parameter_mode == "komi_only":
+                progress["initial_validation"] = score("validation")
+                progress["trainable_parameters"] = trainer.trainable_parameters
         else:
             store.save(trainer, progress)
-    if spec:
+    if mixed:
+        counts = progress.setdefault("sampled_by_komi", dict.fromkeys(komi_plan.komi_mix, 0))
+    elif spec:
         used = progress.setdefault("source_updates", dict.fromkeys(weights, 0))
         for _ in range(trainer.update - offset):
             next(batches)
     arena = cfg.get("arena", {})
     rates = " → ".join(f"{r:g}" for r in schedule["rates"])
     transitions = "constant"
-    if "stage_steps" in schedule:
+    if "cosine_end" in schedule:
+        transitions = f"cosine to {schedule['cosine_end']:g}"
+    elif "stage_steps" in schedule:
         transitions = f"steps {schedule['stage_steps']}"
     elif len(schedule["rates"]) > 1:
         transitions = f"plateau, patience {schedule['patience']}"
     final = (f"{arena['reference']}, {arena['games']} games × {arena['mcts_simulations']} sims, "
              f"referee {arena['referee']}") if arena else "OFF"
-    notify(sink, root, "TRAINING_STARTED", "start", mode="Offline continuation" if continuation else "Offline training from scratch",
+    notify(sink, root, "TRAINING_STARTED", "start", mode=("Offline V5 komi_only" if trainer.parameter_mode == "komi_only" else
+                 "Offline continuation" if continuation else "Offline training from scratch"),
            architecture=f"{cfg['blocks']} × {cfg['hidden']} • " + ("V5 5CH" if spec else "Torus9 5CH"),
            dataset=", ".join(weights) if spec else f"M{cfg['dataset']['first']}–M{cfg['dataset']['last']}",
            games=dataset["games"], positions=dataset["positions"], batch_size=cfg["batch_size"],
@@ -358,6 +401,8 @@ def train(plan, resolver, root, *, device, mark, control, sink, completed_arena=
         step = trainer.update + 1
         before = state["stage"]
         lr = schedule["rates"][before]
+        if "cosine_end" in schedule:
+            lr = cosine_lr(lr, schedule["cosine_end"], step, budget)
         if step <= schedule["warmup"]:
             lr *= step / schedule["warmup"]
         trainer.learning_rate = lr
@@ -367,7 +412,15 @@ def train(plan, resolver, root, *, device, mark, control, sink, completed_arena=
             start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
             start.record()
         started = time.perf_counter()
-        if spec:
+        if mixed:
+            metrics = trainer.step(pool, komi_plan=komi_plan)
+            draws = metrics["sampled_by_komi"]
+            if (draws.keys() != counts.keys() or sum(draws.values()) != trainer.batch_size
+                    or max(draws.values()) - min(draws.values()) > 1):
+                raise ValueError("unbalanced komi batch")
+            for key, n in draws.items():
+                counts[key] += n
+        elif spec:
             source = next(batches)
             board, window, _, _ = panels[source]
             metrics = trainer.step(window.for_update(trainer.seed, step), board=board)
@@ -408,7 +461,8 @@ def train(plan, resolver, root, *, device, mark, control, sink, completed_arena=
         if loss is not None or changed:
             notify(sink, root, "EXPERIMENT_STAGE_DECIDED", f"progress:{step}",
                    progress=f"{step}/{budget}", learning_rate=lr, validation_loss=loss,
-                   stage=state["stage"] + 1, next_rate=schedule["rates"][state["stage"]])
+                   stage=state["stage"] + 1, next_rate=(cosine_lr(schedule["rates"][0], schedule["cosine_end"], min(step+1, budget), budget)
+                              if "cosine_end" in schedule else schedule["rates"][state["stage"]]))
         if intermediate:
             return {"state": "ARENA", "checkpoint": store.last, "step": step}
     finished_step = trainer.update
