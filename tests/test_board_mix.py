@@ -594,6 +594,10 @@ def test_schedule_resume_and_uniform_replay(tmp_path, monkeypatch, window, round
         job["self_play"]["komi_schedule"] = {"4.5": 1, "5.5": 1, "6.5": 1}
         job["self_play"]["komi_round"] = True
         job["training"]["games_per_iteration"] = 9
+    full = launch_operator_job(job, runs_root=tmp_path, check_only=True)
+    execution = full["resolved"]["workflow"]["steps"][0]["config"]["effective_config"]["execution"]
+    assert execution["workers"] == 16 and execution["active_games_per_worker"] == 8
+    assert execution["inference_batch_cap"] == 64
     job["execution"]["workers"] = 1
     check = launch_operator_job(job, runs_root=tmp_path, check_only=True)
     assert check["state"] == "VALIDATED"

@@ -664,6 +664,15 @@ def evaluate_boards(trainer, games, mix):
             for metric in next(iter(rows.values()))}, rows
 
 
+def selfplay_capacity(compatibility, play, execution):
+    """Capacity for newly compiled jobs. Older configs retain their recorded limit."""
+    if (compatibility.get("architecture_id") == MLV_ARCHITECTURE_ID
+            and execution.get("workers") == 16 and execution.get("device") == "cuda"
+            and set(play.get("board_mix", {"9": 1})) == {"9"} and not play.get("komi_mix")):
+        return 8
+    return 4
+
+
 def validate_config(config):
     from .policy_surprise import sampling_setting
     setting = sampling_setting(config.replay.get('sampling'))
@@ -760,7 +769,10 @@ def validate_config(config):
     search = {'cpuct': 1.25, 'fpu': 0., 'dirichlet_alpha': .11,
               'dirichlet_epsilon': .25, 'watchdog': 500, 'root_noise': True,
               'resign': False, 'temperature_until_ply': 8, 'temperature_after': 0.}
-    execution = {'active_games_per_worker': 4, 'inference_batch_cap': 64,
+    slots = config.execution.get("active_games_per_worker", 4)
+    if type(slots) is not int or slots not in (4, selfplay_capacity(config.compatibility, config.self_play, config.execution)):
+        raise ValueError("Unsupported 5CH search/execution override")
+    execution = {'inference_batch_cap': 64,
                  'inference_batch_wait_ms': 1.}
     for values, expected_values in ((config.self_play, search), (config.execution, execution)):
         if any(values.get(k, v) != v for k, v in expected_values.items()):
@@ -1089,6 +1101,7 @@ def run_generation(resolved):
                 result = generate_shard(selfplay, trainer.model, actor, play=cfg.self_play,
                     checkpoint=parent.path, run_id=root.name, generation=generation, number=number,
                     seed=int(cfg.execution['selfplay_master_seed']), device=device, workers=workers,
+                    active_games_per_worker=cfg.execution.get("active_games_per_worker", 4),
                     pause_signal=pause_signal, snapshot_factory=shard_snapshot, recovering=recovering,
                     offset=offset, referee_options=referee_options, budget=expected.get("mcts_simulations"),
                     progress=lambda d,n: mark('selfplay',offset+d,games_count))

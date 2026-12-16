@@ -65,6 +65,8 @@ _AUTHORIZED_INTERNAL_TESTS.update({
     ('test_selfplay_engine.py', 'test_worker_exception_fails_closed_instead_of_returning_partial_games'): ("torus9", "engine-regression"),
     ('test_selfplay_engine.py', 'test_worker_process_death_is_detected_fail_closed'): ("torus9", "engine-regression"),
     ('test_selfplay_engine_process_cleanup.py', 'test_failure_path_leaves_no_selfplay_worker_processes'): ("torus9", "engine-regression"),
+    ('test_v5_selfplay_graph.py', 'test_eight_slot_adapter_uses_cuda_graphs'): ("torus9", "engine-regression"),
+    ('test_selfplay_engine_shared_memory.py', 'test_eight_games_per_worker_share_a_64_row_broker'): ("torus9", "engine-regression"),
     ('test_selfplay_engine_shared_memory.py', 'test_shared_memory_cooperative_scheduler_batches_and_replenishes'): ("torus9", "engine-regression"),
     ('test_selfplay_engine_shared_memory.py', 'test_total_active_contexts_caps_contexts_without_reducing_worker_pool'): ("torus9", "engine-regression"),
     ('test_torus9_adaptation.py', 'test_cuda_full_unfreeze_bias'): ("torus9", "engine-regression"),

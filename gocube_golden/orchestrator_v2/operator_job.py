@@ -27,7 +27,7 @@ from ..torus9_m137_5ch import (
 )
 from ..board_spec import TORUS9, TORUS9_RULES
 from ..torus9_rules import MODES, contract as rule_contract
-from ..torus9_five_channel_training import SCHEMA as DRIVER, PARAMETER_MODES, trainable, validate_config
+from ..torus9_five_channel_training import SCHEMA as DRIVER, PARAMETER_MODES, selfplay_capacity, trainable, validate_config
 from .game_policy import require_current_referee, require_mcts
 from .board_mix import BOARDS, BoardMix, collection_topology, scheduled_komi
 from .continuous_training import ContinuousTrainingConfig
@@ -1134,6 +1134,10 @@ def _effective(base, training, arena, self_play=None, offline=None, *, parent_ge
             raise ValueError("Incompatible parent referee for Golden-2")
     elif cfg["self_play"].get("referee") is not None:
         raise ValueError("Historical Golden replay experiments cannot take a Daoqi parent")
+    if offline is None:
+        cfg["execution"].setdefault("inference_batch_cap", 64)
+        cfg["execution"]["active_games_per_worker"] = selfplay_capacity(
+            cfg["compatibility"], cfg["self_play"], cfg["execution"])
     result = EffectiveConfig.from_dict(cfg)
     validate_config(result)
     return result.to_dict()

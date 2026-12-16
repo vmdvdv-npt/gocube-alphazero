@@ -213,7 +213,8 @@ class _GameUnpickler(pickle.Unpickler):
 def selfplay(model, *, checkpoint, run_id, ids, seed, device='cuda', workers=16,
              simulations=200, progress=None, search_mode='fixed', pcr=None, tree_reuse=False,
              pause_signal=None, snapshot_factory=None, recovering=False, offset=0,
-             referee=None, daoqi_oracle=None, board_model=None, search_backend=gns.PYTHON):
+             referee=None, daoqi_oracle=None, board_model=None, search_backend=gns.PYTHON,
+             active_games_per_worker=4):
     from gocube_golden.orchestrator_v2.execution_permit import require_engine_execution
     require_engine_execution('gocube_golden/torus9_adaptation.py:selfplay', action='selfplay',
                              topology=getattr(model, 'board', TORUS9).name)
@@ -261,8 +262,8 @@ def selfplay(model, *, checkpoint, run_id, ids, seed, device='cuda', workers=16,
             [key for key in ids if key not in completed] if completed else ids, adapter=adapter,
             engine_config=SelfPlayEngineConfig(workers=workers, inference_batch_cap=64,
                 inference_batch_wait_ms=1.0, device=device, process_start_method='spawn',
-                lanes_per_worker=1, active_games_per_worker=4),
-            active_games_per_worker=4,
+                lanes_per_worker=1, active_games_per_worker=active_games_per_worker),
+            active_games_per_worker=active_games_per_worker,
             progress_callback=(lambda done, total: progress(previous + done, previous + total)) if previous and progress else progress,
             **options)
     except BatchSuspended as batch:

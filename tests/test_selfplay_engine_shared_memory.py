@@ -150,3 +150,21 @@ def test_preallocated_torus9_observation_is_byte_identical_to_canonical_builder(
     build_torus9_observation_into(state, actual, legal_context=context)
     assert torch.equal(expected, actual)
     assert expected.numpy().tobytes() == actual.numpy().tobytes()
+
+
+def test_eight_games_per_worker_share_a_64_row_broker():
+    spec = SharedMemorySpec((2,), 2, 1, _write_int, _decode_int)
+    config = _shared_config(workers=16, active_games_per_worker=8, inference_batch_cap=64,
+                            inference_request_timeout_s=30.)
+    telemetry = {}
+    ids = [f"game-{i:03d}" for i in range(128)]
+    records = SelfPlayEngine(config).run(
+        ids, worker_play=None, worker_context={"steps": 6}, infer_batch=None,
+        infer_shared_batch=_infer_shared, worker_game_factory=_make_game,
+        shared_memory=spec, active_games_per_worker=8,
+        record_metrics=_metrics, telemetry=telemetry)
+    assert [record["game_id"] for record in records] == ids
+    assert telemetry["target_active_contexts"] == 128
+    assert telemetry["active_games_per_worker"] == 8
+    assert telemetry["inference_rows"] == 128 * 6
+    assert telemetry["max_inference_batch_rows"] <= 64
