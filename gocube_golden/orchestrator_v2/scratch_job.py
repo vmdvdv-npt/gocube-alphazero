@@ -43,7 +43,7 @@ def number(value, label, *, zero=False):
 
 
 def schedule(raw):
-    cfg = _object(raw, {"rates", "warmup", "stage_steps", "patience", "min_steps",
+    cfg = _object(raw, {"rates", "warmup", "stage_steps", "cosine_end", "patience", "min_steps",
                         "min_delta", "stop_on_plateau"}, "schedule")
     rates = cfg.get("rates")
     if not isinstance(rates, list) or not rates:
@@ -53,6 +53,11 @@ def schedule(raw):
         raise ValueError("learning rates must decrease")
     warmup = _integer(cfg.get("warmup", 0), "warmup", 0)
     minimum = _integer(cfg.get("min_steps", 1), "min_steps")
+    if "cosine_end" in cfg:
+        end = number(cfg["cosine_end"], "cosine_end")
+        if (len(rates) != 1 or end >= rates[0] or warmup or "stage_steps" in cfg
+                or cfg.get("stop_on_plateau")):
+            raise ValueError("cosine_end requires one higher starting rate without warmup or transitions")
     if "stage_steps" in cfg:
         steps = cfg["stage_steps"]
         if not isinstance(steps, list) or len(steps) != len(rates) - 1:
@@ -90,8 +95,10 @@ def normalize(raw):
         raise ValueError("offline parameter_mode requires komi_only, V5, initial_checkpoint and replay_sources")
     if "initial_checkpoint" in cfg:
         _selector(cfg["initial_checkpoint"], "initial_checkpoint")
-    if cfg.setdefault("sampling", "uniform") != "uniform":
-        raise ValueError("scratch supports uniform position sampling only")
+    if cfg.setdefault("sampling", "uniform") not in ("uniform", "balanced_komi"):
+        raise ValueError("scratch sampling requires uniform or balanced_komi")
+    if cfg["sampling"] == "balanced_komi" and cfg.get("parameter_mode") != "komi_only":
+        raise ValueError("balanced_komi requires offline V5 komi_only")
     if not ({"max_steps", "max_passes"} & cfg.keys()):
         raise ValueError("specify max_steps or max_passes")
     if "max_steps" in cfg:
@@ -106,6 +113,8 @@ def normalize(raw):
             raise ValueError("Adam betas must be below one")
     cfg["adam"] = adam
     cfg["schedule"] = schedule(cfg.get("schedule"))
+    if "cosine_end" in cfg["schedule"] and ("continue_sha256" in cfg or cfg.get("max_steps", 2) < 2):
+        raise ValueError("cosine_end requires at least two updates without continuation")
     split = _object(cfg.get("split"), {"seed", "train", "validation", "test"}, "split")
     _integer(split.get("seed"), "split.seed", 0)
     fractions = [number(split.get(k), k) for k in ("train", "validation", "test")]
@@ -116,6 +125,15 @@ def normalize(raw):
         if cfg.get("architecture_id") != MLV_ARCHITECTURE_ID or "dataset" in cfg:
             raise ValueError("Offline replay_sources replaces dataset and requires V5")
         raw = dict(raw, replay_sources=normalize_sources(raw["replay_sources"], cfg.get("max_steps"), offline=True))
+        if cfg["sampling"] == "balanced_komi":
+            weights = {}
+            for src in raw["replay_sources"]["datasets"]:
+                if src["board_size"] != 9 or src["target"] != "golden-2":
+                    raise ValueError("balanced_komi requires Torus9 Golden-2 sources")
+                k = src["komi"]
+                weights[k] = weights.get(k, 0) + src["weight"]
+            if not 2 <= len(weights) <= cfg["batch_size"] or len(set(weights.values())) != 1:
+                raise ValueError("balanced_komi requires equal total weights and one row per komi")
     else:
         data = _object(cfg.get("dataset"), {"first", "last", "sources"}, "dataset")
         first = _integer(data.get("first"), "first")

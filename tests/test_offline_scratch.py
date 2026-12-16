@@ -658,17 +658,22 @@ def test_completed_scratch_continuation(fixture):
     assert compiled(online, resolver)["parent_checkpoint"] == parent
 
 
-def mixed_fixture(runs):
+def mixed_fixture(runs, *, six=False):
     from gocube_golden.board_spec import BoardSpec
     from gocube_golden.golden2 import referee_contract
     raw = read_json(Path("configs/operator/v5-offline-9-16.json"))
     raw["run_id"] = "smoke"
     raw["offline_scratch"].update(batch_size=2, blocks=2, hidden=12, max_steps=4,
         validate_every=2, save_every=2, schedule={"rates": [.001], "warmup": 0})
+    if six:
+        raw["replay_sources"]["datasets"] = [
+            dict(id=f"source{i}", weight=1, lineage_id=f"source{i}", topology="torus9",
+                 board_size=9, komi=i+.5, target="golden-2") for i in range(1, 7)]
+        raw["offline_scratch"].update(batch_size=128, max_steps=6)
     for source in raw["replay_sources"]["datasets"]:
         size, komi = source["board_size"], source["komi"]
         board = BoardSpec(size, size, komi)
-        target = board.target_fingerprint(referee_contract(komi) if size == 16 else None)
+        target = board.target_fingerprint(referee_contract(komi) if size == 16 or six else None)
         owner = runs / source["topology"] / "archive" / source["lineage_id"]
         atomic_write_json(owner / "manifest.json", dict(lineage_id=owner.name,
                           topology=source["topology"], status="ARCHIVED"))
@@ -680,7 +685,7 @@ def mixed_fixture(runs):
             obs[0, 4, index] = 0.
             legal = torch.ones(1, board.action_count, dtype=torch.bool)
             legal[0, index] = False
-            game = dict(game_id=f"{size}-{index}", observation=obs, actor_hash="fixture",
+            game = dict(game_id=f"{size}-{komi}-{index}", observation=obs, actor_hash="fixture",
                 contract=target, komi=komi, legal=legal, visits=legal.long(), pi=legal.float()/board.point_count,
                 score=torch.tensor([-komi/board.score_scale]), z=torch.tensor([[0., 0., 1.]]),
                 ownership=torch.full((1, board.point_count), 2, dtype=torch.long))
@@ -763,3 +768,39 @@ def test_offline_komi_only_from_trained_v5(tmp_path):
     save_torch(bad, after)
     with pytest.raises(ValueError, match="zero Adam moments"):
         OrdinaryTrainer(bad, **opts)
+
+
+def test_mixed_komi_cosine_resume(tmp_path):
+    from gocube_golden.orchestrator_v2.scratch_training import cosine_lr
+    torch.set_num_threads(1)
+    raw = mixed_fixture(tmp_path, six=True)
+    resolver = ArtifactResolver(tmp_path)
+    sink = RecordingEventSink()
+    cpu(compiled(raw, resolver), resolver, sink)
+    cfg = raw["offline_scratch"]
+    cfg.update(initial_checkpoint="smoke/S6", parameter_mode="komi_only", sampling="balanced_komi",
+               schedule={"rates": [.001], "cosine_end": .00001}, validate_every=1)
+    raw["run_id"] = "balanced"
+    plan = compiled(raw, resolver)
+    decisions = iter([None, "PAUSED"])
+    root, paused = cpu(plan, resolver, sink, lambda: next(decisions))
+    assert paused["step"] == 1
+    first = torch.load(root / "checkpoints/S1.pt", weights_only=True)
+    assert sorted(first["progress"]["sampled_by_komi"].values()) == [21]*4 + [22]*2
+    _, result = cpu(plan, resolver, sink)
+    assert result["sampled_by_komi"] == {str(i+.5): 128 for i in range(1, 7)}
+    rates = [row["lr"] for row in result["validation"]]
+    assert rates[0] == .001 and rates[-1] == .00001
+    assert all(a > b for a, b in zip(rates, rates[1:]))
+    assert rates == [cosine_lr(.001, .00001, i, 6) for i in range(1, 7)]
+    raw["run_id"] = "uninterrupted"
+    other, _ = cpu(compiled(raw, resolver), resolver, sink)
+    def weights(path):
+        return torch.load(path / "checkpoints/S6.pt", weights_only=True)["model_state_dict"]
+    expected = weights(other)
+    assert all(torch.equal(t, expected[k]) for k, t in weights(root).items())
+    cfg["batch_size"] = 5
+    with pytest.raises(ValueError, match="balanced_komi"):
+        operator_job.parse_job(raw)
+    with pytest.raises(ValueError, match="cosine_end"):
+        schedule({"rates": [.001], "cosine_end": .002})
