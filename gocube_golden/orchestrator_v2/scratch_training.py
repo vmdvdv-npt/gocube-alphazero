@@ -256,6 +256,29 @@ class Checkpoints:
         self.commit()
 
 
+def cosine_lr(start, end, step, budget):
+    if not 1 <= step <= budget or budget < 2:
+        raise ValueError("cosine decay requires at least two steps")
+    if step == 1:
+        return start
+    return end + (start - end) * (1 + math.cos(math.pi * (step - 1) / (budget - 1))) / 2
+
+
+def balanced_komi_window(panels):
+    from dataclasses import replace
+    from ..torus9_five_channel_training import OrdinaryReplayWindow
+    from .board_mix import BoardMix
+    # Keep references to memory-mapped train tensors. Never include held-out games.
+    groups = {}
+    for board, window, _, _ in panels.values():
+        groups.setdefault(str(board.komi), []).extend(window)
+    strata = tuple(OrdinaryReplayWindow.from_games(groups[k]) for k in sorted(groups))
+    # The ordinary sampler rotates the first stratum by absolute update number.
+    pool = OrdinaryReplayWindow.from_games(g for w in strata for g in w)
+    pool = replace(pool, rule_windows=strata)
+    return pool, BoardMix({}, {}, komi_mix=dict.fromkeys(groups, 1))
+
+
 def train(plan, resolver, root, *, device, mark, control, sink, completed_arena=0):
     require_engine_execution("offline scratch training", action="training", topology="torus9")
     cfg = plan["offline_scratch"]
@@ -288,7 +311,10 @@ def train(plan, resolver, root, *, device, mark, control, sink, completed_arena=
     budget = min(limits.values())
     if not budget:
         raise ValueError("pass budget smaller than one batch")
-    if spec:
+    mixed = cfg.get("sampling") == "balanced_komi"
+    if mixed:
+        pool, komi_plan = balanced_komi_window(panels)
+    elif spec:
         allocation = quotas(spec, budget)
         batches = BoardMix({}, allocation).schedule()
     continuation = plan.get("continuation")
@@ -331,14 +357,18 @@ def train(plan, resolver, root, *, device, mark, control, sink, completed_arena=
                 progress["trainable_parameters"] = trainer.trainable_parameters
         else:
             store.save(trainer, progress)
-    if spec:
+    if mixed:
+        counts = progress.setdefault("sampled_by_komi", dict.fromkeys(komi_plan.komi_mix, 0))
+    elif spec:
         used = progress.setdefault("source_updates", dict.fromkeys(weights, 0))
         for _ in range(trainer.update - offset):
             next(batches)
     arena = cfg.get("arena", {})
     rates = " → ".join(f"{r:g}" for r in schedule["rates"])
     transitions = "constant"
-    if "stage_steps" in schedule:
+    if "cosine_end" in schedule:
+        transitions = f"cosine to {schedule['cosine_end']:g}"
+    elif "stage_steps" in schedule:
         transitions = f"steps {schedule['stage_steps']}"
     elif len(schedule["rates"]) > 1:
         transitions = f"plateau, patience {schedule['patience']}"
@@ -371,6 +401,8 @@ def train(plan, resolver, root, *, device, mark, control, sink, completed_arena=
         step = trainer.update + 1
         before = state["stage"]
         lr = schedule["rates"][before]
+        if "cosine_end" in schedule:
+            lr = cosine_lr(lr, schedule["cosine_end"], step, budget)
         if step <= schedule["warmup"]:
             lr *= step / schedule["warmup"]
         trainer.learning_rate = lr
@@ -380,7 +412,15 @@ def train(plan, resolver, root, *, device, mark, control, sink, completed_arena=
             start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
             start.record()
         started = time.perf_counter()
-        if spec:
+        if mixed:
+            metrics = trainer.step(pool, komi_plan=komi_plan)
+            draws = metrics["sampled_by_komi"]
+            if (draws.keys() != counts.keys() or sum(draws.values()) != trainer.batch_size
+                    or max(draws.values()) - min(draws.values()) > 1):
+                raise ValueError("unbalanced komi batch")
+            for key, n in draws.items():
+                counts[key] += n
+        elif spec:
             source = next(batches)
             board, window, _, _ = panels[source]
             metrics = trainer.step(window.for_update(trainer.seed, step), board=board)
@@ -421,7 +461,8 @@ def train(plan, resolver, root, *, device, mark, control, sink, completed_arena=
         if loss is not None or changed:
             notify(sink, root, "EXPERIMENT_STAGE_DECIDED", f"progress:{step}",
                    progress=f"{step}/{budget}", learning_rate=lr, validation_loss=loss,
-                   stage=state["stage"] + 1, next_rate=schedule["rates"][state["stage"]])
+                   stage=state["stage"] + 1, next_rate=(cosine_lr(schedule["rates"][0], schedule["cosine_end"], min(step+1, budget), budget)
+                              if "cosine_end" in schedule else schedule["rates"][state["stage"]]))
         if intermediate:
             return {"state": "ARENA", "checkpoint": store.last, "step": step}
     finished_step = trainer.update
