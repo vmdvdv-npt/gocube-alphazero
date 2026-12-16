@@ -135,3 +135,20 @@ def test_daoqi_generation_cycle_and_noise(tmp_path):
                     {"komi_cycle": [5.5]}, {"komi_cycle": [5.5, 8.5]}):
         with pytest.raises(ValueError):
             operator_job.parse_job({**raw, "self_play": {**raw["self_play"], **invalid}})
+
+
+def test_v5_frozen_cycle_uses_one_full_worker_pool_per_generation():
+    from gocube_golden.orchestrator_v2.board_mix import run_wave
+    cycle = [1.5, 2.5, 3.5, 4.5, 5.5, 6.5]
+    raw = {"schema": operator_job.SCHEMA, "run_id": "v5-cycle", "parent": "source/S92000",
+           "training": {"iterations": None, "games_per_iteration": 128, "mcts_simulations": 64},
+           "execution": {"workers": 16},
+           "self_play": {"generate_only": True, "komi_cycle": cycle, "board_mix": {"9": 1}}}
+    job = operator_job.parse_job(raw)
+    play = dict(job["self_play"], games_per_iteration=job["training"]["games_per_iteration"])
+    for generation, expected in enumerate(cycle + cycle[:1], 1):
+        wave, = frozen_collection.generation_mix(play, generation).waves()
+        assert run_wave(lambda item, workers: (item[1], item[2].komi, workers),
+                        wave, job["execution"]["workers"]) == [(128, expected, 16)]
+    with pytest.raises(ValueError, match="komi_cycle"):
+        operator_job.parse_job(dict(raw, self_play={"komi_cycle": cycle}))
