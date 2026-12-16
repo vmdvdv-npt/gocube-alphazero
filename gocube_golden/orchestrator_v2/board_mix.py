@@ -170,6 +170,16 @@ class BoardMix:
         for item, _ in self._plan():
             yield item
 
+    def collection_groups(self, mode):
+        """Keep storage chunks separate from engine calls for a single condition."""
+        if len(self.games) != 1 or self.mcts_mix or self.komi_mix:
+            raise ValueError("Streaming collection requires one homogeneous condition")
+        if mode == "serial":
+            return [range(offset, offset + size) for offset, size, _, _ in self.shards()]
+        if mode != "continuous":
+            raise ValueError("Unknown collection mode")
+        return [range(sum(self.games.values()))]
+
     def schedule(self):
         """Spread homogeneous minibatches across the generation, also on resume."""
         total = sum(self.updates.values())
@@ -198,7 +208,12 @@ def run_wave(play, items, workers):
     return [future.result() for future in futures]
 
 
+def game_identity(run_id, generation, index):
+    return f"{run_id}-g{generation:04d}-game-{index:04d}"
+
+
 def generate_shard(selfplay, model, actor, *, play, run_id, generation, offset, number,
+                   game_indices=None,
                    referee_options, budget=None, **kwargs):
     """Use the same game identities, search settings and scoring in both outputs."""
     from ..torus9_pcr import resolve_search_mode
@@ -210,7 +225,10 @@ def generate_shard(selfplay, model, actor, *, play, run_id, generation, offset, 
         raise ValueError("Unexpected shard budget")
     if "komi_mix" in play or "komi_schedule" in play:
         referee_options = {"referee": golden2.referee_contract(actor.board.komi)}
-    ids = [f"{run_id}-g{generation:04d}-game-{i:04d}" for i in range(offset, offset + number)]
+    indices = range(offset, offset + number) if game_indices is None else game_indices
+    ids = [game_identity(run_id, generation, i) for i in indices]
+    if len(ids) != number or len(set(ids)) != number:
+        raise ValueError("Mismatch in requested game identities")
     result = selfplay(model, run_id=run_id, ids=ids, offset=offset,
                     simulations=caps.full_simulations if caps else budget or int(play["mcts_simulations"]),
                     **({"search_mode": "pcr", "pcr": dict(play["pcr"])} if caps else {}),

@@ -214,7 +214,8 @@ def selfplay(model, *, checkpoint, run_id, ids, seed, device='cuda', workers=16,
              simulations=200, progress=None, search_mode='fixed', pcr=None, tree_reuse=False,
              pause_signal=None, snapshot_factory=None, recovering=False, offset=0,
              referee=None, daoqi_oracle=None, board_model=None, search_backend=gns.PYTHON,
-             active_games_per_worker=4):
+             active_games_per_worker=4, total_active_contexts=None, inference_batch_cap=64,
+             on_record=None, drain_requested=None):
     from gocube_golden.orchestrator_v2.execution_permit import require_engine_execution
     require_engine_execution('gocube_golden/torus9_adaptation.py:selfplay', action='selfplay',
                              topology=getattr(model, 'board', TORUS9).name)
@@ -240,6 +241,11 @@ def selfplay(model, *, checkpoint, run_id, ids, seed, device='cuda', workers=16,
     from .orchestrator_v2.pause import GenerationPaused
     completed, suspended = {}, {}
     options = {}
+    if on_record is not None:
+        if pause_signal is not None:
+            raise ValueError("Streaming collection and training snapshots cannot be combined")
+        options.update(on_record=on_record, drain_requested=drain_requested,
+                       total_active_contexts=total_active_contexts)
     if pause_signal is not None:
         saved = snapshot_factory().load(_GameUnpickler.load_snapshot) if recovering else None
         if saved is not None:
@@ -260,13 +266,15 @@ def selfplay(model, *, checkpoint, run_id, ids, seed, device='cuda', workers=16,
     try:
         result = run_cooperative_selfplay(
             [key for key in ids if key not in completed] if completed else ids, adapter=adapter,
-            engine_config=SelfPlayEngineConfig(workers=workers, inference_batch_cap=64,
+            engine_config=SelfPlayEngineConfig(workers=workers, inference_batch_cap=inference_batch_cap,
                 inference_batch_wait_ms=1.0, device=device, process_start_method='spawn',
                 lanes_per_worker=1, active_games_per_worker=active_games_per_worker),
             active_games_per_worker=active_games_per_worker,
             progress_callback=(lambda done, total: progress(previous + done, previous + total)) if previous and progress else progress,
             **options)
     except BatchSuspended as batch:
+        if on_record is not None:
+            raise
         completed.update(batch.completed)
         suspended.update(batch.suspended)
         for key in completed:

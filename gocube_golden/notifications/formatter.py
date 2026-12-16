@@ -41,7 +41,14 @@ def _format_selfplay(event: OperatorEvent) -> str:
     _line(lines, "Model", data["model"])
     _line(lines, "Board", event.topology if "board_size" not in data else
           f"{data['board_size']}×{data['board_size']}")
-    _line(lines, "Games", data.get("games"))
+    if "planned_games" in data:
+        _line(lines, "План", data["planned_games"])
+        _line(lines, "Активно", data["active_games"])
+        _line(lines, "Сохранено", data["saved_games"])
+        _line(lines, "GPU batch cap", data["gpu_batch_cap"])
+        _line(lines, "Queue", data["queue_mode"])
+    else:
+        _line(lines, "Games", data.get("games"))
     _line(lines, "Komi", data.get("komi"))
     _line(lines, "MCTS", data.get("simulations"))
     _line(lines, "PCR cheap", data.get("cheap_simulations"))

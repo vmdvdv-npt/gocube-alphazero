@@ -24,7 +24,8 @@ from .production_lineage import ProductionLineage
 from .workflow import _WorkflowStopped, current_arena_boundary, operation_boundary
 
 
-def collect(plan, *, resolver, resume, supervised=False, heartbeat=None, boundary=operation_boundary):
+def collect(plan, *, resolver, resume, supervised=False, heartbeat=None, boundary=operation_boundary,
+            requested=lambda: False):
     owner = active_authority()
     run_id = plan["run_id"]
     if (owner is None or owner.mode != "generate-only" or owner.run_id != run_id
@@ -89,7 +90,7 @@ def collect(plan, *, resolver, resume, supervised=False, heartbeat=None, boundar
             return result
         sink = create_telegram_dispatcher(output)
         try:
-            games = _run(plan, source, provenance, output, sink, catalog, commit, heartbeat, boundary)
+            games = _run(plan, source, provenance, output, sink, catalog, commit, heartbeat, boundary, requested)
         finally:
             sink.close()
     except _Interrupted:
@@ -119,7 +120,7 @@ def generation_mix(settings, generation):
                           mcts_mix=settings.get("mcts_mix"))
 
 
-def _run(plan, source, provenance, output, sink, catalog, commit, heartbeat, boundary):
+def _run(plan, source, provenance, output, sink, catalog, commit, heartbeat, boundary, requested):
     run_id = plan["run_id"]
     owner = active_authority()
     external = plan["self_play"].get("external_player")
@@ -255,6 +256,19 @@ def _run(plan, source, provenance, output, sink, catalog, commit, heartbeat, bou
         artifacts = []
         games = 0
         mix = generation_mix(settings, generation)
+        if "collection_queue" in settings:
+            from .collection_queue import run_queue
+            boundary()
+            board = mix.board("9")
+            actor = shared_board_model(original, board).eval().requires_grad_(False)
+            if actor.board != board or any(p.requires_grad for p in actor.parameters()):
+                raise RuntimeError("Actor is not frozen on the requested board")
+            total += run_queue(plan, generation, mix, original, actor, source, provenance, output,
+                               sink, heartbeat, boundary, requested, commit, _identity)
+            if heartbeat:
+                heartbeat.mark("generation", generation, plan["iterations"])
+            boundary()
+            continue
         for wave in mix.waves():
             boundary()
             if external:
@@ -333,8 +347,11 @@ def worker(path, token):
     validate_runtime_head(Path.cwd(), request["commit"])
     workflow = runs / "torus9/orchestration/workflows" / plan["workflow_id"]
 
+    def requested():
+        return bool(pending_control(workflow, json.loads((workflow / "state.json").read_text())))
+
     def boundary():
-        if pending_control(workflow, json.loads((workflow / "state.json").read_text())):
+        if requested():
             raise _Interrupted()
 
     heartbeat = TrainingHeartbeat(output / "runtime/heartbeats/collection.json", 0)
@@ -344,7 +361,7 @@ def worker(path, token):
     try:
         try:
             result = collect(plan, resolver=ArtifactResolver(runs), resume=True,
-                             heartbeat=heartbeat, boundary=boundary)
+                             heartbeat=heartbeat, boundary=boundary, requested=requested)
         except _Interrupted:
             result = {"interrupted": True}
         atomic_write_json(output / "runtime/results/collection.json",

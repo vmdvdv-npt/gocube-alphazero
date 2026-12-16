@@ -866,6 +866,8 @@ class SelfPlayEngine:
         total_active_contexts: int | None = None,
         pause_signal: Sequence[int] | None = None,
         restored_games: Mapping[str, object] | None = None,
+        on_record: Callable[[object, int], None] | None = None,
+        drain_requested: Callable[[], bool] | None = None,
     ) -> tuple[object, ...]:
         from gocube_golden.orchestrator_v2.execution_permit import require_engine_execution
         from gocube_golden.orchestrator_v2.pause import SUSPEND
@@ -965,6 +967,8 @@ class SelfPlayEngine:
             task = (game_id, restored_games[game_id]) if game_id in restored_games else game_id
             task_queues[worker_id].put(task)
 
+        if drain_requested and drain_requested():
+            raise BatchSuspended({}, {})
         for worker_id, capacity in enumerate(per_worker):
             for _ in range(capacity):
                 dispatch(worker_id)
@@ -1122,7 +1126,15 @@ class SelfPlayEngine:
                         technical += int(bool(metrics.get("technical", False)))
                     if progress_callback is not None:
                         progress_callback(len(completed), len(ids))
+                    # Production collection drains only the games already dispatched.
+                    # Check after events.get(), immediately before admitting a replacement.
+                    if pending and not stop_sent and drain_requested and drain_requested():
+                        draining = True
+                        expected_completions -= len(pending)
+                        send_stops()
                     assign_next(int(worker_id))
+                    if on_record is not None:
+                        on_record(record, len(ids) - len(pending) - len(completed))
                     if len(completed) == len(ids):
                         send_stops()
                 else:

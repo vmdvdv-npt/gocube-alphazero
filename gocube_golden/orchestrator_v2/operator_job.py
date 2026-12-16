@@ -532,7 +532,7 @@ def _parse_job(value):
 
     self_play = None
     if 'self_play' in raw:
-        self_play = _object(raw['self_play'], {'search_mode', 'pcr', 'master_seed', 'tree_reuse', 'search_backend', 'rules', 'board_mix', 'komi_mix', 'komi_schedule', 'komi_round', 'mcts_mix', 'generate_only', 'external_player', 'komi_cycle', 'root_noise', 'referee', 'komi'}, 'self_play')
+        self_play = _object(raw['self_play'], {'search_mode', 'pcr', 'master_seed', 'tree_reuse', 'search_backend', 'rules', 'board_mix', 'komi_mix', 'komi_schedule', 'komi_round', 'mcts_mix', 'generate_only', 'external_player', 'komi_cycle', 'root_noise', 'referee', 'komi', 'collection_queue'}, 'self_play')
         require_current_referee(self_play.get('referee', golden2.ID))
         if 'search_backend' in self_play:
             from .. import gns
@@ -621,6 +621,26 @@ def _parse_job(value):
     _integer(execution["workers"], "execution.workers")
     if execution["device"] != "cuda":
         raise ValueError("Production Torus9 job requires device=cuda")
+
+    if self_play:
+        eligible = (self_play.get("generate_only") and isinstance(self_play.get("board_mix"), Mapping)
+                    and set(self_play["board_mix"]) == {"9"}
+                    and not {"komi_mix", "mcts_mix", "external_player", "pcr", "rules"}.intersection(self_play)
+                    and self_play.get("search_mode", "fixed") == "fixed")
+        if "collection_queue" in self_play or (eligible and self_play.get("search_mode") == "fixed"
+                                                and training["games_per_iteration"] > 128):
+            if not eligible:
+                raise ValueError("collection_queue requires native fixed-budget Torus9 generate_only")
+            options = _object(self_play.get("collection_queue", {}), {"active_games", "gpu_batch_cap", "mode"},
+                              "collection_queue")
+            workers = execution["workers"]
+            active = _integer(options.setdefault("active_games", min(128, 8 * workers)), "active_games")
+            cap = _integer(options.setdefault("gpu_batch_cap", 64), "gpu_batch_cap")
+            if (active > 8 * workers or cap > 64 or active > workers * cap
+                    or options.setdefault("mode", "continuous") not in ("serial", "continuous")):
+                raise ValueError("Invalid collection_queue mode or active/GPU capacity")
+            self_play["collection_queue"] = options
+            self_play["search_mode"] = "fixed"
 
     tests = raw.get("ab_tests", [])
     if not isinstance(tests, list):
