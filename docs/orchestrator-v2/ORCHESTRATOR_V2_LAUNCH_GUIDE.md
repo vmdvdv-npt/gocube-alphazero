@@ -195,6 +195,19 @@ Arena действует скалярное `self_play.komi` либо коми �
 (`after_cap`) и фактическое число выборок с повторами (`sampled`).
 В `training/iter-NN.json` каждый шаг содержит `sampled_by_komi`.
 
+### Sequential komi round (V5 Torus9)
+
+Set `self_play.komi_round: true` together with an equal-weight
+`self_play.komi_schedule`. The number of games per iteration must be divisible
+by the number of komi (at least two games per komi). For example, with 384 games,
+three komi and 64 updates, the runner plays three sequential cohorts of 128
+games in increasing komi order, all from the same checkpoint. It then performs
+64 optimizer steps on the shared rolling replay, mixing each position using
+its actual komi. Replay and periodic arenas count complete rounds as iterations.
+The check preview lists the sequence for each round; status shows the sequence
+and committed games per komi. Previously committed compatible online replay is
+retained when starting a child lineage from the old schedule.
+
 ### Адаптация коми и фиксированные бюджеты по партиям
 
 Фрагмент обычного online job для V5 с двумя коми и двумя бюджетами поиска.
@@ -1532,7 +1545,7 @@ Policy Surprise weight. This provenance does not change either sampler or Adam.
 маркера ломают contract test и блокируют новый запуск. Старые job продолжают
 исполняться на своём прежнем commit; новую инструкцию читайте вместе с этим pin.
 
-<!-- reviewed-interface-sha256: 3bb1262de34bbd2f44e82d719f6cdc80de5632b272205bcd197bbc60c117b181 -->
+<!-- reviewed-interface-sha256: 291cef3e6ecb7f9a8e4fd1f92cdb057d07a3f1283964479461d2d3e51f97cdef -->
 
 ## Архивный режим replay_budget
 

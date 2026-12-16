@@ -60,10 +60,11 @@ class BoardMix:
     komi_mix: Mapping | None = None
     mcts_mix: Mapping | None = None
     scheduled: bool = False
+    komi_round: bool = False
 
     @classmethod
     def parse(cls, weights, games, updates, *, referee=None, komi_mix=None, mcts_mix=None,
-              komi_schedule=None, completed=0):
+              komi_schedule=None, completed=0, komi_round=False):
         if (not isinstance(weights, Mapping) or not weights or not set(weights) <= BOARDS.keys()
                 or any(type(w) is not int or w <= 0 for w in weights.values())):
             raise ValueError("board_mix requires positive integer weights for one or more of 9, 13, 16, 19")
@@ -77,10 +78,18 @@ class BoardMix:
                 or any(type(w) not in (int, float) or w <= 0 or (type(w) is float and not isfinite(w))
                        for w in mcts_mix.values())):
             raise ValueError("mcts_mix requires positive finite weights for at least two positive integer budgets")
+        if type(komi_round) is not bool or (komi_round and komi_schedule is None):
+            raise ValueError("komi_round requires komi_schedule")
         if komi_schedule is not None:
             if set(weights) != {"9"} or komi_mix is not None or updates is None:
                 raise ValueError("komi_schedule requires online Torus9 training without komi_mix")
             key, _ = scheduled_komi(komi_schedule, completed)
+            if komi_round:
+                keys = sorted(komi_schedule, key=float)
+                if len(set(komi_schedule.values())) != 1 or games % len(keys) or games // len(keys) < 2:
+                    raise ValueError("komi_round requires equal weights and equal cohorts of at least two games")
+                return cls({f"9@{k}": games // len(keys) for k in keys}, {}, referee,
+                           komi_schedule, mcts_mix, scheduled=True, komi_round=True)
             return cls({f"9@{key}": games}, {}, referee, komi_schedule, mcts_mix, scheduled=True)
         if komi_mix is None:
             return cls(sizes, steps, referee, None, mcts_mix)
@@ -121,7 +130,7 @@ class BoardMix:
 
     def waves(self):
         """One shard per active komi at a time, with stable generation offsets."""
-        if not self.komi_mix:
+        if not self.komi_mix or self.komi_round:
             for shard in self.shards():
                 yield [shard]
             return

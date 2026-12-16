@@ -87,7 +87,11 @@ def format_training_started(*, topology: str, lineage_id: str, parent_label: str
         lines.append(f"replay={replay_generations} generations / {cap_text}")
     sampling = dict(replay.get("sampling") or {"mode": "uniform"})
     sampling_text = str(sampling["mode"]) + (" (offline)" if offline else " (online)")
-    if "komi_schedule" in self_play:
+    if self_play.get("komi_round"):
+        _line(lines, "Self-play komi per round", " -> ".join(sorted(self_play["komi_schedule"], key=float)))
+        _line(lines, "Games per komi", games // len(self_play["komi_schedule"]) if games is not None else None)
+        sampling_text = "uniform positions across available komi; one update block per round"
+    elif "komi_schedule" in self_play:
         _line(lines, "Self-play komi × batch weight", ", ".join(
             f"{k} × {w}" for k, w in sorted(self_play["komi_schedule"].items())))
         sampling_text = "uniform positions across available komi"
