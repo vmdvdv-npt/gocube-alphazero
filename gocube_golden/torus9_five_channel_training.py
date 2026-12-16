@@ -57,7 +57,7 @@ def trainable(name, mode):
 
 
 class OrdinaryTrainer(AdaptationTrainer):
-    # ScratchTrainer shares the step and clock checks, always in full mode.
+    # ScratchTrainer shares the step and clock checks.
     parameter_mode = 'full'
     frozen_steps = None
     mode_start = 0
@@ -140,6 +140,16 @@ class OrdinaryTrainer(AdaptationTrainer):
                                  for k in ('exp_avg', 'exp_avg_sq')):
                 raise ValueError('S0 must have zero Adam moments')
             self.clock_origin = dict.fromkeys(names, step)
+            if 'offline_parameter_mode' in meta:
+                if (meta['offline_parameter_mode'] != 'komi_only' or step == 0
+                        or meta['architecture_id'] != MLV_ARCHITECTURE_ID):
+                    raise ValueError('Invalid offline komi adaptation checkpoint')
+                # The offline branch started fresh Adam and stepped only the komi projection.
+                for name, p in self.model.named_parameters():
+                    if not trainable(name, 'komi_only'):
+                        self.clock_origin[name] = 0
+                        if any(torch.count_nonzero(self.optimizer.state[p][k]) for k in ('exp_avg', 'exp_avg_sq')):
+                            raise ValueError('Frozen offline parameters must have zero Adam moments')
         else:
             if 'ordinary_schema' in meta or self.update or raw.get('update') != 2400:
                 raise ValueError('Ordinary training requires completed adaptation')
