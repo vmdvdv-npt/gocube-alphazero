@@ -547,8 +547,10 @@ def _parse_job(value):
             self_play.setdefault("referee", golden2.ID)
         if type(self_play.get("generate_only", False)) is not bool:
             raise ValueError("self_play.generate_only must be a boolean")
-        if ("root_noise" in self_play or "komi_cycle" in self_play) and "external_player" not in self_play:
-            raise ValueError("root_noise and komi_cycle require external_player")
+        if "root_noise" in self_play and "external_player" not in self_play:
+            raise ValueError("root_noise requires external_player")
+        if "komi_cycle" in self_play and not self_play.get("generate_only"):
+            raise ValueError("komi_cycle requires generate_only")
         if "external_player" in self_play and self_play.setdefault("root_noise", True) is not True:
             raise ValueError("Daoqi self-play requires root_noise=true")
         if "komi_cycle" in self_play:
