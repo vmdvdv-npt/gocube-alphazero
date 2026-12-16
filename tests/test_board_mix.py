@@ -427,9 +427,10 @@ def test_weighted_replay_generation(tmp_path, monkeypatch):
     history, _ = job["replay_sources"]["datasets"]
     history["shards"] = [dict(path=shard.name, sha256=file_sha256(shard))]
     job["replay_sources"]["datasets"] = [history]
+    job["execution"] = {"workers": 1}
     plan = operator_job.compile_job(job, runs_root=tmp_path)
     cfg = plan["workflow"]["steps"][0]["config"]["effective_config"]
-    cfg["execution"].update(device="cpu", workers=1)
+    cfg["execution"].update(device="cpu")
     root, config = ProductionLineage(tmp_path).prepare(
         topology="torus9", lineage_id="single", parent=parent, effective_config=EffectiveConfig.from_dict(cfg),
         experiment_id="test", arm_id="single")
