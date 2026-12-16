@@ -1,0 +1,29 @@
+{
+  "schema": "gocube-operator-job-v1",
+  "run_id": "torus9-arena-opt-in-cuda-graph-ab-v1",
+  "training": {
+    "iterations": 0
+  },
+  "arenas": [
+    {
+      "id": "s2688-vs-s1536-k55",
+      "candidate": "torus9-v5-s92000-mixed-heads-steps3000-20261216/S2688",
+      "reference": "torus9-v5-s92000-mixed-lr3e4-20261216/S1536",
+      "games": 192,
+      "board_size": 9,
+      "komi": 5.5,
+      "referee": "golden-2",
+      "mcts_simulations": 64,
+      "tree_reuse": false,
+      "master_seed": 2026121708,
+      "execution": {
+        "workers": 16,
+        "games_per_worker": 12,
+        "inference_batch_wait_ms": 1.0,
+        "inference_batch_rows": 96,
+        "cuda_graphs": true,
+        "inference_device_timing": true
+      }
+    }
+  ]
+}

@@ -42,7 +42,7 @@ from gocube_golden.torus9 import (
 )
 from gocube_golden.torus9_m137_5ch import (
     BOARD_ARCHITECTURE_ID, M137_FIVE_CHANNEL_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_IDS, SIZE_ARCHITECTURE_ID,
-    KOMI_ARCHITECTURE_IDS, MLV_ARCHITECTURE_ID, ScratchGraphNet,
+    KOMI_ARCHITECTURE_IDS, MLV_ARCHITECTURE_ID,
     build_m137_five_channel_observation, build_five_channel_observation,
     RULES_ARCHITECTURE_ID, rule_search_logits,
 )
@@ -302,7 +302,9 @@ class Torus9ArenaProfile:
     select_starts = staticmethod(_select_starts)
     policy_size = TORUS9_ACTION_COUNT
     wdl_size = 3
-    last_infer_timing: Mapping[str, float] = {}
+    last_infer_timing: Mapping[str, object] = {}
+    cuda_graphs = False
+    inference_device_timing = False
 
     def __init__(
         self,
@@ -399,6 +401,10 @@ class Torus9ArenaProfile:
                 raise ValueError(
                     "Production Torus9 Arena inference_batch_rows must be >= 16"
                 )
+
+    def configure_inference(self, config: ArenaExecutionConfig) -> None:
+        self.cuda_graphs = config.cuda_graphs
+        self.inference_device_timing = config.inference_device_timing
 
     def load_identity(self, path: Path) -> CheckpointIdentity:
         metadata_path = path.with_suffix(".metadata.json")
@@ -807,16 +813,14 @@ class Torus9ArenaProfile:
             observation_shape=self.observation_shape,
             policy_size=self.policy_size,
             wdl_size=self.wdl_size,
-            forward_key=self.profile_id,
+            forward_key=(self.profile_id, self.komi, self.referee, self.wdl_only),
             forward_policy_wdl_logits=(
                 partial(rule_search_logits, wdl_only=self.wdl_only)
                 if self.referee in rule_play.MODES else self.forward_policy_wdl_logits
             ),
-            cuda_graph_rows=64 if (
-                self._five_channel and isinstance(model, ScratchGraphNet) and model.board == TORUS9
-                and model.architecture_id in SCRATCH_ARCHITECTURE_IDS
-                and model.hidden == 128 and model.blocks_count == 16
-            ) else 0,
+            cuda_graphs=self.cuda_graphs,
+            capture_supported=self._five_channel and self.referee not in rule_play.MODES,
+            measure_device=self.inference_device_timing,
         )
         self.last_infer_timing = inferred.timing
         return inferred.policy, inferred.wdl

@@ -37,6 +37,7 @@ class BatchedPolicyWDLInferenceOwner:
         expected_policy_size: int,
         wdl_size: int = 3,
         forward_policy_wdl_logits: Callable[[Any], object] | None = None,
+        measure_device: bool = False,
     ) -> None:
         if not expected_observation_shape or any(int(value) <= 0 for value in expected_observation_shape):
             raise ValueError("Inference owner observation shape must be positive")
@@ -45,6 +46,9 @@ class BatchedPolicyWDLInferenceOwner:
         self._last_d2h_ms = 0.0
         self.model = model
         self.device = torch.device(device)
+        self.device_timing_ms: dict[str, float] = {}
+        self._measure_device = measure_device and self.device.type == "cuda"
+        self._events = None
         self.expected_observation_shape = tuple(int(value) for value in expected_observation_shape)
         self.expected_policy_size = int(expected_policy_size)
         self.wdl_size = int(wdl_size)
@@ -86,14 +90,23 @@ class BatchedPolicyWDLInferenceOwner:
         if rows <= 0:
             raise ValueError("Shared inference batch must be non-empty")
 
+        if self._measure_device and self._events is None:
+            self._events = tuple(torch.cuda.Event(enable_timing=True) for _ in range(5))
+        stream = torch.cuda.current_stream(self.device) if self._events else None
+        if self._events:
+            self._events[0].record(stream)
         h2d_started = time.perf_counter()
         device_observations = observations.to(self.device, non_blocking=self.device.type == "cuda")
         h2d_finished = time.perf_counter()
+        if self._events:
+            self._events[1].record(stream)
         forward_started = time.perf_counter()
         with torch.inference_mode():
             raw_policy, raw_wdl = _extract_policy_wdl(self._forward_policy_wdl_logits(device_observations))
             policies = torch.softmax(raw_policy, dim=1)
             wdls = torch.softmax(raw_wdl, dim=1)
+        if self._events:
+            self._events[2].record(stream)
         forward_finished = time.perf_counter()
 
         if tuple(policies.shape) != (rows, self.expected_policy_size):
@@ -104,7 +117,22 @@ class BatchedPolicyWDLInferenceOwner:
         # One blocking transfer covers both heads. Validate the exact values
         # consumed by workers without scalar CUDA reads or Python lists.
         transfer_started = time.perf_counter()
-        outputs = outputs.detach().to("cpu")
+        if self._events:
+            # One transfer to independent CPU storage; synchronization
+            # replaces the blocking copy, not an additional forward barrier.
+            host = torch.empty_like(outputs, device="cpu", pin_memory=True)
+            self._events[3].record(stream)
+            host.copy_(outputs.detach(), non_blocking=True)
+            self._events[4].record(stream)
+            self._events[4].synchronize()
+            outputs = host
+            self.device_timing_ms.update(
+                h2d_device_ms=self._events[0].elapsed_time(self._events[1]),
+                forward_device_ms=self._events[1].elapsed_time(self._events[2]),
+                d2h_device_ms=self._events[3].elapsed_time(self._events[4]),
+            )
+        else:
+            outputs = outputs.detach().to("cpu")
         self._last_d2h_ms = (time.perf_counter() - transfer_started) * 1000.0
         if not bool(torch.isfinite(outputs).all()) or bool((outputs < 0.0).any()):
             raise ValueError("Central inference produced invalid probabilities")
