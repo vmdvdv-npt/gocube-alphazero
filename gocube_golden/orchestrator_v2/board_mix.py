@@ -241,3 +241,32 @@ def generate_shard(selfplay, model, actor, *, play, run_id, generation, offset, 
             for record in result.records for p in record.positions):
         raise ValueError("Fixed MCTS budget or position eligibility mismatch")
     return result
+
+
+def training_batches(waves, plan, continuous):
+    """Coalesce ordered waves only while every condition keeps its worker share.
+
+    The signature includes both board/komi and search budget. The original
+    wave order is retained for replay and validation after all lanes finish.
+    """
+    pending = []
+    signature = None
+
+    def emit(group):
+        if len(group) == 1:
+            return False, group[0]
+        return True, group
+
+    for wave in waves:
+        if not continuous:
+            yield False, wave
+            continue
+        key = tuple((board, plan.shard_budgets.get(offset) if plan is not None else None)
+                    for offset, _, board, _ in wave)
+        if pending and key != signature:
+            yield emit(pending)
+            pending = []
+        pending.append(wave)
+        signature = key
+    if pending:
+        yield emit(pending)

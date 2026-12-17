@@ -169,6 +169,7 @@ class ArenaRunner(_core.ArenaRunner):
                 "contexts": int(request.config.workers) * int(request.config.games_per_worker),
                 "batch_cap": int(request.config.inference_batch_rows),
                 "wait_ms": float(request.config.inference_batch_wait_ms),
+                "inference": self._inference_diagnostics(request),
             },
             evidence_refs=[{"ref": str(request.candidate.ref.path), "kind": "candidate"}, {"ref": str(reference_path), "kind": "reference"}],
             producer_version="orchestrator-v2",
@@ -177,8 +178,21 @@ class ArenaRunner(_core.ArenaRunner):
         )
         return announced_arena(self.event_sink, event)
 
+    @staticmethod
+    def _inference_diagnostics(request, outcomes=None):
+        from ..inference_queue import inference_selection
+        return inference_selection(vars(request.config), mode="arena",
+            contexts=min(request.config.games, request.config.workers * request.config.games_per_worker),
+            batch_cap=request.config.inference_batch_rows, observed_graph=outcomes)
+
     def _notify_completed(self, request: ArenaRunRequest, result: ArenaRunResult) -> None:
+        from ..inference_queue import graph_facts
         summary = dict(result.summary)
+        telemetry = summary.get("telemetry", {}).get("inference", {})
+        model_graphs = telemetry.get("cuda_graph_outcomes_by_model_and_rows", {})
+        if summary.get("candidate_model_hash") == summary.get("reference_model_hash"):
+            model_graphs = {"candidate": model_graphs.get("candidate", {})}
+        graph = graph_facts(counts for by_rows in model_graphs.values() for counts in by_rows.values())
         safe_summary = {
             key: value
             for key, value in summary.items()
@@ -211,6 +225,7 @@ class ArenaRunner(_core.ArenaRunner):
                 "validity": result.validity,
                 "evaluation_report": str(report),
                 **safe_summary,
+                "inference": self._inference_diagnostics(request, graph),
                 **({"simulations": result.identity.scientific_contract["simulations"],
                     **self._external_event_fields(request)} if isinstance(request.reference, DaoqiPlayer) else {}),
             },

@@ -64,8 +64,17 @@ class SelfPlayEngineConfig:
     lanes_per_worker: int = 1
     active_games_per_worker: int = 1
     total_active_contexts: int | None = None
+    prefetch_batches: bool = False
+    prefetch_h2d: bool = False
+    overlap_delivery: bool = False
 
     def validate(self) -> None:
+        if type(self.overlap_delivery) is not bool:
+            raise ValueError("overlap_delivery must be boolean")
+        if type(self.prefetch_h2d) is not bool or (self.prefetch_h2d and not self.prefetch_batches):
+            raise ValueError("prefetch_h2d requires prefetch_batches")
+        if type(self.prefetch_batches) is not bool:
+            raise ValueError("prefetch_batches must be boolean")
         if self.workers <= 0 or self.inference_batch_cap <= 0:
             raise ValueError("self-play workers and inference batch cap must be positive")
         if self.lanes_per_worker <= 0 or self.active_games_per_worker <= 0:
@@ -231,6 +240,7 @@ class InferenceClient:
                     response.forward_finished_at,
                     resumed,
                     max(0.0, resumed - request.worker_sent_at),
+                    self.lane_id,
                 )
             )
         return response
@@ -537,6 +547,9 @@ class _CentralInference:
         shared_inputs: Sequence[Any] | None = None,
         shared_policy: Sequence[Any] | None = None,
         shared_wdl: Sequence[Any] | None = None,
+        prefetch_batches=False,
+        prefetch_h2d=False,
+        overlap_delivery=False,
     ) -> None:
         self.requests = requests
         self.responses = tuple(tuple(row) for row in responses)
@@ -549,26 +562,42 @@ class _CentralInference:
         self.batch_cap = int(batch_cap)
         self.wait_ms = float(wait_ms)
         self.device = str(device)
-        self._condition = threading.Condition()
-        self._pending: deque[_Request] = deque()
+        from gocube_golden.inference_queue import CompatibleBatchScheduler
+        from gocube_golden.inference_metrics import InferenceTiming, Samples
+
+        # Workers own one in-flight envelope per lane/cooperative group.
+        self._scheduler = CompatibleBatchScheduler(
+            ("actor",), cap=self.batch_cap, wait_ms=self.wait_ms,
+            max_pending_rows=sum(value.shape[0] for value in self.shared_inputs) if self.shared_inputs else None)
+        self._condition = self._scheduler.condition
         self._stop = threading.Event()
         self._dispatcher_stop = False
         self._fatal: str | None = None
         self._lock = threading.Lock()
-        self._rows: list[int] = []
-        self._latencies: dict[str, list[float]] = {
-            "worker_to_broker": [],
-            "broker_queue": [],
-            "gpu_service": [],
-            "response_to_worker": [],
-            "total_blocked": [],
-            "h2d": [],
-            "model_forward": [],
-        }
-        self._timing_keys: set[tuple[int, int]] = set()
+        self._rows = Samples(histogram=True)
+        self._inference_timing = InferenceTiming(("cpu_prepare_ms", "compute_owner_ms",
+                                                   "previous_gpu_call_wait_ms", "cpu_prepare_overlap_ms",
+                                                   "response_cpu_delivery_ms"))
+        self._graph_outcomes = {}
+        self._previous_infer = None
+        self._latencies = {k: Samples() for k in (
+            "worker_to_broker", "broker_queue", "gpu_service", "response_to_worker",
+            "total_blocked", "h2d", "model_forward")}
+        self._latest_timing_keys = {}
         self._staging_buffers: list[Any] = []
         self._staging_index = 0
         self._pinned_staging = False
+        self._prefetch = None
+        self._prefetch_h2d = prefetch_h2d
+        self._delivery_pool = self._delivery = None
+        if overlap_delivery and shared_spec is not None:
+            from concurrent.futures import ThreadPoolExecutor
+            self._delivery_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="selfplay-inference-delivery")
+        if prefetch_batches and shared_spec is not None:
+            from gocube_golden.inference_queue import BatchPrefetch
+            self._prefetch = BatchPrefetch(self._take_batch, self._prepare_shared,
+                                           wake=self._wake, name="selfplay-batch-preparation",
+                                           discard=self._discard_prepared)
         if self.shared_spec is not None:
             self._allocate_staging()
         self._ingress_thread = threading.Thread(target=self._ingress, name="selfplay-broker-ingress", daemon=True)
@@ -600,8 +629,20 @@ class _CentralInference:
         except ImportError as exc:
             raise ValueError("shared-memory self-play requires torch execution support") from exc
 
+    @staticmethod
+    def _discard_prepared(prepared):
+        observations = prepared[1][0]
+        if hasattr(observations, "wait_copy"):
+            observations.wait_copy()
+
+    def _wake(self):
+        with self._condition:
+            self._condition.notify_all()
+
     def start(self) -> None:
         self._ingress_thread.start()
+        if self._prefetch is not None:
+            self._prefetch.start()
         self._dispatch_thread.start()
 
     def stop(self) -> None:
@@ -613,6 +654,12 @@ class _CentralInference:
             self._dispatcher_stop = True
             self._condition.notify_all()
         self._dispatch_thread.join(timeout=30.0)
+        try:
+            if self._prefetch is not None:
+                self._prefetch.close()
+        finally:
+            if self._delivery_pool is not None:
+                self._delivery_pool.shutdown(wait=True)
         if self._ingress_thread.is_alive() or self._dispatch_thread.is_alive():
             raise SelfPlayEngineError("central inference owner did not stop cleanly")
 
@@ -632,9 +679,7 @@ class _CentralInference:
                     self._set_fatal(f"malformed inference row count {item.rows}")
                     continue
                 received = replace(item, broker_received_at=time.perf_counter())
-                with self._condition:
-                    self._pending.append(received)
-                    self._condition.notify()
+                self._scheduler.enqueue(received, model_key="actor")
         except BaseException as exc:
             self._set_fatal(f"broker ingress failed: {type(exc).__name__}: {exc}")
             with self._condition:
@@ -648,48 +693,68 @@ class _CentralInference:
 
     def _take_batch(self) -> list[_Request] | None:
         with self._condition:
-            while not self._pending and not self._dispatcher_stop:
-                self._condition.wait(timeout=0.1)
-            if self._dispatcher_stop and not self._pending:
-                return None
-            first = self._pending[0]
-            first_received = first.broker_received_at or time.perf_counter()
-            deadline = first_received + self.wait_ms / 1000.0
             while True:
-                rows = sum(request.rows for request in self._pending)
                 now = time.perf_counter()
-                if rows >= self.batch_cap or now >= deadline:
-                    break
-                self._condition.wait(timeout=max(0.0, deadline - now))
-                if self._dispatcher_stop and not self._pending:
+                ready = self._scheduler.next_ready_model(now)
+                if ready is not None:
+                    return self._scheduler.pop_batch(ready)[0]
+                deadline = self._scheduler.next_deadline()
+                if (self._prefetch is not None and self._prefetch.stop_requested.is_set()) or (
+                        self._dispatcher_stop and deadline is None):
                     return None
-            batch: list[_Request] = []
-            rows = 0
-            while self._pending:
-                request = self._pending[0]
-                if rows and rows + request.rows > self.batch_cap:
-                    break
-                self._pending.popleft()
-                batch.append(request)
-                rows += request.rows
-                if rows == self.batch_cap:
-                    break
-            return batch
+                self._condition.wait(timeout=max(0.0, deadline - now) if deadline is not None else .1)
 
     def _dispatch_loop(self) -> None:
         while True:
-            batch = self._take_batch()
-            if batch is None:
-                return
+            batch = None
             try:
-                self._dispatch(batch)
+                if self._prefetch is None:
+                    batch = self._take_batch()
+                    prepared = None
+                else:
+                    ready = self._prefetch.pop()
+                    if ready is None:
+                        return
+                    batch, prepared = ready
+                if batch is None:
+                    return
+                self._dispatch(batch, prepared)
             except BaseException as exc:
                 message = f"central inference owner failed: {type(exc).__name__}: {exc}"
                 self._set_fatal(message)
-                for request in batch:
+                for request in batch or ():
                     self._fail_request(request, message)
+                return
 
-    def _dispatch(self, batch: Sequence[_Request]) -> None:
+    def _prepare_shared(self, batch):
+        started = time.perf_counter()
+        total_rows = sum(request.rows for request in batch)
+        if total_rows > self.batch_cap:
+            raise RuntimeError("shared inference batch exceeds configured cap")
+        staging = self._staging_buffers[self._staging_index]
+        self._staging_index = (self._staging_index + 1) % len(self._staging_buffers)
+        offset = 0
+        seen_slots = set()
+        for request in batch:
+            if not 0 <= request.worker_id < len(self.shared_inputs):
+                raise RuntimeError("shared inference request references an invalid worker")
+            source = self.shared_inputs[request.worker_id]
+            for slot in request.slot_ids:
+                key = request.worker_id, slot
+                if slot < 0 or slot >= int(source.shape[0]) or key in seen_slots:
+                    raise RuntimeError("shared inference request references an invalid or already leased slot")
+                seen_slots.add(key)
+                staging[offset].copy_(source[slot])
+                offset += 1
+        if offset != total_rows:
+            raise RuntimeError("shared inference request row/slot mismatch")
+        observations = staging[:total_rows]
+        owner = getattr(self.infer_shared_batch, "__self__", None)
+        if self._prefetch_h2d and hasattr(owner, "transfer_ahead"):
+            observations = owner.transfer_ahead(observations)
+        return batch, (observations, started, time.perf_counter())
+
+    def _dispatch(self, batch: Sequence[_Request], prepared=None) -> None:
         dispatch_started = time.perf_counter()
         for request in batch:
             if request.broker_received_at is None:
@@ -706,26 +771,33 @@ class _CentralInference:
             outputs = tuple(self.infer_batch(tuple(request.payload for request in batch)))
             if len(outputs) != len(batch):
                 raise RuntimeError(f"inference owner returned {len(outputs)} rows for {len(batch)} requests")
-            output_ready = time.perf_counter()
         else:
             if self.infer_shared_batch is None:
                 raise RuntimeError("shared inference callback is missing")
-            total_rows = sum(request.rows for request in batch)
-            if total_rows > self.batch_cap:
-                raise RuntimeError("shared inference batch exceeds configured cap")
-            staging = self._staging_buffers[self._staging_index]
-            self._staging_index = (self._staging_index + 1) % len(self._staging_buffers)
-            offset = 0
-            for request in batch:
-                if len(request.slot_ids) != request.rows:
-                    raise RuntimeError("shared inference request row/slot mismatch")
-                source = self.shared_inputs[request.worker_id]
-                for slot in request.slot_ids:
-                    if slot < 0 or slot >= int(source.shape[0]):
-                        raise RuntimeError("shared inference request references an invalid slot")
-                    staging[offset].copy_(source[slot])
-                    offset += 1
-            raw_result = self.infer_shared_batch(staging[:total_rows])
+            if prepared is None:
+                _, prepared = self._prepare_shared(batch)
+            staging, prepare_start, prepare_end = prepared
+            total_rows = int(staging.shape[0])
+            inference_started = time.perf_counter()
+            raw_result = self.infer_shared_batch(staging)
+            inference_finished = time.perf_counter()
+            self._inference_timing.add("cpu_prepare_ms", (prepare_end - prepare_start) * 1000.)
+            self._inference_timing.add("compute_owner_ms", (inference_finished - inference_started) * 1000.)
+            previous = self._previous_infer
+            if previous:
+                self._inference_timing.add("cpu_prepare_overlap_ms", 1000. * (
+                    min(prepare_end, previous[1]) - max(prepare_start, previous[0])))
+                first = min(float(request.broker_received_at) for request in batch)
+                self._inference_timing.add("previous_gpu_call_wait_ms", 1000. * (
+                    min(inference_started, previous[1]) - max(first, previous[0])))
+            self._previous_infer = inference_started, inference_finished
+            owner = getattr(self.infer_shared_batch, "__self__", None)
+            for key, value in getattr(owner, "device_timing_ms", {}).items():
+                self._inference_timing.add(key, value)
+            forward = getattr(owner, "_forward_policy_wdl_logits", None)
+            outcome = getattr(forward, "outcome", "disabled")
+            counts = self._graph_outcomes.setdefault(total_rows, {})
+            counts[outcome] = counts.get(outcome, 0) + 1
             if isinstance(raw_result, SharedInferenceResult):
                 policy, wdl = raw_result.policy, raw_result.wdl
                 h2d_started = raw_result.h2d_started_at
@@ -740,44 +812,71 @@ class _CentralInference:
                 raise RuntimeError("shared inference policy shape drift")
             if tuple(wdl.shape) != (total_rows, self.shared_spec.wdl_size):
                 raise RuntimeError("shared inference WDL shape drift")
-            offset = 0
-            for request in batch:
-                destination_policy = self.shared_policy[request.worker_id]
-                destination_wdl = self.shared_wdl[request.worker_id]
-                for slot in request.slot_ids:
-                    destination_policy[slot].copy_(policy[offset])
-                    destination_wdl[slot].copy_(wdl[offset])
-                    offset += 1
-            output_ready = time.perf_counter()
-
         with self._lock:
             self._rows.append(sum(request.rows for request in batch))
-        response_signaled = time.perf_counter()
-        for index, request in enumerate(batch):
-            result = None if self.shared_spec is not None else outputs[index]
-            response = _Response(
-                request.request_id,
-                result=result,
-                slot_ids=request.slot_ids,
-                broker_received_at=request.broker_received_at,
-                dispatch_started_at=dispatch_started,
-                output_ready_at=output_ready,
-                response_signaled_at=response_signaled,
-                h2d_started_at=h2d_started,
-                h2d_finished_at=h2d_finished,
-                forward_started_at=forward_started,
-                forward_finished_at=forward_finished,
-            )
-            self.responses[request.worker_id][request.lane_id].put(response)
+
+        def deliver():
+            started = time.perf_counter()
+            if self.shared_spec is not None:
+                offset = 0
+                for request in batch:
+                    destination_policy = self.shared_policy[request.worker_id]
+                    destination_wdl = self.shared_wdl[request.worker_id]
+                    for slot in request.slot_ids:
+                        destination_policy[slot].copy_(policy[offset])
+                        destination_wdl[slot].copy_(wdl[offset])
+                        offset += 1
+                output_ready = time.perf_counter()
+            else:
+                output_ready = started
+            response_signaled = time.perf_counter()
+            for index, request in enumerate(batch):
+                result = None if self.shared_spec is not None else outputs[index]
+                response = _Response(
+                    request.request_id,
+                    result=result,
+                    slot_ids=request.slot_ids,
+                    broker_received_at=request.broker_received_at,
+                    dispatch_started_at=dispatch_started,
+                    output_ready_at=output_ready,
+                    response_signaled_at=response_signaled,
+                    h2d_started_at=h2d_started,
+                    h2d_finished_at=h2d_finished,
+                    forward_started_at=forward_started,
+                    forward_finished_at=forward_finished,
+                )
+                self.responses[request.worker_id][request.lane_id].put(response)
+            end = time.perf_counter()
+            self._inference_timing.add("response_cpu_delivery_ms", (end - started) * 1000.)
+            return started, end
+
+        if self._delivery_pool is None:
+            deliver()
+        else:
+            if self._delivery is not None:
+                before, after = self._delivery.result()
+                self._inference_timing.add("previous_delivery_overlap_ms", 1000. * (
+                    min(inference_finished, after) - max(inference_started, before)))
+            self._delivery = self._delivery_pool.submit(deliver)
+
+            def inspect(future):
+                if future.exception() is not None:
+                    self._set_fatal(f"inference delivery failed: {future.exception()}")
+                    self._wake()
+
+            self._delivery.add_done_callback(inspect)
 
     def record_worker_resumed(self, event: Sequence[object]) -> None:
         if len(event) < 15 or event[0] != "inference_resumed":
             return
-        key = (int(event[1]), int(event[3]))
+        worker, request = int(event[1]), int(event[3])
         with self._lock:
-            if key in self._timing_keys:
+            # Queue preserves ordering per worker. One watermark replaces
+            # retaining all acknowledged ticket IDs for a long run.
+            lane = (worker, int(event[15]) if len(event) > 15 else 0)
+            if request <= self._latest_timing_keys.get(lane, -1):
                 return
-            self._timing_keys.add(key)
+            self._latest_timing_keys[lane] = request
             worker_sent, broker_received, dispatch, output, _signaled = event[4:9]
             h2d_started, h2d_finished, forward_started, forward_finished, resumed = event[9:14]
             if broker_received is not None and worker_sent is not None:
@@ -797,10 +896,10 @@ class _CentralInference:
 
     def telemetry(self, wall_s: float) -> dict[str, object]:
         with self._lock:
-            rows = list(self._rows)
+            rows = self._rows
             fatal = self._fatal
-            latencies = {key: list(values) for key, values in self._latencies.items()}
-        count = sum(rows)
+            latencies = dict(self._latencies)
+        count = int(rows.total)
         forwards = len(rows)
         stage_names = {
             "worker_to_broker": "worker_to_broker_latency_ms",
@@ -815,11 +914,15 @@ class _CentralInference:
             "inference_requests": count,
             "inference_forwards": forwards,
             "inference_rows": count,
-            "batch_rows": rows,
-            "mean_inference_batch_rows": statistics.fmean(rows) if rows else 0.0,
-            "p50_inference_batch_rows": _percentile(rows, 0.50),
-            "p95_inference_batch_rows": _percentile(rows, 0.95),
-            "max_inference_batch_rows": max(rows, default=0),
+            "batch_rows": list(rows.recent),
+            "batch_histogram": dict(rows.histogram),
+            "inference_timing_split": self._inference_timing.summary(),
+            "cuda_graph_outcomes_by_rows": self._graph_outcomes,
+            "mean_inference_batch_rows": count / forwards if forwards else 0.0,
+            "p50_inference_batch_rows": rows.percentile(.50),
+            "p95_inference_batch_rows": rows.percentile(.95),
+            "p99_inference_batch_rows": rows.percentile(.99),
+            "max_inference_batch_rows": rows.maximum or 0,
             "inference_rows_per_sec": count / wall_s if wall_s > 0 else 0.0,
             "inference_forwards_per_sec": forwards / wall_s if wall_s > 0 else 0.0,
             "inference_batch_cap": self.batch_cap,
@@ -832,12 +935,13 @@ class _CentralInference:
             "shared_memory_staging_pinned": self._pinned_staging,
         }
         for key, name in stage_names.items():
-            summary = _summary(latencies[key])
+            summary = latencies[key].summary()
             data[name] = summary
             data[f"{key}_mean_ms"] = summary["mean"]
             data[f"{key}_p50_ms"] = summary["p50"]
             data[f"{key}_p95_ms"] = summary["p95"]
-        data["worker_blocked_inference_seconds"] = sum(latencies["total_blocked"]) / 1000.0
+            data[f"{key}_p99_ms"] = summary["p99"]
+        data["worker_blocked_inference_seconds"] = latencies["total_blocked"].total / 1000.0
         data["worker_blocked_inference_calls"] = len(latencies["total_blocked"])
         return data
 
@@ -868,6 +972,8 @@ class SelfPlayEngine:
         restored_games: Mapping[str, object] | None = None,
         on_record: Callable[[object, int], None] | None = None,
         drain_requested: Callable[[], bool] | None = None,
+        retain_records: bool = True,
+        release_committed_ids: Callable[[], Sequence[str]] | None = None,
     ) -> tuple[object, ...]:
         from gocube_golden.orchestrator_v2.execution_permit import require_engine_execution
         from gocube_golden.orchestrator_v2.pause import SUSPEND
@@ -943,6 +1049,9 @@ class SelfPlayEngine:
             shared_inputs=shared_inputs,
             shared_policy=shared_policy,
             shared_wdl=shared_wdl,
+            prefetch_batches=self.config.prefetch_batches,
+            prefetch_h2d=self.config.prefetch_h2d,
+            overlap_delivery=self.config.overlap_delivery,
         )
         processes: list[Any] = []
         for worker_id in range(count):
@@ -1009,6 +1118,18 @@ class SelfPlayEngine:
             raise
 
         completed: dict[str, object] = {}
+        released_records = 0
+
+        def release_committed():
+            nonlocal released_records
+            if release_committed_ids is not None:
+                for key in release_committed_ids():
+                    if key not in completed:
+                        raise RuntimeError("Replay writer acknowledged a game not yet completed")
+                    if completed[key] is not None:
+                        completed[key] = None
+                        released_records += 1
+
         failures: list[dict[str, object]] = []
         active = peak = 0
         active_samples: list[int] = []
@@ -1019,7 +1140,7 @@ class SelfPlayEngine:
         peak_processes = 0
         game_cpu_seconds = 0.0
         worker_process_cpu: dict[int, float] = {}
-        moves = technical = 0
+        moves = technical = simulations = neural_evaluations = 0
 
         draining = False
 
@@ -1119,10 +1240,12 @@ class SelfPlayEngine:
                     key = str(game_id)
                     if key in completed:
                         raise SelfPlayEngineError(f"duplicate self-play completion for {key}")
-                    completed[key] = record
+                    completed[key] = record if retain_records else None
                     if record_metrics is not None:
                         metrics = record_metrics(record)
                         moves += int(metrics.get("moves", 0))
+                        simulations += int(metrics.get("simulations") or 0)
+                        neural_evaluations += int(metrics.get("neural_evaluations") or 0)
                         technical += int(bool(metrics.get("technical", False)))
                     if progress_callback is not None:
                         progress_callback(len(completed), len(ids))
@@ -1135,6 +1258,7 @@ class SelfPlayEngine:
                     assign_next(int(worker_id))
                     if on_record is not None:
                         on_record(record, len(ids) - len(pending) - len(completed))
+                    release_committed()
                     if len(completed) == len(ids):
                         send_stops()
                 else:
@@ -1169,6 +1293,7 @@ class SelfPlayEngine:
         service.stop()
         teardown_wall_time = max(0.0, time.perf_counter() - teardown_started)
 
+        release_committed()
         if draining:
             raise BatchSuspended(completed, suspended)
 
@@ -1178,7 +1303,8 @@ class SelfPlayEngine:
         if len(worker_process_cpu) != count:
             raise SelfPlayEngineError(f"self-play worker CPU telemetry incomplete: {len(worker_process_cpu)}/{count}")
         process_tree_cpu_seconds = worker_cpu_seconds + parent_cpu_seconds
-        result = tuple(completed[game_id] for game_id in ids)
+        result = tuple(completed[game_id] for game_id in ids if completed[game_id] is not None) if retain_records else ()
+        game_count = len(completed)
         active_summary = _summary(active_samples)
         tail_duration = (
             max(0.0, time.perf_counter() - pending_empty_at)
@@ -1199,7 +1325,7 @@ class SelfPlayEngine:
             "pending_games_final": len(pending),
             "pending_games_samples": pending_samples,
             "pending_queue_exhausted": pending_empty_at is not None,
-            "completed_games_over_time": len(result),
+            "completed_games_over_time": game_count,
             "active_worker_count": len(pids),
             "worker_pids": sorted(pids),
             "real_worker_pid_count": len(pids),
@@ -1216,11 +1342,16 @@ class SelfPlayEngine:
             "worker_failures": failures,
             "worker_restarts": 0,
             "games_requested": len(ids),
-            "games_completed": len(result),
+            "games_completed": game_count,
             "games_failed": len(failures),
             "technical_games": technical,
+            "released_replay_records": released_records,
             "total_moves": moves,
-            "games_per_sec": len(result) / wall_s if wall_s > 0 else 0.0,
+            "search_simulations": simulations,
+            "search_simulations_per_second": simulations / wall_s if wall_s > 0 and simulations else None,
+            "neural_evaluations": neural_evaluations,
+            "valid_games_per_hour": (game_count - technical) * 3600. / wall_s if wall_s > 0 else 0.0,
+            "games_per_sec": game_count / wall_s if wall_s > 0 else 0.0,
             "moves_per_sec": moves / wall_s if wall_s > 0 else 0.0,
             "wall_time_sec": wall_s,
             "startup_wall_time_sec": startup_wall_time,

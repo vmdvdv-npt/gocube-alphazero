@@ -81,7 +81,7 @@ def test_dispatch_routes_batch_rows_to_exact_worker_slots_and_request_ids(device
             policy, wdl = _logits(broker.shared_inputs[request.worker_id][slot:slot + 1].to(device))
             torch.testing.assert_close(broker.shared_policy[request.worker_id][slot], policy.softmax(1).cpu()[0], rtol=0, atol=0)
             torch.testing.assert_close(broker.shared_wdl[request.worker_id][slot], wdl.softmax(1).cpu()[0], rtol=0, atol=0)
-    assert sum(broker._rows) == rows
+    assert broker._rows.total == rows
     if rows == 1:
         assert broker.shared_policy[0].eq(-99).all()
         assert broker.shared_policy[7][0].eq(-99).all()
@@ -167,7 +167,8 @@ def test_dispatcher_reports_invalid_batch_as_technical_failure_to_every_envelope
         return policy, wdl
     broker = _broker('cpu', _owner('cpu', invalid).evaluate_shared_batch)
     requests = _requests(64)
-    broker._pending.extend(requests)
+    for request in requests:
+        broker._scheduler.enqueue(request, model_key="actor")
     broker._dispatcher_stop = True
     broker._dispatch_loop()
     assert 'invalid probabilities' in broker.fatal

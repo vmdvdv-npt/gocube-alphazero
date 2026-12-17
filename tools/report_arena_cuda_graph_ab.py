@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 
 
-def evidence(root):
+def evidence(root, vary=()):
     manifest = json.loads((root / "manifest.json").read_text())
     summary = json.loads((root / "summary.json").read_text())
     if (summary["games"], summary["valid_games"], summary["technical_games"]) != (192, 192, 0):
@@ -33,7 +33,11 @@ def evidence(root):
     inputs = [manifest["master_seed"], summary["candidate_artifact_sha256"],
               summary["reference_artifact_sha256"], summary["scientific_contract"], starts]
     execution = dict(summary["execution"])
-    mode = {key: execution.pop(key) for key in ("cuda_graphs", "inference_batch_rows")}
+    mode = {key: execution.pop(key, False) for key in ("cuda_graphs", "inference_batch_rows", *vary)}
+    # #328 baseline summaries predate these opt-in settings.
+    for flag in ("prefetch_batches", "prefetch_h2d"):
+        if flag not in vary:
+            execution.setdefault(flag, False)
     telemetry = summary["telemetry"]
     inference = telemetry["inference"]
     performance = {**mode, "wld": summary["W/L/D"], **telemetry["throughput_phases"],
@@ -46,11 +50,12 @@ def evidence(root):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--vary", action="append", default=[], choices=("prefetch_batches", "prefetch_h2d"))
     parser.add_argument("directories", type=Path, nargs="+")
     args = parser.parse_args()
     control = None
     for directory in args.directories:
-        data = evidence(directory)
+        data = evidence(directory, args.vary)
         control = control or data
         if data[:2] != control[:2]:
             raise ValueError(f"Non-equivalent workload or execution settings: {directory}")

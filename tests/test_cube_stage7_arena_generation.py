@@ -154,7 +154,17 @@ def _publish_temp_m0(
 
 
 @pytest.mark.parametrize("size", range(2, 8))
-def test_cube2_to_cube7_common_arena_cpu_smoke(tmp_path: Path, size: int):
+def test_cube2_to_cube7_common_arena_cpu_smoke(tmp_path: Path, size: int, monkeypatch):
+    if size == 2:
+        # Force a rollover inside a short actual Arena rather than relying
+        # only on a unit test or needing a full GPU-production match in CI.
+        from tools import arena_engine
+
+        class SmallWindow(arena_engine.Samples):
+            def __init__(self, *, histogram=False):
+                super().__init__(limit=2, histogram=histogram)
+
+        monkeypatch.setattr(arena_engine, "Samples", SmallWindow)
     _, _, candidate, _ = _publish_temp_m0(
         tmp_path, size=size, lineage_id=f"cube{size}-a", seed=100 + size, salt=0.01
     )
@@ -184,6 +194,10 @@ def test_cube2_to_cube7_common_arena_cpu_smoke(tmp_path: Path, size: int):
     assert result.search_config["contract_id"] == CUBE_ARENA_CONTRACT_ID
     assert candidate["sha256"] == result.checkpoint_a["sha256"]
     assert reference["sha256"] == result.checkpoint_b["sha256"]
+    if size == 2:
+        telemetry = json.loads((tmp_path / "arena-cube2" / "summary.json").read_text())["telemetry"]
+        assert telemetry["workers_per_inference_call"]["count"] > 2
+        assert telemetry["workers_per_inference_call"]["recent_samples"] == 2
 
 
 def test_cube_arena_is_deterministic_and_color_paired(tmp_path: Path):

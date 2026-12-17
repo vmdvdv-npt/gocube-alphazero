@@ -16,7 +16,7 @@ def measure(model, slots, graphs):
         model, device="cuda", expected_observation_shape=shape,
         expected_policy_size=82, forward_policy_wdl_logits=model)
     if graphs:
-        owner._enable_selfplay_graphs()
+        owner.enable_cuda_graphs(baseline=True)
     inputs = [torch.randn(slots, *shape) for _ in range(16)]
     responses = [[Queue()] for _ in inputs]
     broker = _CentralInference(Queue(), responses, None, batch_cap=64, wait_ms=1., device="cuda",

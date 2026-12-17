@@ -57,7 +57,7 @@ class CPUAdapter(Torus9SelfPlayAdapter):
         return policy, torch.full((len(batch), 3), 1 / 3)
 
 
-def _batch_owner(root, mode, oracle=None):
+def _batch_owner(root, mode, oracle=None, prefetch=False, committed=()):
     torch.set_num_threads(1)
     paths = PausePaths(root)
     paths.signal_path.parent.mkdir(parents=True, exist_ok=True)
@@ -97,10 +97,18 @@ def _batch_owner(root, mode, oracle=None):
             return snapshot
 
         started = time.monotonic()
+        observed = []
+
+        def on_record(record, _active):
+            observed.append(record.game_id)
+
         try:
-            batch = adapter.selfplay(None, checkpoint=None, run_id="cpu", ids=[f"game-{n}" for n in range(4 if mode.startswith("full-") else 12)],
+            ids = [f"game-{n}" for n in range(4 if mode.startswith("full-") else 12)]
+            batch = adapter.selfplay(None, checkpoint=None, run_id="cpu", ids=[key for key in ids if key not in committed],
                                      seed=1, device="cpu", workers=1, progress=progress,
                                      pause_signal=pause_signal, snapshot_factory=snapshot_factory,
+                                     prefetch_batches=prefetch, on_record=on_record if prefetch else None,
+                                     committed_game_ids=committed,
                                      recovering=mode not in {"baseline", "normal"} and snapshot.manifest.exists())
         except GenerationPaused as exc:
             outcome = {**exc.progress, "pause_seconds": time.monotonic() - scientific.requested}
@@ -114,12 +122,14 @@ def _batch_owner(root, mode, oracle=None):
                                    ("observation", "pi", "z", "ownership", "score", "legal", "visits")}])
             outcome = {"records": sha256_fingerprint(records), "samples": sha256_fingerprint(samples),
                        "ids": [record.game_id for record in batch.records]}
+        if prefetch:
+            outcome["on_record"] = observed
     assert not mp.active_children()
     atomic_write_json(root / "result.json", {**outcome, "seconds": time.monotonic() - started})
 
 
-def _run_owner(root, mode, oracle=None):
-    p = mp.get_context("spawn").Process(target=_batch_owner, args=(root, mode, oracle))
+def _run_owner(root, mode, oracle=None, *, prefetch=False, committed=()):
+    p = mp.get_context("spawn").Process(target=_batch_owner, args=(root, mode, oracle, prefetch, committed))
     p.start()
     p.join(timeout=120)
     if p.is_alive():
@@ -136,12 +146,16 @@ def test_restart_drain_and_mid_move_match_continuous_cpu_records_and_targets(tmp
     root = tmp_path / "cycles"
     pauses = []
     for mode in ("drain", "move", "move"):
-        paused = _run_owner(root, mode)
+        paused = _run_owner(root, mode, prefetch=(mode == "move"))
         assert 0 < paused["completed_games"] < 12
         assert (paused["saved_games"] == 0) == (mode == "drain")
         pauses.append(paused["pause_seconds"])
         PausePaths(root).request.unlink()
-    resumed = _run_owner(root, "restart")
+    import shutil
+    stale_root = tmp_path / "stale-snapshot-after-crash"
+    # Branch the synthetic fixture before either resume touches its launch markers.
+    shutil.copytree(root, stale_root)
+    resumed = _run_owner(root, "restart", prefetch=True)
     for key in ("records", "samples", "ids"):
         assert resumed[key] == observed[key] == baseline[key]
     assert set(resumed["ids"]) == {path.name for path in (root / "started").iterdir()}
@@ -149,12 +163,29 @@ def test_restart_drain_and_mid_move_match_continuous_cpu_records_and_targets(tmp
     print("CPU selfplay seconds", {"baseline": baseline["seconds"], "polling": observed["seconds"],
                                    "drain_and_two_snapshots": pauses})
 
+    # A prior resumed process may have durably staged finished games and
+    # crashed while the original pause snapshot still listed them suspended.
+    saved = Snapshot(PausePaths(stale_root).snapshot(1, "selfplay-0000"), {"generation": 1})
+    with saved.verified_payload(saved.manifest, json.loads(saved.manifest.read_text())).open("rb") as stream:
+        _, _, suspended = adapter._GameUnpickler.load_snapshot(stream)
+    one_staged = next(iter(suspended))
+    restarted = _run_owner(stale_root, "restart", prefetch=True, committed=(one_staged,))
+    assert restarted["ids"] == [key for key in baseline["ids"] if key != one_staged]
+    assert one_staged not in restarted["on_record"]
+
 
 def test_drain_saves_all_records_when_last_batch_is_fully_dispatched(tmp_path):
     paused = _run_owner(tmp_path, "full-drain")
     assert (paused["completed_games"], paused["saved_games"]) == (4, 0)
     PausePaths(tmp_path).request.unlink()
     assert _run_owner(tmp_path, "full-resume")["ids"] == [f"game-{n}" for n in range(4)]
+    # One durable shard already owns games 0 and 1. The snapshot still has
+    # all completed records; resuming a prefetching cohort must not replay or
+    # re-emit the committed prefix.
+    subset = _run_owner(tmp_path, "full-resume", prefetch=True,
+                        committed=("game-0", "game-1"))
+    assert subset["ids"] == ["game-2", "game-3"]
+    assert set(subset["on_record"]) == {"game-2", "game-3"}
 
 
 @pytest.mark.katago_reference

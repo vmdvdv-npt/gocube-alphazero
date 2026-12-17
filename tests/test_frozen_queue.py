@@ -31,7 +31,7 @@ def test_full_queue_and_storage_are_independent():
         assert mix.collection_groups("continuous") == [range(384)]
         assert mix.collection_groups("serial") == [range(128), range(128, 256), range(256, 384)]
         assert [(i, n, b.komi) for i, n, b, _ in mix.shards()] == [(i, 128, value) for i in (0, 128, 256)]
-    for options in ({"gpu_batch_cap": 384}, {"active_games": 129}, {"gpu_batch_cap": 7},
+    for options in ({"gpu_batch_cap": 513}, {"active_games": 1025}, {"gpu_batch_cap": 7},
                     {"mode": "oops"}, {"active_games": True}, {"unknown": True}):
         raw["self_play"]["collection_queue"] = options
         with pytest.raises(ValueError):

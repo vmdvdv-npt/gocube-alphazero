@@ -673,6 +673,21 @@ def selfplay_capacity(compatibility, play, execution):
     return 4
 
 
+def inference_settings(execution, *, workers):
+    cap = execution.get("total_active_contexts")
+    # Mixed waves divide the configured worker and context budget using the
+    # actual worker assignment; one cohort receives its full original cap.
+    total = None if cap is None else max(1, cap * workers // execution["workers"])
+    return dict(total_active_contexts=total,
+                inference_batch_cap=execution.get("inference_batch_cap", 64),
+                inference_batch_wait_ms=execution.get("inference_batch_wait_ms", 1.0),
+                prefetch_batches=execution.get("prefetch_batches", False),
+                prefetch_h2d=execution.get("prefetch_h2d", False),
+                overlap_delivery=execution.get("overlap_delivery", False),
+                inference_device_timing=execution.get("inference_device_timing", False),
+                cuda_graphs=(False if execution.get("inference_profile") == "baseline" else execution.get("cuda_graphs")))
+
+
 def validate_config(config):
     from .policy_surprise import sampling_setting
     setting = sampling_setting(config.replay.get('sampling'))
@@ -769,14 +784,10 @@ def validate_config(config):
     search = {'cpuct': 1.25, 'fpu': 0., 'dirichlet_alpha': .11,
               'dirichlet_epsilon': .25, 'watchdog': 500, 'root_noise': True,
               'resign': False, 'temperature_until_ply': 8, 'temperature_after': 0.}
-    slots = config.execution.get("active_games_per_worker", 4)
-    if type(slots) is not int or slots not in (4, selfplay_capacity(config.compatibility, config.self_play, config.execution)):
-        raise ValueError("Unsupported 5CH search/execution override")
-    execution = {'inference_batch_cap': 64,
-                 'inference_batch_wait_ms': 1.}
-    for values, expected_values in ((config.self_play, search), (config.execution, execution)):
-        if any(values.get(k, v) != v for k, v in expected_values.items()):
-            raise ValueError('Unsupported 5CH search/execution override')
+    from .inference_queue import validate_execution_resources
+    validate_execution_resources(config.execution)
+    if any(config.self_play.get(k, v) != v for k, v in search.items()):
+        raise ValueError('Unsupported 5CH search/execution override')
     mix = board_mix(config)
     cap = config.replay.get("cap")
     if cap is not None:
@@ -1075,7 +1086,7 @@ def run_generation(resolved):
                 [(i, min(128, games_count-i), board, i == 0)] for i in range(0, games_count, 128))
             validation_shards = []
 
-            def play_shard(item, workers):
+            def shard_identity(item):
                 offset, number, play_board, first = item
                 path = root / 'replay' / f'g{generation:04d}-{offset:04d}.pt'
                 identity_path = path.with_suffix('.identity.json')
@@ -1087,11 +1098,30 @@ def run_generation(resolved):
                     expected['board_size'] = str(play_board.width)
                     if mix.komi_mix:
                         expected['komi'] = play_board.komi
+                return path, identity_path, expected
+
+            def load_shard(item):
+                path, identity_path, expected = shard_identity(item)
                 if identity_path.exists():
                     saved = json.loads(identity_path.read_text())
                     if saved['request'] != expected or file_sha256(path) != saved['shard']['sha']:
                         raise ValueError('Saved self-play shard identity mismatch')
                     return saved['shard'], saved.get('pcr_telemetry')
+
+            def publish_shard(item, result, actor, report=mark):
+                offset, number, play_board, first = item
+                path, _, expected = shard_identity(item)
+                return publish_selfplay_shard(
+                    path, result, actor, cfg, caps, expected=expected, generation=generation,
+                    offset=offset, number=number, games_count=games_count, mark=report,
+                    heldout_ids=heldout_ids, new_validation=(new_validation and first and
+                        (not scheduled or f"{play_board.width}@{play_board.komi}" in missing_validation_keys)))
+
+            def play_shard(item, workers):
+                if (saved := load_shard(item)) is not None:
+                    return saved
+                offset, number, play_board, _ = item
+                _, _, expected = shard_identity(item)
                 def shard_snapshot():
                     return Snapshot(pause.snapshot(generation, f"selfplay-{offset:04d}"), expected)
                 if pause_signal is not None and pause_signal[0] and not recovering:
@@ -1102,19 +1132,148 @@ def run_generation(resolved):
                     checkpoint=parent.path, run_id=root.name, generation=generation, number=number,
                     seed=int(cfg.execution['selfplay_master_seed']), device=device, workers=workers,
                     active_games_per_worker=cfg.execution.get("active_games_per_worker", 4),
+                    **inference_settings(cfg.execution, workers=workers),
                     pause_signal=pause_signal, snapshot_factory=shard_snapshot, recovering=recovering,
                     offset=offset, referee_options=referee_options, budget=expected.get("mcts_simulations"),
                     progress=lambda d,n: mark('selfplay',offset+d,games_count))
-                return publish_selfplay_shard(
-                    path, result, actor, cfg, caps, expected=expected, generation=generation,
-                    offset=offset, number=number, games_count=games_count, mark=mark,
-                    heldout_ids=heldout_ids, new_validation=(new_validation and first and
-                        (not scheduled or f"{play_board.width}@{play_board.komi}" in missing_validation_keys)))
+                return publish_shard(item, result, actor)
 
-            for wave in waves:
-                # Build shared parameter views serially before starting inference.
-                actors = {item[2]: trainer.board_model(item[2]) for item in wave}
-                results = run_wave(play_shard, wave, int(cfg.execution['workers']))
+            def play_cohort(items, workers):
+                from concurrent.futures import ThreadPoolExecutor
+                from .selfplay_engine import CooperativeSelfPlayResult
+                from .orchestrator_v2._ordinary_replay_spool import OrdinaryReplaySpool
+
+                offset, _, play_board, _ = items[0]
+                actor = actors[play_board]
+                _, _, expected = shard_identity(items[0])
+                request = {**expected, 'cohort': [[item[0], item[1]] for item in items]}
+                seed = int(cfg.execution['selfplay_master_seed'])
+                spool = OrdinaryReplaySpool(root / 'replay' / '.ordinary-staging' / f'g{generation:04d}-{offset:04d}',
+                    request=request, run_id=root.name, generation=generation, master_seed=seed, board=play_board)
+                results = {}
+                missing = {}
+                committed = set()
+                by_id = {}
+                staged = {}
+                for item in items:
+                    start, count, _, _ = item
+                    indices = range(start, start + count)
+                    if (saved := load_shard(item)) is not None:
+                        results[start] = saved
+                        committed.update(spool.identity(i) for i in indices)
+                        spool.discard(indices)
+                        continue
+                    missing[start] = (item, indices)
+                    staged[start] = 0
+                    for i in indices:
+                        key = spool.identity(i)
+                        if spool.read(i) is not None:
+                            committed.add(key)
+                            staged[start] += 1
+                        else:
+                            by_id[key] = (start, i)
+                if missing:
+                    pending_write = None
+                    durable_ids = set()
+
+                    def snapshot():
+                        return Snapshot(pause.snapshot(generation, f"selfplay-{offset:04d}"), request)
+
+                    def write(start):
+                        item, indices = missing[start]
+                        records = []
+                        for index in indices:
+                            record = spool.read(index)
+                            if record is None:
+                                raise RuntimeError('Ordinary self-play spool has missing game')
+                            records.append(record)
+                        result = CooperativeSelfPlayResult(tuple(sorted(records, key=lambda r: r.game_id)), {})
+                        saved = publish_shard(item, result, actor, report=lambda *args: None)
+                        spool.discard(indices)
+                        return saved
+
+                    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="replay-shard") as writer:
+                        def collect_write(wait=False):
+                            nonlocal pending_write
+                            if pending_write is not None:
+                                key, future = pending_write
+                                if wait or future.done():
+                                    results[key] = future.result()
+                                    pending_write = None
+
+                        def submit_ready(start):
+                            nonlocal pending_write
+                            collect_write(wait=True)
+                            pending_write = start, writer.submit(write, start)
+
+                        def release_committed_ids():
+                            collect_write()
+                            released = tuple(durable_ids)
+                            durable_ids.clear()
+                            return released
+
+                        def completed(record, active):
+                            where = by_id.pop(record.game_id, None)
+                            if where is None:
+                                return
+                            start, index = where
+                            simulations = expected.get('mcts_simulations')
+                            if simulations is not None and any(
+                                    p.search_mode != 'fixed' or p.search_simulations != simulations
+                                    or not p.training_eligible for p in record.positions):
+                                raise ValueError('Fixed MCTS budget or position eligibility mismatch')
+                            spool.save(index, record)
+                            durable_ids.add(record.game_id)
+                            staged[start] += 1
+                            if staged[start] == len(missing[start][1]):
+                                submit_ready(start)
+
+                        for start in missing:
+                            if staged[start] == len(missing[start][1]):
+                                submit_ready(start)
+
+                        indices = [index for _, index in by_id.values()]
+                        result = None
+                        try:
+                            if indices:
+                                result = generate_shard(selfplay, trainer.model, actor, play=cfg.self_play,
+                                    checkpoint=parent.path, run_id=root.name, generation=generation,
+                                    number=len(indices), game_indices=indices, offset=offset, seed=seed,
+                                    device=device, workers=workers,
+                                    active_games_per_worker=cfg.execution.get("active_games_per_worker", 4),
+                                    **inference_settings(cfg.execution, workers=workers),
+                                    pause_signal=pause_signal, snapshot_factory=snapshot, recovering=recovering,
+                                    referee_options=referee_options, budget=expected.get('mcts_simulations'),
+                                    on_record=completed, committed_game_ids=committed,
+                                    release_committed_ids=release_committed_ids,
+                                    progress=lambda d,n: mark('selfplay',offset+d+len(committed),games_count))
+                                for record in result.records:
+                                    completed(record, 0)
+                        finally:
+                            collect_write(wait=True)
+                    if by_id:
+                        raise RuntimeError('Continuous self-play did not complete every requested game')
+                    if result is not None:
+                        atomic_write_json(root / 'replay' / f'g{generation:04d}-{offset:04d}.cohort-telemetry.json',
+                                          result.telemetry)
+                return [results[item[0]] for item in items]
+
+            from .orchestrator_v2.board_mix import training_batches
+            for is_cohort, wave in training_batches(
+                    waves, search_plan, cfg.execution.get('continuous_selfplay_queue', False)):
+                if is_cohort:
+                    grouped_waves = wave
+                    lanes = list(zip(*grouped_waves))
+                    actors = {lane[0][2]: trainer.board_model(lane[0][2]) for lane in lanes}
+                    lane_results = run_wave(play_cohort, lanes, int(cfg.execution['workers']))
+                    by_offset = {item[0]: result for lane, results in zip(lanes, lane_results)
+                                 for item, result in zip(lane, results)}
+                    wave = [item for group in grouped_waves for item in group]
+                    results = [by_offset[item[0]] for item in wave]
+                else:
+                    # Preserve the existing multi-condition wave allocation.
+                    actors = {item[2]: trainer.board_model(item[2]) for item in wave}
+                    results = run_wave(play_shard, wave, int(cfg.execution['workers']))
                 for (_, _, _, first), (shard, telemetry) in zip(wave, results):
                     if first and (not scheduled or mix.shard_key(shard) in missing_validation_keys):
                         validation_shards.append(len(fresh_shards))
@@ -1308,6 +1467,19 @@ def run_generation(resolved):
                        'processed_samples': updates * trainer.batch_size,
                        'peak_allocated_vram_bytes': torch.cuda.max_memory_allocated() if device.startswith('cuda') else None,
                        'peak_reserved_vram_bytes': torch.cuda.max_memory_reserved() if device.startswith('cuda') else None}
+        if offline is None:
+            from .inference_queue import inference_selection, graph_facts
+            cohort_paths = list((root / "replay").glob(f"g{generation:04d}-*.cohort-telemetry.json"))
+            per_shard_paths = list((root / "replay").glob(f"g{generation:04d}-*.telemetry.json"))
+            # Streamed shard reports have targets/PCR counts but no shared
+            # engine counters; aggregate each cohort exactly once.
+            counts = graph_facts(row for path in cohort_paths + per_shard_paths
+                                 for row in json.loads(path.read_text()).get("cuda_graph_outcomes_by_rows", {}).values())
+            requested_contexts = cfg.execution.get("total_active_contexts",
+                cfg.execution["workers"] * cfg.execution.get("active_games_per_worker", 4))
+            performance["inference"] = inference_selection(cfg.execution, mode="selfplay",
+                contexts=requested_contexts, batch_cap=cfg.execution.get("inference_batch_cap", 64),
+                observed_graph=counts)
         result_validation, validation_boards = evaluate_boards(trainer, validation, mix)
         if not all(math.isfinite(v) for v in result_validation.values()):
             raise FloatingPointError('Nonfinite validation')

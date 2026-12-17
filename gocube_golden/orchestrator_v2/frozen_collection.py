@@ -153,6 +153,13 @@ def _run(plan, source, provenance, output, sink, catalog, commit, heartbeat, bou
                     referee="golden-2", seed=settings["master_seed"], komi=komi)
 
         def event(kind, **fields):
+            if not external:
+                from ..inference_queue import inference_selection
+                from ..torus9_five_channel_training import inference_settings
+                cfg = inference_settings(plan["execution"], workers=workers)
+                fields["inference"] = inference_selection(plan["execution"], mode="collection",
+                    contexts=min(number, cfg["total_active_contexts"] or workers * plan["execution"].get("active_games_per_worker", 4)),
+                    batch_cap=cfg["inference_batch_cap"])
             return operator_event(kind, topology=plan["lineage_topology"], owner_type="lineage", owner_id=run_id,
                                   action_id=f"{run_id}:{batch_id}", payload={**info, **fields},
                                   execution_code_commit=owner.code_identity)
@@ -215,10 +222,14 @@ def _run(plan, source, provenance, output, sink, catalog, commit, heartbeat, bou
             from .daoqi_collection import play_games
             engine = partial(play_games, root_noise=settings["root_noise"],
                              log_dir=output / "runtime/daoqi" / batch_id)
+        from ..torus9_five_channel_training import inference_settings
+        execution = ({} if external else {
+            **inference_settings(plan["execution"], workers=workers),
+            "active_games_per_worker": plan["execution"].get("active_games_per_worker", 4)})
         result = generate_shard(engine, original, actor, play=settings, run_id=run_id,
                                 generation=generation, offset=offset, number=number, checkpoint=source, budget=budget,
                                 seed=settings["master_seed"], workers=workers, device=plan["execution"]["device"],
-                                referee_options={"referee": referee}, progress=progress)
+                                referee_options={"referee": referee}, progress=progress, **execution)
         rows, diagnostics = [], []
         for r in result.records:
             d = dict(id=r.game_id, moves=len(r.final_action_trace), formal=r.formal_result,

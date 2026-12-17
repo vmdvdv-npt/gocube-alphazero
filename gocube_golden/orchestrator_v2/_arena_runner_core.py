@@ -82,6 +82,26 @@ def _paired_starts(topology, master_seed, games):
     )
 
 
+_UNIVERSAL_EXECUTION_DEFAULTS = {
+    "prefetch_batches": False,
+    "prefetch_h2d": False,
+    "inference_profile": "auto",
+}
+_ARENA_CHILD_OPTIONAL_DEFAULTS = {
+    **_UNIVERSAL_EXECUTION_DEFAULTS,
+    "strict_performance": False,
+    "cuda_graphs": False,
+    "inference_device_timing": False,
+}
+
+
+def _arena_execution_config(config: ArenaExecutionConfig, *, for_child: bool = False) -> dict[str, object]:
+    """Keep older pinned runtimes/identities compatible with additive defaults."""
+    defaults = _ARENA_CHILD_OPTIONAL_DEFAULTS if for_child else _UNIVERSAL_EXECUTION_DEFAULTS
+    return {key: value for key, value in asdict(config).items()
+            if key not in defaults or value != defaults[key]}
+
+
 @dataclass(frozen=True)
 class ArenaRunRequest:
     """Inputs already selected and verified by the caller/resolver."""
@@ -240,15 +260,10 @@ class ArenaRunner:
             "run_id": str(engine_kwargs["run_id"]),
             "comparison": str(engine_kwargs["comparison"]),
             "master_seed": int(engine_kwargs["master_seed"]),
-            # Keep the child protocol compatible with runtimes created before
-            # the optional strict-performance gate was introduced.  The
-            # default is false in both schemas; only an explicit true value
-            # requires the newer runtime contract.
-            "config": {
-                key: value
-                for key, value in asdict(request.config).items()
-                if key != "strict_performance" or request.config.strict_performance
-            },
+            # Default feature fields are additive: omit them so older
+            # immutable runtimes can still consume supported requests. An
+            # explicit non-default feature is not silently downgraded.
+            "config": _arena_execution_config(request.config, for_child=True),
             "expected_candidate_artifact_sha256": str(
                 engine_kwargs["expected_candidate_artifact_sha256"]
             ),
@@ -390,7 +405,7 @@ class ArenaRunner:
                 "inference_batch_cap": int(request.config.inference_batch_rows),
                 "inference_batch_wait_ms": float(request.config.inference_batch_wait_ms),
                 "monitoring_acceptance": bool(request.config.monitoring_acceptance),
-                "config": asdict(request.config),
+                "config": _arena_execution_config(request.config),
             }
         )
         workload = dict(request.workload)

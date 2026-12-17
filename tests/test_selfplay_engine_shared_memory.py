@@ -86,7 +86,7 @@ def test_shared_memory_cooperative_scheduler_batches_and_replenishes():
         decode_output=_decode_int,
     )
     telemetry = {}
-    records = SelfPlayEngine(_shared_config()).run(
+    records = SelfPlayEngine(_shared_config(prefetch_batches=True, overlap_delivery=True)).run(
         [f"game-{index}" for index in range(8)],
         worker_play=lambda *_args: None,
         worker_context={"steps": 3},

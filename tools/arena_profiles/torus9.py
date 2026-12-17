@@ -56,7 +56,7 @@ from gocube_golden.torus9_contract import (
     TORUS9_POINT_COUNT,
 )
 from tools.arena_engine import ArenaExecutionConfig, CheckpointIdentity
-from tools.arena_inference import infer_policy_wdl_batch
+from tools.arena_inference import infer_policy_wdl_batch, transfer_policy_wdl_batch
 from tools.arena_profiles import daoqi_referee
 from gocube_golden import golden2
 from tools.arena_daoqi import DaoqiPlayer
@@ -797,31 +797,23 @@ class Torus9ArenaProfile:
     ) -> object:
         return model(batch)
 
-    def infer_batch(
-        self,
-        model: torch.nn.Module,
-        cpu_batch: torch.Tensor,
-        device: torch.device,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    def _inference_options(self, model):
         if (getattr(model, "architecture_id", None) == MLV_ARCHITECTURE_ID
                 and model.board.komi != self.komi):
             raise ValueError("V5 Arena model komi mismatch")
-        inferred = infer_policy_wdl_batch(
-            model,
-            cpu_batch,
-            device,
-            observation_shape=self.observation_shape,
-            policy_size=self.policy_size,
-            wdl_size=self.wdl_size,
-            forward_key=(self.profile_id, self.komi, self.referee, self.wdl_only),
-            forward_policy_wdl_logits=(
-                partial(rule_search_logits, wdl_only=self.wdl_only)
-                if self.referee in rule_play.MODES else self.forward_policy_wdl_logits
-            ),
-            cuda_graphs=self.cuda_graphs,
-            capture_supported=self._five_channel and self.referee not in rule_play.MODES,
-            measure_device=self.inference_device_timing,
-        )
+        return dict(observation_shape=self.observation_shape, policy_size=self.policy_size,
+                    wdl_size=self.wdl_size, forward_key=(self.profile_id, self.komi, self.referee, self.wdl_only),
+                    forward_policy_wdl_logits=(partial(rule_search_logits, wdl_only=self.wdl_only)
+                        if self.referee in rule_play.MODES else self.forward_policy_wdl_logits),
+                    cuda_graphs=self.cuda_graphs,
+                    capture_supported=self._five_channel and self.referee not in rule_play.MODES,
+                    measure_device=self.inference_device_timing)
+
+    def prepare_inference(self, model, observations, device):
+        return transfer_policy_wdl_batch(model, observations, device, **self._inference_options(model))
+
+    def infer_batch(self, model, cpu_batch, device) -> tuple[torch.Tensor, torch.Tensor]:
+        inferred = infer_policy_wdl_batch(model, cpu_batch, device, **self._inference_options(model))
         self.last_infer_timing = inferred.timing
         return inferred.policy, inferred.wdl
 
