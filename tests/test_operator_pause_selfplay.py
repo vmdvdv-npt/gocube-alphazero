@@ -151,6 +151,10 @@ def test_restart_drain_and_mid_move_match_continuous_cpu_records_and_targets(tmp
         assert (paused["saved_games"] == 0) == (mode == "drain")
         pauses.append(paused["pause_seconds"])
         PausePaths(root).request.unlink()
+    import shutil
+    stale_root = tmp_path / "stale-snapshot-after-crash"
+    # Branch the synthetic fixture before either resume touches its launch markers.
+    shutil.copytree(root, stale_root)
     resumed = _run_owner(root, "restart", prefetch=True)
     for key in ("records", "samples", "ids"):
         assert resumed[key] == observed[key] == baseline[key]
@@ -158,6 +162,16 @@ def test_restart_drain_and_mid_move_match_continuous_cpu_records_and_targets(tmp
     assert len(set(resumed["ids"])) == 12
     print("CPU selfplay seconds", {"baseline": baseline["seconds"], "polling": observed["seconds"],
                                    "drain_and_two_snapshots": pauses})
+
+    # A prior resumed process may have durably staged finished games and
+    # crashed while the original pause snapshot still listed them suspended.
+    saved = Snapshot(PausePaths(stale_root).snapshot(1, "selfplay-0000"), {"generation": 1})
+    with saved.verified_payload(saved.manifest, json.loads(saved.manifest.read_text())).open("rb") as stream:
+        _, _, suspended = adapter._GameUnpickler.load_snapshot(stream)
+    one_staged = next(iter(suspended))
+    restarted = _run_owner(stale_root, "restart", prefetch=True, committed=(one_staged,))
+    assert restarted["ids"] == [key for key in baseline["ids"] if key != one_staged]
+    assert one_staged not in restarted["on_record"]
 
 
 def test_drain_saves_all_records_when_last_batch_is_fully_dispatched(tmp_path):

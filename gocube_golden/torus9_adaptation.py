@@ -281,11 +281,15 @@ def selfplay(model, *, checkpoint, run_id, ids, seed, device='cuda', workers=16,
             if (committed & requested or context != adapter.worker_context
                     or completed.keys() & suspended.keys()
                     or not completed.keys() <= (requested | committed)
-                    or not suspended.keys() <= requested
+                    or not suspended.keys() <= (requested | committed)
                     or any(game.context != context or game.game_id != key for key, game in suspended.items())
                     or any(record.game_id != key for key, record in completed.items())):
                 raise ValueError("saved self-play batch differs from generation request")
             completed = {key: value for key, value in completed.items() if key in requested}
+            # After a crash during resume the durable per-game journal may be
+            # newer than this authorized pause snapshot. Never redispatch a
+            # verified completed game from the earlier suspended state.
+            suspended = {key: value for key, value in suspended.items() if key in requested}
             for game in suspended.values():
                 game.context = adapter.worker_context
         if pause_signal[0]:

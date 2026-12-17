@@ -1141,40 +1141,56 @@ def run_generation(resolved):
             def play_cohort(items, workers):
                 from concurrent.futures import ThreadPoolExecutor
                 from .selfplay_engine import CooperativeSelfPlayResult
-                from .orchestrator_v2.board_mix import game_identity
+                from .orchestrator_v2._ordinary_replay_spool import OrdinaryReplaySpool
 
+                offset, _, play_board, _ = items[0]
+                actor = actors[play_board]
+                _, _, expected = shard_identity(items[0])
+                request = {**expected, 'cohort': [[item[0], item[1]] for item in items]}
+                seed = int(cfg.execution['selfplay_master_seed'])
+                spool = OrdinaryReplaySpool(root / 'replay' / '.ordinary-staging' / f'g{generation:04d}-{offset:04d}',
+                    request=request, run_id=root.name, generation=generation, master_seed=seed, board=play_board)
                 results = {}
                 missing = {}
                 committed = set()
+                by_id = {}
+                staged = {}
                 for item in items:
                     start, count, _, _ = item
                     indices = range(start, start + count)
                     if (saved := load_shard(item)) is not None:
                         results[start] = saved
-                        committed.update(game_identity(root.name, generation, i) for i in indices)
-                    else:
-                        missing[start] = (item, list(indices))
+                        committed.update(spool.identity(i) for i in indices)
+                        spool.discard(indices)
+                        continue
+                    missing[start] = (item, indices)
+                    staged[start] = 0
+                    for i in indices:
+                        key = spool.identity(i)
+                        if spool.read(i) is not None:
+                            committed.add(key)
+                            staged[start] += 1
+                        else:
+                            by_id[key] = (start, i)
                 if missing:
-                    offset, _, play_board, _ = items[0]
-                    actor = actors[play_board]
-                    _, _, expected = shard_identity(items[0])
-                    request = {**expected, 'cohort': [[item[0], item[1]] for item in items]}
-                    by_id = {}
-                    records = {}
                     pending_write = None
-                    published_ids = set()
-                    for start, (item, indices) in missing.items():
-                        records[start] = []
-                        for i in indices:
-                            by_id[game_identity(root.name, generation, i)] = start
+                    durable_ids = set()
 
                     def snapshot():
                         return Snapshot(pause.snapshot(generation, f"selfplay-{offset:04d}"), request)
 
-                    def write(start, shard_records):
-                        result = CooperativeSelfPlayResult(
-                            tuple(sorted(shard_records, key=lambda r: r.game_id)), {})
-                        return publish_shard(missing[start][0], result, actor, report=lambda *args: None)
+                    def write(start):
+                        item, indices = missing[start]
+                        records = []
+                        for index in indices:
+                            record = spool.read(index)
+                            if record is None:
+                                raise RuntimeError('Ordinary self-play spool has missing game')
+                            records.append(record)
+                        result = CooperativeSelfPlayResult(tuple(sorted(records, key=lambda r: r.game_id)), {})
+                        saved = publish_shard(item, result, actor, report=lambda *args: None)
+                        spool.discard(indices)
+                        return saved
 
                     with ThreadPoolExecutor(max_workers=1, thread_name_prefix="replay-shard") as writer:
                         def collect_write(wait=False):
@@ -1183,52 +1199,63 @@ def run_generation(resolved):
                                 key, future = pending_write
                                 if wait or future.done():
                                     results[key] = future.result()
-                                    published_ids.update(game_identity(root.name, generation, i)
-                                                         for i in missing[key][1])
                                     pending_write = None
+
+                        def submit_ready(start):
+                            nonlocal pending_write
+                            collect_write(wait=True)
+                            pending_write = start, writer.submit(write, start)
 
                         def release_committed_ids():
                             collect_write()
-                            released = tuple(published_ids)
-                            published_ids.clear()
+                            released = tuple(durable_ids)
+                            durable_ids.clear()
                             return released
 
                         def completed(record, active):
-                            nonlocal pending_write
-                            start = by_id.pop(record.game_id, None)
-                            if start is None:
+                            where = by_id.pop(record.game_id, None)
+                            if where is None:
                                 return
+                            start, index = where
                             simulations = expected.get('mcts_simulations')
                             if simulations is not None and any(
                                     p.search_mode != 'fixed' or p.search_simulations != simulations
                                     or not p.training_eligible for p in record.positions):
                                 raise ValueError('Fixed MCTS budget or position eligibility mismatch')
-                            records[start].append(record)
-                            if len(records[start]) == len(missing[start][1]):
-                                collect_write(wait=True)
-                                pending_write = start, writer.submit(write, start, records.pop(start))
+                            spool.save(index, record)
+                            durable_ids.add(record.game_id)
+                            staged[start] += 1
+                            if staged[start] == len(missing[start][1]):
+                                submit_ready(start)
 
-                        indices = [i for _, subset in missing.values() for i in subset]
+                        for start in missing:
+                            if staged[start] == len(missing[start][1]):
+                                submit_ready(start)
+
+                        indices = [index for _, index in by_id.values()]
+                        result = None
                         try:
-                            result = generate_shard(selfplay, trainer.model, actor, play=cfg.self_play,
-                                checkpoint=parent.path, run_id=root.name, generation=generation,
-                                number=len(indices), game_indices=indices, offset=offset,
-                                seed=int(cfg.execution['selfplay_master_seed']), device=device, workers=workers,
-                                active_games_per_worker=cfg.execution.get("active_games_per_worker", 4),
-                                **inference_settings(cfg.execution, workers=workers),
-                                pause_signal=pause_signal, snapshot_factory=snapshot, recovering=recovering,
-                                referee_options=referee_options, budget=expected.get('mcts_simulations'),
-                                on_record=completed, committed_game_ids=committed,
-                                release_committed_ids=release_committed_ids,
-                                progress=lambda d,n: mark('selfplay',offset+d+len(committed),games_count))
-                            for record in result.records:
-                                completed(record, 0)
+                            if indices:
+                                result = generate_shard(selfplay, trainer.model, actor, play=cfg.self_play,
+                                    checkpoint=parent.path, run_id=root.name, generation=generation,
+                                    number=len(indices), game_indices=indices, offset=offset, seed=seed,
+                                    device=device, workers=workers,
+                                    active_games_per_worker=cfg.execution.get("active_games_per_worker", 4),
+                                    **inference_settings(cfg.execution, workers=workers),
+                                    pause_signal=pause_signal, snapshot_factory=snapshot, recovering=recovering,
+                                    referee_options=referee_options, budget=expected.get('mcts_simulations'),
+                                    on_record=completed, committed_game_ids=committed,
+                                    release_committed_ids=release_committed_ids,
+                                    progress=lambda d,n: mark('selfplay',offset+d+len(committed),games_count))
+                                for record in result.records:
+                                    completed(record, 0)
                         finally:
                             collect_write(wait=True)
                     if by_id:
                         raise RuntimeError('Continuous self-play did not complete every requested game')
-                    atomic_write_json(root / 'replay' / f'g{generation:04d}-{offset:04d}.cohort-telemetry.json',
-                                      result.telemetry)
+                    if result is not None:
+                        atomic_write_json(root / 'replay' / f'g{generation:04d}-{offset:04d}.cohort-telemetry.json',
+                                          result.telemetry)
                 return [results[item[0]] for item in items]
 
             from .orchestrator_v2.board_mix import training_batches

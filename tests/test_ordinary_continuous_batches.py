@@ -1,6 +1,8 @@
 """Continuous execution preserves existing scientific replay boundaries."""
 from types import SimpleNamespace
 
+import pytest
+
 from gocube_golden.orchestrator_v2.board_mix import training_batches
 
 
@@ -41,6 +43,7 @@ def test_ordinary_pcr_generation_streams_replay_without_changing_targets(tmp_pat
     from gocube_golden.artifact_resolver import ArtifactResolver
     from gocube_golden.board_spec import TORUS9
     from gocube_golden.orchestrator_v2 import operator_job
+    from gocube_golden.orchestrator_v2._ordinary_replay_spool import OrdinaryReplaySpool
     from gocube_golden.orchestrator_v2.board_mix import BoardMix
     from gocube_golden.orchestrator_v2.execution_permit import _test_authority
     from gocube_golden.orchestrator_v2.generation_runner import GenerationRunner, OutputLineage, ResolvedGenerationInput
@@ -73,8 +76,9 @@ def test_ordinary_pcr_generation_streams_replay_without_changing_targets(tmp_pat
 
     monkeypatch.setattr(BoardMix, "waves", two_shards)
     evidence = []
-    for streaming in (False, True):
-        runs = tmp_path / ("continuous" if streaming else "serial")
+    for mode in ("serial", "continuous", "crash-resume"):
+        streaming = mode != "serial"
+        runs = tmp_path / mode
         raw = {"schema": operator_job.SCHEMA, "run_id": "test-run", "parent": "source/S1",
                "training": {"iterations": 1, "games_per_iteration": 6, "updates_per_iteration": 1,
                             "mcts_simulations": 2, "batch_size": 2},
@@ -89,9 +93,31 @@ def test_ordinary_pcr_generation_streams_replay_without_changing_targets(tmp_pat
         root, effective = ProductionLineage(runs).prepare(
             topology="torus9", lineage_id="test-run", parent=parent, effective_config=EffectiveConfig.from_dict(cfg),
             experiment_id="test", arm_id="test")
-        with operator_entry(), _test_authority():
-            outcome = GenerationRunner(production_path_for("torus9")).run(
-                ResolvedGenerationInput(parent, 1, effective, OutputLineage("torus9", root.name, root)))
+        resolved = ResolvedGenerationInput(parent, 1, effective, OutputLineage("torus9", root.name, root))
+        runner = GenerationRunner(production_path_for("torus9"))
+        spooled = []
+        store = OrdinaryReplaySpool.save
+        if mode == "crash-resume":
+            def interrupt(self, index, record):
+                store(self, index, record)
+                spooled.append(record.game_id)
+                raise InterruptedError("simulated exit after durable write before acknowledgement")
+
+            with monkeypatch.context() as crash, operator_entry(), _test_authority():
+                crash.setattr(OrdinaryReplaySpool, "save", interrupt)
+                with pytest.raises(InterruptedError, match="after durable write"):
+                    runner.run(resolved)
+            assert len(spooled) == 1
+            assert len(list((root / "replay" / ".ordinary-staging").glob("*/*/manifest.json"))) == 1
+
+        def reject_replay(self, index, record):
+            assert record.game_id not in spooled
+            store(self, index, record)
+
+        with monkeypatch.context() as resume, operator_entry(), _test_authority():
+            resume.setattr(OrdinaryReplaySpool, "save", reject_replay)
+            outcome = runner.run(resolved)
+        assert not list((root / "replay" / ".ordinary-staging").glob("*/*/manifest.json"))
         saved = torch.load(ArtifactResolver(runs).checkpoint(outcome.checkpoint).path, weights_only=True)
         assert saved["ordinary_update"] == 1
         shards = saved["replay_buckets"][-1]["shards"]
@@ -106,10 +132,43 @@ def test_ordinary_pcr_generation_streams_replay_without_changing_targets(tmp_pat
         evidence.append((saved["model_state_dict"], games, traces))
         assert bool(list((root / "replay").glob("*.cohort-telemetry.json"))) is streaming
 
-    baseline, optimized = evidence
-    assert [row["game_id"] for row in baseline[1]] == [row["game_id"] for row in optimized[1]]
-    for before, after in zip(baseline[1], optimized[1]):
-        assert before.keys() == after.keys()
-        assert all(torch.equal(v, after[k]) if torch.is_tensor(v) else v == after[k] for k, v in before.items())
-    assert baseline[2] == optimized[2]
-    assert all(torch.equal(v, optimized[0][k]) for k, v in baseline[0].items())
+    baseline, *optimized_arms = evidence
+    for optimized in optimized_arms:
+        assert [row["game_id"] for row in baseline[1]] == [row["game_id"] for row in optimized[1]]
+        for before, after in zip(baseline[1], optimized[1]):
+            assert before.keys() == after.keys()
+            assert all(torch.equal(v, after[k]) if torch.is_tensor(v) else v == after[k] for k, v in before.items())
+        assert baseline[2] == optimized[2]
+        assert all(torch.equal(v, optimized[0][k]) for k, v in baseline[0].items())
+
+
+def test_ordinary_game_spool_refuses_corrupt_record_or_changed_komi(tmp_path):
+    import json
+    from dataclasses import replace
+
+    from gocube_golden.board_spec import TORUS9
+    from gocube_golden.orchestrator_v2._ordinary_replay_spool import OrdinaryReplaySpool
+    from gocube_golden.torus9_monolith import Torus9SelfPlayGameRecord, profile_id_for
+    from gocube_golden.torus9_selfplay import torus9_game_seed
+
+    actor = "sha256:" + "a" * 64
+    root = tmp_path / "spool"
+    opts = {"request": {"parent": {"sha256": actor}}, "run_id": "test-run", "generation": 7, "master_seed": 99}
+    spool = OrdinaryReplaySpool(root, board=TORUS9, **opts)
+    key = spool.identity(0)
+    record = Torus9SelfPlayGameRecord(
+        "test-run", key, profile_id_for(TORUS9), "", "", "", "S1", "", actor, "", "", True, 99,
+        torus9_game_seed(99, "test-run", key), {"komi": 1.5}, (), (), "BLACK", None,
+    )
+    assert spool.read(0) is None
+    spool.save(0, record)
+    assert spool.read(0) == record
+    with pytest.raises(ValueError, match="Duplicate"):
+        spool.save(0, record)
+    with pytest.raises(ValueError, match="identity"):
+        OrdinaryReplaySpool(root, board=replace(TORUS9, komi=5.5), **opts).read(0)
+    manifest = root / "000000" / "manifest.json"
+    digest = json.loads(manifest.read_text())["sha256"].split(":")[1]
+    (manifest.parent / digest).write_bytes(b"corrupted staging payload")
+    with pytest.raises(ValueError, match="SHA-256"):
+        spool.read(0)

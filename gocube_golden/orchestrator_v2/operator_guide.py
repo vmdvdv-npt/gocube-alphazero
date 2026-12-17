@@ -20,6 +20,7 @@ INTERFACE_PATHS = (
     "tools/arena_profiles/daoqi_report.py",
     "gocube_golden/orchestrator_v2/frozen_collection.py",
     "gocube_golden/orchestrator_v2/collection_queue.py",
+    "gocube_golden/orchestrator_v2/_ordinary_replay_spool.py",
     "gocube_golden/orchestrator_v2/arena_child.py",
     "gocube_golden/orchestrator_v2/generation_child.py",
     "tools/arena_worker.py",
