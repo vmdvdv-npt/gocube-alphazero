@@ -4,7 +4,10 @@ import math
 
 
 class Samples:
-    """Exact count, mean/extrema; recent bounded percentiles and optional histogram."""
+    """Lifetime statistics plus an explicit, bounded recent-sample window.
+
+    Do not expose a sequence: lifetime size and recent window size differ.
+    """
 
     def __init__(self, limit=4096, *, histogram=False):
         self.recent = deque(maxlen=limit)
@@ -29,11 +32,9 @@ class Samples:
     def __len__(self):
         return self.count
 
-    def __iter__(self):
-        return iter(self.recent)
-
-    def __getitem__(self, key):
-        return tuple(self.recent)[key]
+    @property
+    def mean(self):
+        return self.total / self.count if self.count else 0.0
 
     def percentile(self, q):
         # Bounded recent summary; lifetime extrema/mean stay exact.
@@ -41,7 +42,7 @@ class Samples:
         return values[max(0, math.ceil(q * len(values)) - 1)] if values else 0
 
     def summary(self):
-        return {"count": self.count, "mean": self.total / self.count if self.count else 0.0,
+        return {"count": self.count, "mean": self.mean,
                 "p50": self.percentile(.50), "p95": self.percentile(.95), "p99": self.percentile(.99),
                 "max": self.maximum or 0.0, "recent_samples": len(self.recent)}
 

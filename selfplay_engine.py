@@ -914,7 +914,7 @@ class _CentralInference:
             "inference_requests": count,
             "inference_forwards": forwards,
             "inference_rows": count,
-            "batch_rows": list(rows),
+            "batch_rows": list(rows.recent),
             "batch_histogram": dict(rows.histogram),
             "inference_timing_split": self._inference_timing.summary(),
             "cuda_graph_outcomes_by_rows": self._graph_outcomes,

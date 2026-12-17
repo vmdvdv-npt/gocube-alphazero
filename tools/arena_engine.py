@@ -408,6 +408,19 @@ def _percentile_float(values: Sequence[float], fraction: float) -> float:
     return ordered[index]
 
 
+def _dispatch_population_summary(workers: Samples, queue: Samples) -> dict[str, object]:
+    """Lifetime counts/means and explicitly bounded recent tail statistics."""
+    cross_worker_calls = sum(n for count, n in workers.histogram.items() if count > 1)
+    return {
+        "cross_worker_inference_calls": cross_worker_calls,
+        "cross_worker_inference_call_rate": cross_worker_calls / len(workers) if workers else 0.0,
+        "mean_workers_per_inference_call": workers.mean,
+        "workers_per_inference_call": workers.summary(),
+        "queue_wait_ms_mean": queue.mean,
+        "queue_wait_ms_p95": round(queue.percentile(.95), 3),
+    }
+
+
 class _ServiceTimeline:
     """Overlap against previous synchronous GPU calls, without scanning history."""
 
@@ -1042,8 +1055,9 @@ def run_arena(
         completed_at = []
         h2d_ms = Samples()
         model_forward_ms = Samples()
+        all_forward_time_ms = Samples()
         d2h_ms = Samples()
-        batch_worker_counts = Samples()
+        batch_worker_counts = Samples(histogram=True)
         dispatch_reasons: dict[str, int] = {
             "cap_reached": 0,
             "deadline_reached": 0,
@@ -1132,19 +1146,19 @@ def run_arena(
         batch_rows_by_model = {
             model_hash: Samples(histogram=True) for model_hash in model_hashes
         }
-        batch_worker_counts_by_model: dict[str, list[int]] = {
+        batch_worker_counts_by_model: dict[str, Samples] = {
             model_hash: Samples() for model_hash in model_hashes
         }
-        queue_wait_ms_by_model: dict[str, list[float]] = {
+        queue_wait_ms_by_model: dict[str, Samples] = {
             model_hash: Samples() for model_hash in model_hashes
         }
-        worker_to_broker_transport_ms_by_model: dict[str, list[float]] = {
+        worker_to_broker_transport_ms_by_model: dict[str, Samples] = {
             model_hash: Samples() for model_hash in model_hashes
         }
-        broker_queue_wait_ms_by_model: dict[str, list[float]] = {
+        broker_queue_wait_ms_by_model: dict[str, Samples] = {
             model_hash: Samples() for model_hash in model_hashes
         }
-        end_to_end_inference_ms_by_model: dict[str, list[float]] = {
+        end_to_end_inference_ms_by_model: dict[str, Samples] = {
             model_hash: Samples() for model_hash in model_hashes
         }
         collection_wait_ms_by_model: dict[str, list[float]] = {
@@ -1437,9 +1451,9 @@ def run_arena(
                     value = timing.get(key)
                     if isinstance(value, (int, float)):
                         values.append(float(value))
-            model_forward_time_ms[model_hash].append(
-                (forward_finished - forward_started) * 1000.0
-            )
+            forward_wall_ms = (forward_finished - forward_started) * 1000.0
+            all_forward_time_ms.append(forward_wall_ms)
+            model_forward_time_ms[model_hash].append(forward_wall_ms)
             if delivery is not None:
                 join_started = time.perf_counter()
                 delivered_from, delivered_until = delivery.result()
@@ -1509,7 +1523,7 @@ def run_arena(
                 return
             early_gate_checked = True
             expected_active = min(config.games, configured_context_capacity)
-            recent = batch_rows[-config.early_gate_min_forwards:]
+            recent = tuple(batch_rows.recent)[-config.early_gate_min_forwards:]
             observed_lanes = all(
                 set(expected_lane_ids_by_worker[worker_id]).issubset(
                     activity_lane_ids_by_worker[worker_id]
@@ -1721,7 +1735,6 @@ def run_arena(
     ]
     effective_cpu_cores = sum(worker_cpu_seconds) / wall_time if wall_time else 0.0
     mean_batch = batch_rows.total / len(batch_rows) if batch_rows else 0.0
-    cross_worker_calls = sum(count > 1 for count in batch_worker_counts)
     inference_by_model: dict[str, dict[str, object]] = {}
     for role, model_hash in model_hash_by_role.items():
         model_batches = _batch_summary(batch_rows_by_model[model_hash])
@@ -1744,22 +1757,17 @@ def run_arena(
             "forward_time_ms": _numeric_summary(
                 model_forward_time_ms[model_hash]
             ),
-            "mean_workers_per_forward": (
-                statistics.mean(batch_worker_counts_by_model[model_hash])
-                if batch_worker_counts_by_model[model_hash]
-                else 0.0
-            ),
+            "mean_workers_per_forward": batch_worker_counts_by_model[model_hash].mean,
         }
 
     def _model_metric(metric: str, role: str) -> object:
         return inference_by_model[role][metric]
 
-    all_forward_time_ms = [value for values in model_forward_time_ms.values() for value in values]
     process_tree_cpu_seconds = sum(worker_cpu_seconds) + parent_cpu_seconds
     process_tree_effective_cpu_cores = (
         process_tree_cpu_seconds / wall_time if wall_time else 0.0
     )
-    workers_per_batch_summary = _numeric_summary(batch_worker_counts)
+    population = _dispatch_population_summary(batch_worker_counts, queue_wait_ms)
     hardware_phase = {}
     if isinstance(hardware_summary.get("phases"), Mapping):
         hardware_phase = hardware_summary["phases"].get("ARENA", {})  # type: ignore[assignment]
@@ -1920,30 +1928,7 @@ def run_arena(
         "rows_pending_at_dispatch": _numeric_summary(rows_pending_at_dispatch),
         "dispatch_reason": dispatch_reasons,
         "dispatch_reason_counts": dispatch_reasons,
-        "cross_worker_inference_calls": cross_worker_calls,
-        "cross_worker_inference_call_rate": (
-            cross_worker_calls / len(batch_worker_counts)
-            if batch_worker_counts
-            else 0.0
-        ),
-        "mean_workers_per_inference_call": (
-            statistics.mean(batch_worker_counts) if batch_worker_counts else 0.0
-        ),
-        "workers_per_inference_call": workers_per_batch_summary,
-        "queue_wait_ms_mean": (
-            statistics.mean(queue_wait_ms) if queue_wait_ms else 0.0
-        ),
-        "queue_wait_ms_p95": (
-            float(
-                _percentile(
-                    [int(round(value * 1000.0)) for value in queue_wait_ms],
-                    0.95,
-                )
-            )
-            / 1000.0
-            if queue_wait_ms
-            else 0.0
-        ),
+        **population,
         "worker_to_broker_transport_ms": _numeric_summary(
             worker_to_broker_transport_ms
         ),
@@ -1978,7 +1963,7 @@ def run_arena(
                 for role, model_hash in model_hash_by_role.items()
             },
             "batch_rows": _batch_summary(batch_rows),
-            "workers_per_batch": workers_per_batch_summary,
+            "workers_per_batch": population["workers_per_inference_call"],
             "rows_pending_at_dispatch": _numeric_summary(rows_pending_at_dispatch),
             "dispatch_reason_counts": dict(dispatch_reasons),
             "candidate_reference_isolation": True,

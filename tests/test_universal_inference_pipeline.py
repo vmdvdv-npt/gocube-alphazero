@@ -114,3 +114,21 @@ def test_universal_profile_status_is_not_an_acceleration_claim():
         validate_execution_resources({"workers": 16, "inference_profile": "baseline", "cuda_graphs": True})
     validate_execution_resources({"workers": 16, "inference_batch_cap": 192,
                                   "total_active_contexts": 256, "active_games_per_worker": 16})
+
+
+def test_arena_population_summary_uses_lifetime_totals_beyond_recent_window():
+    from tools.arena_engine import _dispatch_population_summary
+
+    workers, queue_wait = Samples(histogram=True), Samples()
+    workers.extend([3] * 4096 + [1] * 4096)
+    queue_wait.extend([4.0] * 4096 + [0.125] * 4096)
+    telemetry = _dispatch_population_summary(workers, queue_wait)
+    assert telemetry["cross_worker_inference_calls"] == 4096
+    assert telemetry["cross_worker_inference_call_rate"] == .5
+    assert telemetry["mean_workers_per_inference_call"] == 2.
+    assert telemetry["workers_per_inference_call"]["count"] == 8192
+    assert telemetry["workers_per_inference_call"]["recent_samples"] == 4096
+    assert telemetry["queue_wait_ms_mean"] == 2.0625
+    assert telemetry["queue_wait_ms_p95"] == .125
+    with pytest.raises(TypeError):
+        iter(workers)

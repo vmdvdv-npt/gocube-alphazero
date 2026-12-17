@@ -81,7 +81,7 @@ def test_dispatch_routes_batch_rows_to_exact_worker_slots_and_request_ids(device
             policy, wdl = _logits(broker.shared_inputs[request.worker_id][slot:slot + 1].to(device))
             torch.testing.assert_close(broker.shared_policy[request.worker_id][slot], policy.softmax(1).cpu()[0], rtol=0, atol=0)
             torch.testing.assert_close(broker.shared_wdl[request.worker_id][slot], wdl.softmax(1).cpu()[0], rtol=0, atol=0)
-    assert sum(broker._rows) == rows
+    assert broker._rows.total == rows
     if rows == 1:
         assert broker.shared_policy[0].eq(-99).all()
         assert broker.shared_policy[7][0].eq(-99).all()
