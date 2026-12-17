@@ -614,3 +614,28 @@ def test_same_evaluation_excludes_second_writer_before_result(tmp_path):
     first = ArenaRunner(engine=engine, runs_root=tmp_path).run(request)
     assert other.run(request).evaluation_id == first.evaluation_id
     assert calls == [first.evaluation_id]
+
+
+def test_immutable_arena_child_keeps_execution_defaults_additive() -> None:
+    from gocube_golden.orchestrator_v2._arena_runner_core import _arena_execution_config
+
+    default = ArenaExecutionConfig()
+    legacy_payload = _arena_execution_config(default, for_child=True)
+    assert set(vars(default)) - set(legacy_payload) == {
+        "strict_performance", "cuda_graphs", "inference_device_timing",
+        "prefetch_batches", "prefetch_h2d", "inference_profile",
+    }
+    assert default == ArenaExecutionConfig(**legacy_payload)
+
+    experimental = replace(default, prefetch_batches=True, prefetch_h2d=True, cuda_graphs=True)
+    experimental_payload = _arena_execution_config(experimental, for_child=True)
+    assert experimental == ArenaExecutionConfig(**experimental_payload)
+    assert experimental_payload["prefetch_batches"] is True
+    assert experimental_payload["prefetch_h2d"] is True
+    assert experimental_payload["cuda_graphs"] is True
+
+    previous_identity_config = _arena_execution_config(default)
+    assert set(vars(default)) - set(previous_identity_config) == {
+        "prefetch_batches", "prefetch_h2d", "inference_profile",
+    }
+    assert _arena_execution_config(replace(default, inference_profile="baseline"))["inference_profile"] == "baseline"

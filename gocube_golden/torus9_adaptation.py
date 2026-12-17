@@ -237,22 +237,25 @@ def selfplay(model, *, checkpoint, run_id, ids, seed, device='cuda', workers=16,
                                         referee=referee, daoqi_oracle=daoqi_oracle, search_backend=search_backend)
     # Full worker allocation excludes concurrent komi waves. Graphs live only
     # until this shard ends, before the trainer can mutate shared parameters.
-    if inference_device_timing:
-        adapter.owner._measure_device = adapter.device.type == "cuda"
-    if prefetch_batches or overlap_delivery or cuda_graphs is True:
-        adapter.owner.use_fair_device_lane()
-    if cuda_graphs is True:
-        adapter.owner.enable_cuda_graphs()
-    elif (cuda_graphs is None and workers == 16 and type(model) is MultiValueGraphNet and model.board.is_torus9_5ch
-            and model.hidden <= 128 and model.blocks_count <= 16 and adapter.device.type == "cuda"):
-        adapter.owner.enable_cuda_graphs(baseline=True)
-    actual_graph = getattr(adapter.owner, "_forward_policy_wdl_logits", None)
+    owner = getattr(adapter, "owner", None)
+    uses_cuda = getattr(getattr(adapter, "device", None), "type", None) == "cuda"
+    if owner is not None:
+        if inference_device_timing:
+            owner._measure_device = uses_cuda
+        if uses_cuda and (prefetch_batches or overlap_delivery or cuda_graphs is True):
+            owner.use_fair_device_lane()
+        if cuda_graphs is True:
+            owner.enable_cuda_graphs()
+        elif (cuda_graphs is None and workers == 16 and type(model) is MultiValueGraphNet and model.board.is_torus9_5ch
+                and model.hidden <= 128 and model.blocks_count <= 16 and uses_cuda):
+            owner.enable_cuda_graphs(baseline=True)
+    actual_graph = getattr(owner, "_forward_policy_wdl_logits", None)
     actual_graph = hasattr(actual_graph, "cache")
     import json
     print(json.dumps(dict(event="inference_selected", engine="Universal", active_contexts=min(
             len(ids), total_active_contexts or workers * active_games_per_worker),
         gpu_batch_cap=inference_batch_cap, cpu_prefetch=prefetch_batches,
-        async_h2d=bool(prefetch_h2d and adapter.device.type == "cuda"), delivery_overlap=overlap_delivery,
+        async_h2d=bool(prefetch_h2d and uses_cuda), delivery_overlap=overlap_delivery,
         cuda_graph_selected=actual_graph, cuda_graph_requested=cuda_graphs)), flush=True)
     from .orchestrator_v2.pause import GenerationPaused
     completed, suspended = {}, {}
