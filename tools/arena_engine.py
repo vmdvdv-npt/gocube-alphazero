@@ -1294,10 +1294,10 @@ def run_arena(
                     if preparation.stop_requested.is_set():
                         return None
                     now = time.perf_counter()
-                    model_hash = scheduler.next_ready_model(now)
+                    model_hash = scheduler.next_ready_model(now, prefetch=True)
                     if model_hash is None:
-                        deadline = scheduler.next_deadline()
-                        scheduler.condition.wait(timeout=.1 if deadline is None else max(0., deadline - now))
+                        deadline = scheduler.next_deadline(prefetch=True)
+                        scheduler.condition.wait(timeout=None if deadline is None else max(0., deadline - now))
                 queue = scheduler.queues[model_hash]
                 queue_before_dispatch = queue.rows
                 ready_at = _batch_ready_at(queue, scheduler.cap, scheduler.wait_seconds)
@@ -1619,6 +1619,11 @@ def run_arena(
                         except Empty:
                             prepared = None
                         ready_model = prepared[0][0] if prepared is not None else None
+                        if prepared is not None:
+                            # pop released the one-batch credit, but the
+                            # producer cannot observe it until this condition
+                            # is released with the owner marked occupied.
+                            scheduler.set_prefetch_owner_busy(True)
                     if ready_model is None:
                         deadline = scheduler.next_deadline() if preparation is None else None
                         timeout = 1.0
@@ -1632,6 +1637,8 @@ def run_arena(
                 continue
             if ready_model is not None:
                 dispatch_model_batch(ready_model, prepared)
+                if prepared is not None:
+                    scheduler.set_prefetch_owner_busy(False)
                 check_early_performance_gate()
                 continue
 

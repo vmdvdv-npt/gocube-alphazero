@@ -29,6 +29,79 @@ def test_compatible_queue_deadline_fairness_and_backpressure():
     assert scheduler.next_ready_model(1.012) == ("b", 16)
 
 
+def test_busy_prefetch_can_fill_but_does_not_steal_due_partial_turn():
+    scheduler = CompatibleBatchScheduler(("a", "b"), cap=4, wait_ms=2)
+
+    def add(model, stamp, ticket, rows=1):
+        scheduler.enqueue(dict(rows=rows, broker_received_at=stamp, ticket=ticket), model_key=model)
+
+    add("a", 1., 1)
+    add("b", 1., 2, rows=4)
+    scheduler.set_prefetch_owner_busy(True)
+    assert scheduler.next_ready_model(1.003, prefetch=True) is None
+    assert scheduler.next_deadline(prefetch=True) is None
+    assert scheduler.next_deadline() == pytest.approx(1.002)  # ordinary/eager deadline unaffected
+    add("a", 1.004, 3, rows=3)
+    assert scheduler.next_ready_model(1.005, prefetch=True) == "a"
+    taken, timestamp = scheduler.pop_batch("a")
+    assert timestamp == 1.
+    assert [x["ticket"] for x in taken] == [1, 3]
+    assert scheduler.next_ready_model(1.005, prefetch=True) == "b"
+    assert [x["ticket"] for x in scheduler.pop_batch("b")[0]] == [2]
+    add("a", 1.006, 4)
+    assert scheduler.next_ready_model(1.009, prefetch=True) is None
+    scheduler.set_prefetch_owner_busy(False)
+    # Release does not start another wait: the original request is already due.
+    assert scheduler.next_deadline(prefetch=True) == pytest.approx(1.008)
+    assert scheduler.next_ready_model(1.009, prefetch=True) == "a"
+    assert scheduler.pop_batch("a")[1] == 1.006
+    assert scheduler.pending_rows() == 0
+
+
+def test_prefetch_owner_release_or_cancel_wakes_due_partial_without_losing_tickets():
+    scheduler = CompatibleBatchScheduler(("a",), cap=4, wait_ms=1)
+    scheduler.enqueue(dict(rows=1, broker_received_at=1., ticket=11), model_key="a")
+    scheduler.set_prefetch_owner_busy(True)
+    blocked = threading.Event()
+    cancelled = threading.Event()
+    discarded = []
+
+    def wake():
+        with scheduler.condition:
+            scheduler.condition.notify_all()
+
+    def take():
+        with scheduler.condition:
+            while not pipeline.stop_requested.is_set():
+                key = scheduler.next_ready_model(1.1, prefetch=True)
+                if key is not None:
+                    return scheduler.pop_batch(key)[0]
+                blocked.set()
+                scheduler.condition.wait()
+            cancelled.set()
+            return None
+
+    pipeline = BatchPrefetch(take, lambda q: [x["ticket"] for x in q],
+                             wake=wake, discard=discarded.append, name="test-busy-release")
+    pipeline.start()
+    try:
+        assert blocked.wait(timeout=2)
+        assert scheduler.pending_rows() == 1
+        with scheduler.condition:
+            scheduler.set_prefetch_owner_busy(False)
+        assert pipeline.pop(timeout=2) == [11]
+        with scheduler.condition:
+            blocked.clear()
+            scheduler.set_prefetch_owner_busy(True)
+            scheduler.enqueue(dict(rows=1, broker_received_at=1.01, ticket=12), model_key="a")
+        assert blocked.wait(timeout=2)
+    finally:
+        pipeline.close()
+    assert cancelled.is_set()
+    assert discarded == []
+    assert [x["ticket"] for x in scheduler.pop_batch("a")[0]] == [12]
+
+
 def test_cpu_prefetch_progress_while_compute_blocked_and_abort_cleanup():
     arrivals = queue.Queue()
     second_ready = threading.Event()

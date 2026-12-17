@@ -96,6 +96,7 @@ class CompatibleBatchScheduler:
         self.queues = {model_hash: PendingInferenceQueue() for model_hash in self.model_hashes}
         self._next_ready_index = 0
         self._condition = threading.Condition()
+        self._prefetch_owner_busy = False
 
     @property
     def condition(self) -> Any:
@@ -123,8 +124,19 @@ class CompatibleBatchScheduler:
         with self._condition:
             return {model_hash: queue.rows for model_hash, queue in self.queues.items()}
 
-    def next_deadline(self) -> float | None:
+    def set_prefetch_owner_busy(self, busy: bool) -> None:
+        """Set under the same condition as taking a prepared slot."""
         with self._condition:
+            self._prefetch_owner_busy = busy
+            self._condition.notify_all()
+
+    def next_deadline(self, *, prefetch: bool = False) -> float | None:
+        with self._condition:
+            if prefetch and self._prefetch_owner_busy:
+                # A partial batch can progress only through more ingress or
+                # the owner becoming available. Reusing an expired timer
+                # here would spin while the device is already busy.
+                return None
             deadlines = [
                 queue.first_broker_received_at + self.wait_seconds
                 for queue in self.queues.values()
@@ -132,7 +144,7 @@ class CompatibleBatchScheduler:
             ]
             return min(deadlines) if deadlines else None
 
-    def next_ready_model(self, now: float) -> Hashable | None:
+    def next_ready_model(self, now: float, *, prefetch: bool = False) -> Hashable | None:
         with self._condition:
             for offset in range(len(self.model_hashes)):
                 index = (self._next_ready_index + offset) % len(self.model_hashes)
@@ -140,6 +152,12 @@ class CompatibleBatchScheduler:
                 queue = self.queues[model_hash]
                 deadline = queue.first_broker_received_at + self.wait_seconds if queue.first_broker_received_at is not None else float("inf")
                 if queue.ready(cap=self.cap, deadline=deadline, now=now):
+                    if prefetch and self._prefetch_owner_busy and queue.rows < self.cap:
+                        # Keep a due partial queued so incoming requests can
+                        # still fill it. Do not skip this model or advance the
+                        # cursor: it is entitled to the next turn, even when
+                        # another model already has a full batch.
+                        return None
                     self._next_ready_index = (index + 1) % len(self.model_hashes)
                     return model_hash
             return None
