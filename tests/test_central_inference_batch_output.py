@@ -167,7 +167,8 @@ def test_dispatcher_reports_invalid_batch_as_technical_failure_to_every_envelope
         return policy, wdl
     broker = _broker('cpu', _owner('cpu', invalid).evaluate_shared_batch)
     requests = _requests(64)
-    broker._pending.extend(requests)
+    for request in requests:
+        broker._scheduler.enqueue(request, model_key="actor")
     broker._dispatcher_stop = True
     broker._dispatch_loop()
     assert 'invalid probabilities' in broker.fatal

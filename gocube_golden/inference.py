@@ -110,8 +110,9 @@ class BatchedPolicyWDLInferenceOwner:
             # The old exact-shape policy remains available only to reproduce
             # the production baseline on its original workload.
             rows = tuple(range(4, 65, 4)) if baseline else GRAPH_ROWS
+            forward = self._forward_policy_wdl_logits
             self._forward_policy_wdl_logits = CudaGraphForward(
-                self._forward_policy_wdl_logits,
+                lambda inputs: _extract_policy_wdl(forward(inputs)),
                 rows=rows, min_hits=32 if baseline else 2,
                 min_free_bytes=1024**3 if baseline else 512 * 2**20,
                 revision=lambda: model_revision(self.model))

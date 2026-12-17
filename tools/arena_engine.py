@@ -1290,7 +1290,17 @@ def run_arena(
                 requests, first = scheduler.pop_batch(model_hash)
             return model_hash, queue_before_dispatch, ready_at, requests, first
 
+        # A current batch and one prepared batch can be live, so two pinned
+        # staging tensors suffice. The synchronous CPU return of each
+        # forward fences that slot's copy before the ring is reused.
+        staging = None
+        if config.prefetch_h2d and device.type == "cuda" and hasattr(profile, "prepare_inference"):
+            staging = tuple(torch.empty((config.inference_batch_rows, *profile.observation_shape),
+                                       dtype=shared_inputs.dtype, pin_memory=True) for _ in range(2))
+        staging_index = 0
+
         def prepare_batch(batch):
+            nonlocal staging_index
             start = time.perf_counter()
             model_hash, _, _, requests, _ = batch
             segments: list[dict[str, object]] = []
@@ -1321,9 +1331,13 @@ def run_arena(
             slots = _batch_slots(segments, config.workers, config.games_per_worker)
             if slots.numel() != sum(int(request["rows"]) for request in requests):
                 raise RuntimeError("Arena inference segment row count mismatch")
-            cpu_batch = shared_inputs.flatten(0, 1).index_select(0, slots)
-            if config.prefetch_h2d and hasattr(profile, "prepare_inference"):
-                cpu_batch = profile.prepare_inference(models_by_hash[model_hash], cpu_batch, device)
+            if staging is not None:
+                host_batch = staging[staging_index][:slots.numel()]
+                staging_index = (staging_index + 1) % len(staging)
+                torch.index_select(shared_inputs.flatten(0, 1), 0, slots, out=host_batch)
+                cpu_batch = profile.prepare_inference(models_by_hash[model_hash], host_batch, device)
+            else:
+                cpu_batch = shared_inputs.flatten(0, 1).index_select(0, slots)
             return batch, segments, slots, cpu_batch, start, time.perf_counter()
 
         def discard_prepared(item):

@@ -6,7 +6,8 @@ import pytest
 import torch
 
 from gocube_golden.inference import BatchedPolicyWDLInferenceOwner
-from gocube_golden.inference_queue import BatchPrefetch, CompatibleBatchScheduler
+from gocube_golden.inference_queue import (BatchPrefetch, CompatibleBatchScheduler, inference_lines,
+                                             inference_selection, validate_execution_resources)
 from gocube_golden.inference_metrics import Samples
 from gocube_golden.torus9_m137_5ch import MultiValueGraphNet
 from gocube_golden.board_spec import BoardSpec
@@ -97,3 +98,19 @@ def test_two_streamed_batches_match_eager_and_invalidate_on_weight_update(size, 
         assert graph._forward_policy_wdl_logits.outcome == "warmup"
         assert torch.equal(changed.policy, expected.policy)
         assert torch.equal(changed.wdl, expected.wdl)
+
+
+
+def test_universal_profile_status_is_not_an_acceleration_claim():
+    auto = inference_selection({"workers": 16}, mode="selfplay", contexts=128, batch_cap=64)
+    assert auto["engine"] == "Universal" and auto["profile"] == "AUTO"
+    assert auto["flags"]["prefetch_h2d"]["resolved"] == "OFF"
+    assert auto["flags"]["prefetch_h2d"]["reason"] == "not_yet_qualified"
+    baseline = inference_selection({"workers": 16, "inference_profile": "baseline"},
+                                   mode="selfplay", contexts=128, batch_cap=64)
+    assert baseline["flags"]["cuda_graphs"]["resolved"] == "OFF"
+    assert any("BASELINE" in line for line in inference_lines(baseline))
+    with pytest.raises(ValueError, match="baseline"):
+        validate_execution_resources({"workers": 16, "inference_profile": "baseline", "cuda_graphs": True})
+    validate_execution_resources({"workers": 16, "inference_batch_cap": 192,
+                                  "total_active_contexts": 256, "active_games_per_worker": 16})

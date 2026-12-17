@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 import torch
 
-from gocube_golden.inference import BatchedPolicyWDLInferenceOwner
+from gocube_golden.inference import BatchedPolicyWDLInferenceOwner, _extract_policy_wdl
 from gocube_golden._inference_graph import CudaGraphForward as _ArenaForward, model_revision
 
 
@@ -39,7 +39,7 @@ def _owner_for(model, *, device, observation_shape, policy_size, wdl_size, forwa
                 del _OWNER_CACHE[old]
         if len(_OWNER_CACHE) >= _OWNER_CACHE_LIMIT:
             _OWNER_CACHE.popitem(last=False)
-        forward = _ArenaForward(lambda batch: forward_policy_wdl_logits(model, batch),
+        forward = _ArenaForward(lambda batch: _extract_policy_wdl(forward_policy_wdl_logits(model, batch)),
                                 enabled=cuda_graphs, supported=capture_supported,
                                 revision=lambda: model_revision(model))
         owner = BatchedPolicyWDLInferenceOwner(
