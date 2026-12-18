@@ -39,6 +39,7 @@ INTERFACE_PATHS = (
     "gocube_golden/orchestrator_v2/scratch_run.py",
     "gocube_golden/orchestrator_v2/scratch_worker.py",
     "gocube_golden/orchestrator_v2/scratch_training.py",
+    "gocube_golden/orchestrator_v2/scratch_thermal.py",
     "gocube_golden/orchestrator_v2/scratch_metrics.py",
     "gocube_golden/orchestrator_v2/scratch_data.py",
     "gocube_golden/orchestrator_v2/scratch_audit.py",

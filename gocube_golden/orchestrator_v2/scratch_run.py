@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import fcntl
 
 from ..process_supervision import atomic_write_json, read_json
 from ..provenance import sha256_fingerprint
@@ -162,6 +163,21 @@ def run(plan, resolver, *, sink_factory, arena_action, worker=supervised):
                 persist(active_generation=step, checkpoint=checkpoint)
                 if kind == "STOPPED":
                     return stop(step, state["index"] + 1)
+                if kind == "THERMAL_PAUSED":
+                    from .operator_pause import _request
+                    job_id = continuation["job"] if continuation else root.name
+                    registration = root.parents[1] / "orchestration/jobs" / job_id / ".registration.lock"
+                    with registration.open("r") as lock:
+                        fcntl.flock(lock, fcntl.LOCK_EX)
+                        if stop_path.exists():
+                            return stop(step, state["index"] + 1)
+                        request = paths.boundary_request()
+                        if request is None:
+                            request = _request("pause", thermal=outcome["thermal"])
+                            atomic_write_json(paths.request, request, strict=True)
+                        pause({**request, "thermal": outcome["thermal"]},
+                              outcome["thermal"]["reason"], step, state["index"] + 1)
+                    return result()
                 if kind == "PAUSED":
                     request = observed()
                     if not request:

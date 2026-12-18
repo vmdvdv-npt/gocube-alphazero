@@ -44,7 +44,22 @@ def number(value, label, *, zero=False):
 
 def schedule(raw):
     cfg = _object(raw, {"rates", "warmup", "stage_steps", "cosine_end", "patience", "min_steps",
-                        "min_delta", "stop_on_plateau"}, "schedule")
+                        "min_delta", "stop_on_plateau", "linear_knots"}, "schedule")
+    if "linear_knots" in cfg:
+        if set(cfg) != {"linear_knots"}:
+            raise ValueError("linear_knots cannot be combined with legacy schedule settings")
+        raw_knots = cfg["linear_knots"]
+        if not isinstance(raw_knots, list) or len(raw_knots) < 2:
+            raise ValueError("linear_knots requires at least two knots")
+        knots = []
+        for item in raw_knots:
+            knot = _object(item, {"step", "lr"}, "linear knot")
+            step = _integer(knot.get("step"), "linear knot step", 0)
+            lr = number(knot.get("lr"), "linear knot lr")
+            if (not knots and step != 0) or (knots and step <= knots[-1]["step"]):
+                raise ValueError("linear knots must start at step 0 and increase strictly")
+            knots.append({"step": step, "lr": lr})
+        return {"linear_knots": knots}
     rates = cfg.get("rates")
     if not isinstance(rates, list) or not rates:
         raise ValueError("schedule.rates must be a nonempty list")
@@ -81,6 +96,7 @@ def normalize(raw):
         "continue_sha256", "architecture_id", "blocks", "hidden", "initialization_seed", "initial_checkpoint", "training_seed",
         "dataset", "split", "batch_size", "adam", "schedule", "sampling", "gradient_clip",
         "max_steps", "max_passes", "validate_every", "save_every", "arena", "parameter_mode",
+        "gpu_temperature_limit_c",
     }, "offline_scratch")
     if cfg.get("architecture_id", SCRATCH_ARCHITECTURE_ID) not in SCRATCH_ARCHITECTURE_IDS:
         raise ValueError("Unsupported offline_scratch.architecture_id")
@@ -90,15 +106,16 @@ def normalize(raw):
         if _integer(cfg.get(key), key, 0) >= 2**63:
             raise ValueError("seed exceeds signed 64-bit range")
     if "parameter_mode" in cfg and (
-            cfg["parameter_mode"] != "komi_only" or "initial_checkpoint" not in cfg
-            or "replay_sources" not in raw or cfg.get("architecture_id") != MLV_ARCHITECTURE_ID):
-        raise ValueError("offline parameter_mode requires komi_only, V5, initial_checkpoint and replay_sources")
+            cfg["parameter_mode"] not in ("komi_only", "full_finetune")
+            or "initial_checkpoint" not in cfg or "replay_sources" not in raw
+            or cfg.get("architecture_id") != MLV_ARCHITECTURE_ID):
+        raise ValueError("offline parameter_mode requires komi_only or full_finetune with V5, initial_checkpoint and replay_sources")
     if "initial_checkpoint" in cfg:
         _selector(cfg["initial_checkpoint"], "initial_checkpoint")
     if cfg.setdefault("sampling", "uniform") not in ("uniform", "balanced_komi"):
         raise ValueError("scratch sampling requires uniform or balanced_komi")
-    if cfg["sampling"] == "balanced_komi" and cfg.get("parameter_mode") != "komi_only":
-        raise ValueError("balanced_komi requires offline V5 komi_only")
+    if cfg["sampling"] == "balanced_komi" and cfg.get("parameter_mode") not in ("komi_only", "full_finetune"):
+        raise ValueError("balanced_komi requires offline V5 komi_only or full_finetune")
     if not ({"max_steps", "max_passes"} & cfg.keys()):
         raise ValueError("specify max_steps or max_passes")
     if "max_steps" in cfg:
@@ -113,6 +130,14 @@ def normalize(raw):
             raise ValueError("Adam betas must be below one")
     cfg["adam"] = adam
     cfg["schedule"] = schedule(cfg.get("schedule"))
+    if "linear_knots" in cfg["schedule"] and (
+            cfg.get("max_steps") != cfg["schedule"]["linear_knots"][-1]["step"]
+            or "max_passes" in cfg or "continue_sha256" in cfg):
+        raise ValueError("linear_knots requires an exact max_steps budget ending at the last knot")
+    if "gpu_temperature_limit_c" in cfg:
+        limit = _integer(cfg["gpu_temperature_limit_c"], "gpu_temperature_limit_c", 50)
+        if limit > 86 or cfg.get("parameter_mode") != "full_finetune" or "arena" in cfg:
+            raise ValueError("gpu_temperature_limit_c must be at most 86 and requires full_finetune without embedded Arena")
     if "cosine_end" in cfg["schedule"] and ("continue_sha256" in cfg or cfg.get("max_steps", 2) < 2):
         raise ValueError("cosine_end requires at least two updates without continuation")
     split = _object(cfg.get("split"), {"seed", "train", "validation", "test"}, "split")
@@ -287,10 +312,10 @@ def compile_scratch(job, resolver):
                 "sources": [source_record(resolver, owner, g) for g, owner in selected]}
     if "initial_checkpoint" in cfg:
         node = resolve_checkpoint(cfg["initial_checkpoint"], resolver=resolver)
-        adapting = cfg.get("parameter_mode") == "komi_only"
+        adapting = cfg.get("parameter_mode") in ("komi_only", "full_finetune")
         if adapting:
             if node.effective_config.config.extensions.get("training_driver") != "offline_scratch":
-                raise ValueError("komi_only requires trained offline V5 weights")
+                raise ValueError("offline parameter_mode requires trained offline V5 weights")
         elif node.generation != 0 or not node.node.genesis or node.checkpoint_id != "S0":
             raise ValueError("only a registered scratch initialization S0 may be reused")
         meta = json.loads(node.path.with_suffix(".metadata.json").read_text())
