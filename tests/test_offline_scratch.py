@@ -804,3 +804,185 @@ def test_mixed_komi_cosine_resume(tmp_path):
         operator_job.parse_job(raw)
     with pytest.raises(ValueError, match="cosine_end"):
         schedule({"rates": [.001], "cosine_end": .002})
+
+
+@pytest.mark.parametrize("rates", [
+    [1e-6, 1e-5, 2.5e-5, 2.5e-5, 1.5e-5, 5e-6],
+    [1e-6, 2.5e-5, 1e-4, 1e-4, 5e-5, 1e-5],
+])
+def test_full_finetune_piecewise_lr(rates):
+    from gocube_golden.orchestrator_v2.scratch_training import step_rate
+
+    steps = [0, 2000, 4000, 16000, 20000, 24000]
+    knots = [dict(step=step, lr=lr) for step, lr in zip(steps, rates)]
+    cfg = schedule({"linear_knots": knots})
+    assert schedule(cfg) == cfg
+    assert [step_rate(cfg, step, 24000, 0) for step in steps] == rates
+    for i in range(len(steps) - 1):
+        middle = (steps[i] + steps[i + 1]) // 2
+        assert step_rate(cfg, middle, 24000, 0) == pytest.approx((rates[i] + rates[i + 1]) / 2)
+    assert step_rate(cfg, 1, 24000, 0) > rates[0]
+    for invalid in (knots[1:], [knots[0], knots[0]], [knots[0], knots[2], knots[1]],
+                    [knots[0], dict(step=3, lr=float("inf"))]):
+        with pytest.raises(ValueError, match="linear"):
+            schedule({"linear_knots": invalid})
+    with pytest.raises(ValueError, match="linear"):
+        schedule({"linear_knots": knots, "warmup": 8})
+
+
+def test_full_finetune_six_komi_exact_resume_and_best_off_cadence(tmp_path, monkeypatch):
+    from gocube_golden.orchestrator_v2.scratch_training import ScratchTrainer, linear_lr
+
+    torch.set_num_threads(1)
+    raw = mixed_fixture(tmp_path, six=True)
+    resolver = ArtifactResolver(tmp_path)
+    sink = RecordingEventSink()
+    original, _ = cpu(compiled(raw, resolver), resolver, sink)
+    raw["run_id"] = "warmup"
+    cfg = raw["offline_scratch"]
+    cfg.pop("arena", None)
+    knots = [dict(step=0, lr=1e-6), dict(step=2, lr=1e-4), dict(step=6, lr=1e-5)]
+    cfg.update(initial_checkpoint="smoke/S6", parameter_mode="full_finetune", sampling="balanced_komi",
+               schedule={"linear_knots": knots}, validate_every=1, save_every=2, gradient_clip=1.)
+    with pytest.raises(ValueError, match="linear"):
+        operator_job.parse_job({**raw, "offline_scratch": {**cfg, "max_steps": 7}})
+    plan = compiled(raw, resolver)
+    assert operator_job.parse_job(raw) == operator_job.parse_job(operator_job.parse_job(raw))
+    parent_file = original / "checkpoints/S6.pt"
+    parent = torch.load(parent_file, weights_only=True)
+    parent_hash = file_sha256(parent_file)
+    trainer = ScratchTrainer(plan["offline_scratch"], "cpu", initial=parent_file)
+    assert trainer.update == 0 and all(p.requires_grad for p in trainer.model.parameters())
+    assert all(s["step"] == 0 and not s["exp_avg"].count_nonzero()
+               for s in trainer.optimizer.state.values())
+    assert all(torch.equal(v, parent["model_state_dict"][k])
+               for k, v in trainer.model.state_dict().items())
+
+    real_score = ScratchTrainer.score_split
+    def controlled_score(self, *args, **kwargs):
+        result = real_score(self, *args, **kwargs)
+        if self.finetune:
+            result["total"] = float(10 + abs(3 - self.update))
+        return result
+    monkeypatch.setattr(ScratchTrainer, "score_split", controlled_score)
+    decisions = iter([None, "PAUSED"])
+    root, paused = cpu(plan, resolver, sink, lambda: next(decisions))
+    assert paused["step"] == 1 and paused["state"] == "PAUSED"
+    _, result = cpu(plan, resolver, sink)
+    assert result["sampled_by_komi"] == {str(i+.5): 128 for i in range(1, 7)}
+    assert [row["lr"] for row in result["validation"]] == [linear_lr(knots, step) for step in range(1, 7)]
+    assert result["checkpoint"]["checkpoint_id"] == "S3"
+    assert (root / "checkpoints/S3.pt").is_file() and not (root / "checkpoints/S0.pt").exists()
+    assert result["trainable_parameters"] == sum(p.numel() for p in trainer.model.parameters())
+    assert file_sha256(parent_file) == parent_hash
+    raw["run_id"] = "short-warmup-repeat"
+    other, repeated = cpu(compiled(raw, resolver), resolver, sink)
+    for path in (root, other):
+        saved = torch.load(path / "checkpoints/S6.pt", weights_only=True)
+        assert all(v["step"] == 6 for v in saved["optimizer_state_dict"]["state"].values())
+        assert any(not torch.equal(v, parent["model_state_dict"][k])
+                   for k, v in saved["model_state_dict"].items() if k != "komi_input.weight")
+    left, right = [torch.load(p / "checkpoints/S6.pt", weights_only=True) for p in (root, other)]
+    assert all(torch.equal(v, right["model_state_dict"][k]) for k, v in left["model_state_dict"].items())
+    for key, values in left["optimizer_state_dict"]["state"].items():
+        assert all(torch.equal(v, right["optimizer_state_dict"]["state"][key][k]) for k, v in values.items())
+    assert result["initial_validation"] == repeated["initial_validation"]
+    assert deterministic_history(result["validation"]) == deterministic_history(repeated["validation"])
+
+
+def test_offline_temperature_guard_budget_and_fail_closed():
+    from gocube_golden.orchestrator_v2.scratch_thermal import GpuThermalGuard, ThermalInterruption
+
+    now = [0.]
+    calls = []
+    readings = iter((75, 85, 86))
+    def sample():
+        calls.append(now[0])
+        return next(readings)
+    guard = GpuThermalGuard(86, clock=lambda: now[0], sample=sample)
+    for instant in (0., .2, .4, .501, .8):
+        now[0] = instant
+        guard.check()
+    assert calls == [0., .501]
+    now[0] = 1.002
+    with pytest.raises(ThermalInterruption, match="86") as raised:
+        guard.check()
+    assert raised.value.evidence["temperature_c"] == 86
+
+    def unavailable():
+        raise ValueError("invalid sensor")
+    with pytest.raises(ThermalInterruption, match="telemetry unavailable"):
+        GpuThermalGuard(86, sample=unavailable).check()
+
+
+def test_thermal_pause_returns_last_durable_cursor(tmp_path, monkeypatch):
+    from gocube_golden.orchestrator_v2 import scratch_training
+    from gocube_golden.orchestrator_v2.scratch_thermal import ThermalInterruption
+
+    def no_initial_sample(self):
+        pass
+    def hot(*args, **kwargs):
+        raise ThermalInterruption(limit=86, trip=86, measured=86, reason="hot")
+    monkeypatch.setattr("gocube_golden.orchestrator_v2.scratch_thermal.GpuThermalGuard.check", no_initial_sample)
+    monkeypatch.setattr(scratch_training, "_train", hot)
+    plan = {"initial": {"checkpoint_id": "S1536"},
+            "offline_scratch": {"gpu_temperature_limit_c": 86}}
+    with _test_authority():
+        def execute():
+            return train(plan, None, tmp_path, device="cuda", mark=None, control=None, sink=None)
+        early = execute()
+        cursor = tmp_path / "runtime/current.json"
+        atomic_write_json(cursor, {"checkpoint_id": "S1000"})
+        resumed = execute()
+    assert early["state"] == resumed["state"] == "THERMAL_PAUSED"
+    assert early["step"] == 0 and early["checkpoint"]["checkpoint_id"] == "S1536"
+    assert resumed["step"] == 1000 and resumed["checkpoint"] == read_json(cursor)
+
+
+def test_offline_thermal_pause_round_trips_through_operator_resume(fixture):
+    from gocube_golden.orchestrator_v2.operator_pause import RegisteredTraining, persist_shutdown_ready
+    from gocube_golden.orchestrator_v2.pause import PausePaths
+    from gocube_golden.orchestrator_v2.workflow import WorkflowRunner, WorkflowSpec
+
+    raw, resolver, _ = fixture
+    cfg = raw["offline_scratch"]
+    cfg.update(blocks=1, hidden=10)
+    del cfg["arena"]
+    spec = operator_job.compile_job(raw, resolver=resolver)
+    base = resolver.runs_root / "torus9"
+    job = base / "orchestration/jobs/scratch"
+    flow = base / "orchestration/workflows/scratch"
+    atomic_write_json(job / "parameters.json", operator_job.parse_job(raw))
+    atomic_write_json(job / "resolved.json", spec)
+    atomic_write_json(job / "execution-commit.json", {"commit": production_entrypoint._entrypoint_code_identity()})
+    (job / ".registration.lock").touch()
+    paths = PausePaths(base / "active/scratch")
+    sink = RecordingEventSink()
+    hot = {"limit_c": 86, "trip_c": 86, "temperature_c": 86, "reason": "GPU too hot"}
+
+    def worker(plan, root, index, adapter, commit):
+        calls = iter([None, "PAUSED"])
+        outcome = train(plan, adapter.resolver, root, device="cpu", mark=lambda *x: None,
+                        control=lambda: next(calls) if index == 0 else None, sink=sink)
+        if index == 0:
+            assert outcome["checkpoint"]["checkpoint_id"] == "S1"
+            return dict(outcome, state="THERMAL_PAUSED", thermal=hot)
+        assert index == 1
+        return outcome
+
+    def action(config, **kwargs):
+        return scratch_run.run(config, resolver, sink_factory=lambda _: sink, arena_action=None, worker=worker)
+
+    runner = WorkflowRunner(WorkflowSpec.from_dict(spec["workflow"]), root=flow,
+                            handlers={"continuous_training": action})
+    with _test_authority():
+        assert runner.run()["state"] == "PAUSED"
+        state = read_json(paths.state)
+        assert state["pause"]["thermal"] == hot
+        assert state["pause"]["generation"] == 1
+        assert persist_shutdown_ready(paths, flow)["id"] == state["pause"]["id"]
+        control = RegisteredTraining(raw, resolver.runs_root)
+        assert control.status()["state"] == "PAUSED"
+        assert control.authorize_resume() is None
+        assert runner.run()["state"] == "COMPLETED"
+        assert read_json(paths.state)["active_generation"] == 4

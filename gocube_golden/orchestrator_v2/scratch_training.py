@@ -40,7 +40,9 @@ class ScratchTrainer(OrdinaryTrainer):
     """Keep the ordinary sampler, model-specific losses, gradient and Adam clock checks."""
 
     def __init__(self, cfg, device, *, initial=None, board=TORUS9):
-        self.parameter_mode = cfg.get("parameter_mode", "full")
+        self.parameter_mode = "komi_only" if cfg.get("parameter_mode") == "komi_only" else "full"
+        self.finetune = cfg.get("parameter_mode") == "full_finetune"
+        self.schedule = cfg["schedule"]
         self.batch_size = cfg["batch_size"]
         self.gradient_clip = cfg["gradient_clip"]
         self.seed = cfg["training_seed"]
@@ -54,7 +56,7 @@ class ScratchTrainer(OrdinaryTrainer):
         if initial is not None:
             raw = torch.load(initial, map_location="cpu", weights_only=True)
             meta = raw["metadata"]
-            adapting = self.parameter_mode == "komi_only"
+            adapting = self.parameter_mode == "komi_only" or self.finetune
             if ((meta["optimizer_step"] <= 0 if adapting else meta["optimizer_step"] != 0)
                     or meta["architecture_config"] != self.model.architecture_config
                     or meta["initialization_seed"] != cfg["initialization_seed"]
@@ -64,7 +66,7 @@ class ScratchTrainer(OrdinaryTrainer):
         self.model.to(device)
         self.update = 0
         self.clock_origin = {name: 0 for name, _ in self.model.named_parameters()}
-        self.learning_rate = cfg["schedule"]["rates"][0]
+        self.learning_rate = initial_rate(self.schedule)
         adam = cfg["adam"]
         self.optimizer = OrdinaryAdam(
             [{"name": n, "params": [p]} for n, p in self.model.named_parameters()],
@@ -88,6 +90,9 @@ class ScratchTrainer(OrdinaryTrainer):
         self.update = meta["optimizer_step"]
         self.learning_rate = meta["learning_rate"]
         self.validate_clocks()
+        if ("linear_knots" in self.schedule
+                and self.learning_rate != linear_lr(self.schedule["linear_knots"], self.update)):
+            raise ValueError("scratch checkpoint LR differs from its linear update")
         if (not math.isfinite(self.learning_rate) or self.learning_rate <= 0
                 or any(g["lr"] != self.learning_rate for g in self.optimizer.param_groups)
                 or not all(torch.isfinite(p).all() for p in self.model.parameters())):
@@ -99,7 +104,7 @@ class ScratchTrainer(OrdinaryTrainer):
         return raw["progress"]
 
     @torch.no_grad()
-    def score_split(self, window, phase, mark, *, board=None):
+    def score_split(self, window, phase, mark, *, board=None, thermal=None):
         model = self.board_model(board)
         self.check_replay_view(model, window)
         model.eval()
@@ -111,6 +116,8 @@ class ScratchTrainer(OrdinaryTrainer):
                 pending.append((game, row))
                 if len(pending) < self.batch_size and done + len(pending) < window.positions:
                     continue
+                if thermal is not None:
+                    thermal.check()
                 batch = {k: torch.stack([g[k][i] for g, i in pending]).to(next(self.model.parameters()).device)
                          for k in ("observation", "pi", "z", "ownership", "score")}
                 losses, metrics = self.losses(batch, evaluation_metrics=True, model=model)
@@ -133,6 +140,8 @@ class ScratchTrainer(OrdinaryTrainer):
 
 def advance(schedule, state, step, loss):
     """Called after an update. A transition changes the next update's LR."""
+    if "linear_knots" in schedule:
+        return False
     age = step - state["start"]
     if age < 1:
         return False
@@ -256,6 +265,35 @@ class Checkpoints:
         self.commit()
 
 
+def initial_rate(schedule):
+    if "linear_knots" in schedule:
+        return schedule["linear_knots"][0]["lr"]
+    return schedule["rates"][0]
+
+
+def linear_lr(knots, step):
+    if not 0 <= step <= knots[-1]["step"]:
+        raise ValueError("linear LR step is outside its budget")
+    for left, right in zip(knots, knots[1:]):
+        if step == left["step"]:
+            return left["lr"]
+        if step < right["step"]:
+            portion = (step - left["step"]) / (right["step"] - left["step"])
+            return left["lr"] + portion * (right["lr"] - left["lr"])
+    return knots[-1]["lr"]
+
+
+def step_rate(schedule, step, budget, stage):
+    if "linear_knots" in schedule:
+        return linear_lr(schedule["linear_knots"], step)
+    rate = schedule["rates"][stage]
+    if "cosine_end" in schedule:
+        return cosine_lr(rate, schedule["cosine_end"], step, budget)
+    if step <= schedule["warmup"]:
+        rate *= step / schedule["warmup"]
+    return rate
+
+
 def cosine_lr(start, end, step, budget):
     if not 1 <= step <= budget or budget < 2:
         raise ValueError("cosine decay requires at least two steps")
@@ -282,6 +320,29 @@ def balanced_komi_window(panels):
 def train(plan, resolver, root, *, device, mark, control, sink, completed_arena=0):
     require_engine_execution("offline scratch training", action="training", topology="torus9")
     cfg = plan["offline_scratch"]
+    thermal = None
+    if "gpu_temperature_limit_c" in cfg:
+        from .scratch_thermal import GpuThermalGuard, ThermalInterruption
+        if torch.device(device).type != "cuda":
+            raise ValueError("offline thermal guard requires CUDA")
+        thermal = GpuThermalGuard(cfg["gpu_temperature_limit_c"])
+    try:
+        if thermal is not None:
+            thermal.check()
+        return _train(plan, resolver, root, device=device, mark=mark, control=control, sink=sink,
+                      completed_arena=completed_arena, thermal=thermal)
+    except Exception as exc:
+        if thermal is None or not isinstance(exc, ThermalInterruption):
+            raise
+        cursor = root / "runtime/current.json"
+        checkpoint = read_json(cursor) if cursor.exists() else plan["initial"]
+        step = int(checkpoint["checkpoint_id"][1:]) if cursor.exists() else 0
+        return {"state": "THERMAL_PAUSED", "checkpoint": checkpoint, "step": step,
+                "thermal": exc.evidence}
+
+
+def _train(plan, resolver, root, *, device, mark, control, sink, completed_arena, thermal):
+    cfg = plan["offline_scratch"]
     spec = plan.get("replay_sources")
     if spec:
         from .replay_sources import prepare_offline, quotas
@@ -296,7 +357,8 @@ def train(plan, resolver, root, *, device, mark, control, sink, completed_arena=
         if not spec:
             return trainer.score_split(windows[phase], phase, mark)
         index = 2 if phase == "validation" else 3
-        scores = {name: trainer.score_split(panel[index], phase, mark, board=panel[0])
+        kwargs = {} if thermal is None else {"thermal": thermal}
+        scores = {name: trainer.score_split(panel[index], phase, mark, board=panel[0], **kwargs)
                   for name, panel in panels.items()}
         total = sum(weights.values())
         means = {key: sum(weights[name] * row[key] for name, row in scores.items()) / total
@@ -333,6 +395,8 @@ def train(plan, resolver, root, *, device, mark, control, sink, completed_arena=
     random.seed(cfg["training_seed"])
     torch.manual_seed(cfg["training_seed"])
     initial = resolver.checkpoint(plan["initial"]).path if "initial" in plan else None
+    if thermal is not None:
+        thermal.check()
     trainer = ScratchTrainer(cfg, device, initial=initial)
     if store.last:
         raw = torch.load(resolver.checkpoint(store.last).path, map_location="cpu", weights_only=True)
@@ -348,11 +412,11 @@ def train(plan, resolver, root, *, device, mark, control, sink, completed_arena=
             raise ValueError("scratch cursor step mismatch")
         del raw
     else:
-        progress = {"scheduler": {"stage": 0, "start": schedule["warmup"], "baseline": None, "stale": 0},
+        progress = {"scheduler": {"stage": 0, "start": schedule.get("warmup", 0), "baseline": None, "stale": 0},
                     "validation": [], "best": None, "gpu_seconds": 0., "finished": None}
         if initial:
             store.last = plan["initial"]
-            if trainer.parameter_mode == "komi_only":
+            if trainer.parameter_mode == "komi_only" or trainer.finetune:
                 progress["initial_validation"] = score("validation")
                 progress["trainable_parameters"] = trainer.trainable_parameters
         else:
@@ -364,23 +428,29 @@ def train(plan, resolver, root, *, device, mark, control, sink, completed_arena=
         for _ in range(trainer.update - offset):
             next(batches)
     arena = cfg.get("arena", {})
-    rates = " → ".join(f"{r:g}" for r in schedule["rates"])
-    transitions = "constant"
-    if "cosine_end" in schedule:
-        transitions = f"cosine to {schedule['cosine_end']:g}"
-    elif "stage_steps" in schedule:
-        transitions = f"steps {schedule['stage_steps']}"
-    elif len(schedule["rates"]) > 1:
-        transitions = f"plateau, patience {schedule['patience']}"
+    warmup = schedule.get("warmup", 0)
+    if "linear_knots" in schedule:
+        schedule_text = "linear " + " → ".join(f"{k['step']}:{k['lr']:g}" for k in schedule["linear_knots"])
+    else:
+        rates = " → ".join(f"{r:g}" for r in schedule["rates"])
+        transitions = "constant"
+        if "cosine_end" in schedule:
+            transitions = f"cosine to {schedule['cosine_end']:g}"
+        elif "stage_steps" in schedule:
+            transitions = f"steps {schedule['stage_steps']}"
+        elif len(schedule["rates"]) > 1:
+            transitions = f"plateau, patience {schedule['patience']}"
+        schedule_text = f"{rates}, {transitions}, warmup {warmup}"
     final = (f"{arena['reference']}, {arena['games']} games × {arena['mcts_simulations']} sims, "
              f"referee {arena['referee']}") if arena else "OFF"
     notify(sink, root, "TRAINING_STARTED", "start", mode=("Offline V5 komi_only" if trainer.parameter_mode == "komi_only" else
+                 "Offline V5 full fine-tuning" if trainer.finetune else
                  "Offline continuation" if continuation else "Offline training from scratch"),
            architecture=f"{cfg['blocks']} × {cfg['hidden']} • " + ("V5 5CH" if spec else "Torus9 5CH"),
            dataset=", ".join(weights) if spec else f"M{cfg['dataset']['first']}–M{cfg['dataset']['last']}",
            games=dataset["games"], positions=dataset["positions"], batch_size=cfg["batch_size"],
-           initial_lr=schedule["rates"][0] / max(1, schedule["warmup"]),
-           schedule=f"{rates}, {transitions}, warmup {schedule['warmup']}", max_steps=budget,
+           initial_lr=initial_rate(schedule) / max(1, warmup),
+           schedule=schedule_text, max_steps=budget,
            max_passes=cfg.get("max_passes"), validate_every=cfg["validate_every"],
            final_arena=final, self_play="OFF")
     state = progress["scheduler"]
@@ -398,13 +468,11 @@ def train(plan, resolver, root, *, device, mark, control, sink, completed_arena=
             if not store.last or (trainer.update != offset and store.last["checkpoint_id"] != checkpoint_label(trainer.update, store.previous_step)):
                 store.save(trainer, progress)
             return {"state": decision, "step": trainer.update, "checkpoint": store.last}
+        if thermal is not None:
+            thermal.check()
         step = trainer.update + 1
         before = state["stage"]
-        lr = schedule["rates"][before]
-        if "cosine_end" in schedule:
-            lr = cosine_lr(lr, schedule["cosine_end"], step, budget)
-        if step <= schedule["warmup"]:
-            lr *= step / schedule["warmup"]
+        lr = step_rate(schedule, step, budget, before)
         trainer.learning_rate = lr
         for group in trainer.optimizer.param_groups:
             group["lr"] = lr
@@ -461,8 +529,10 @@ def train(plan, resolver, root, *, device, mark, control, sink, completed_arena=
         if loss is not None or changed:
             notify(sink, root, "EXPERIMENT_STAGE_DECIDED", f"progress:{step}",
                    progress=f"{step}/{budget}", learning_rate=lr, validation_loss=loss,
-                   stage=state["stage"] + 1, next_rate=(cosine_lr(schedule["rates"][0], schedule["cosine_end"], min(step+1, budget), budget)
-                              if "cosine_end" in schedule else schedule["rates"][state["stage"]]))
+                   stage=state["stage"] + 1,
+                   next_rate=(step_rate(schedule, min(step + 1, budget), budget, state["stage"])
+                              if "linear_knots" in schedule or "cosine_end" in schedule
+                              else schedule["rates"][state["stage"]]))
         if intermediate:
             return {"state": "ARENA", "checkpoint": store.last, "step": step}
     finished_step = trainer.update
