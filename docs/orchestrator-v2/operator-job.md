@@ -222,7 +222,7 @@ self-play родителя. Seed learner-а и состояние Adam сохр�
 
 Перед каждым root search Torus9 выбирает full/cheap по seed партии, ply и
 отдельному versioned PCR namespace, независимо от порядка workers. Cheap:
-100 sims и root noise OFF; full: 500 sims и обычный root noise ON. Номинальное
+100 sims, full: 500 sims. Корневой шум включён в обоих случаях. Номинальное
 среднее — 200 sims/ход. Temperature schedule остаётся одинаковым. Caps должны
 быть положительными целыми, full больше cheap, probability строго между 0 и 1.
 Значения 100/500/0.25 — пример, а не ограничение.

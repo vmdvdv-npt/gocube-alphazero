@@ -241,3 +241,36 @@ def test_registered_match_templates_use_the_common_golden2_pipeline(name, monkey
     raw["arenas"][0]["referee"] = "golden"
     with pytest.raises(ValueError, match="GOLDEN"):
         parse_job(raw)
+
+
+def test_pcr_switches_add_new_visits_and_policy_uses_total_edges():
+    state = initial_state(topology=torus(9, 9), komi=5.5)
+    tree = gns.NativeTree(True)
+    inherited = (0,) * 82
+    for ply, budget in enumerate((100, 400, 100)):
+        session = gns.NativeSession(
+            state, SearchSettings(simulations=budget, tree_reuse=True), tree=tree,
+            adapter=golden2.Golden2SearchAdapter())
+        assert session.reused_root == (ply > 0)
+        assert session.inherited_visits == sum(inherited)
+        while session.pending:
+            actions = session.pending.legal_context.actions
+            policy = tuple(float(i in actions and i < 4) for i in range(81)) + (.01,)
+            session.resume(Evaluation(policy, (.4, .2, .4)))
+        result = session.result
+        delta = [n - old for n, old in zip(result.root_visits, inherited)]
+        assert min(delta) >= 0 and sum(delta) == budget
+        assert result.pi == pytest.approx([n / sum(result.root_visits) for n in result.root_visits])
+        if budget == 400:
+            assert result.pi != pytest.approx([n / budget for n in delta])
+        state = apply_action(state, result.action).after
+        assert tree.advance(result.action, state)
+        inherited = tuple(tree.core.result()[0])
+        assert sum(inherited) == max(result.root_visits) - 1 > 0
+
+    # A missing child cannot leak the old root into a new search.
+    missing = next(i for i in prepare_legal_actions(state).actions if i != PASS and not inherited[i])
+    state = apply_action(state, missing).after
+    assert not tree.advance(missing, state)
+    fresh = gns.NativeSession(state, SearchSettings(simulations=100, tree_reuse=True), tree=tree)
+    assert not fresh.reused_root and fresh.inherited_visits == 0

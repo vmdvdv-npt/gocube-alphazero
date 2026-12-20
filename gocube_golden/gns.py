@@ -76,6 +76,10 @@ class NativeSession:
         self.core = self.tree.core
         self.core.start(saved, state.board_key, state.superko_history,
                         int(state.side_to_move), state.consecutive_passes)
+        # Snapshot before _run can issue even the first backup. A promoted
+        # node may have been expanded without any visits to its own edges.
+        self.reused_root = saved is not None
+        self.inherited_visits = sum(self.core.result()[0]) if self.reused_root else 0
         self.remaining = settings.simulations
         if saved is None:
             self._request(self.core.descend())
@@ -133,6 +137,8 @@ class NativeSession:
                     return
         counts, values = self.core.result()
         total = sum(counts)
+        if total - self.inherited_visits != self.settings.simulations:
+            raise SearchError("GNS new root edge count differs from search budget")
         best = counts.index(max(counts))
         self.result = SearchResult(
             action=PASS if best == len(counts) - 1 else best,

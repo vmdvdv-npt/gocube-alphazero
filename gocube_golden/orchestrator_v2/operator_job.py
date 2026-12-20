@@ -547,7 +547,6 @@ def _parse_job(value):
         self_play = _object(raw['self_play'], {'search_mode', 'pcr', 'master_seed', 'tree_reuse', 'search_backend', 'rules', 'board_mix', 'komi_mix', 'komi_schedule', 'komi_round', 'mcts_mix', 'generate_only', 'external_player', 'komi_cycle', 'root_noise', 'referee', 'komi', 'collection_queue'}, 'self_play')
         require_current_referee(self_play.get('referee', golden2.ID))
         if 'search_backend' in self_play:
-            from .. import gns
             if self_play['search_backend'] not in (gns.PYTHON, gns.BACKEND) or 'rules' in self_play:
                 raise ValueError('Explicit self_play.search_backend requires golden-2')
             self_play.setdefault('referee', golden2.ID)
@@ -639,12 +638,11 @@ def _parse_job(value):
     if self_play:
         eligible = (self_play.get("generate_only") and isinstance(self_play.get("board_mix"), Mapping)
                     and set(self_play["board_mix"]) == {"9"}
-                    and not {"komi_mix", "mcts_mix", "external_player", "pcr", "rules"}.intersection(self_play)
-                    and self_play.get("search_mode", "fixed") == "fixed")
+                    and not {"komi_mix", "mcts_mix", "external_player", "rules"}.intersection(self_play))
         if "collection_queue" in self_play or (eligible and self_play.get("search_mode") == "fixed"
                                                 and training["games_per_iteration"] > 128):
             if not eligible:
-                raise ValueError("collection_queue requires native fixed-budget Torus9 generate_only")
+                raise ValueError("collection_queue requires Torus9 generate_only without mixed budgets or opponents")
             options = _object(self_play.get("collection_queue", {}), {"active_games", "gpu_batch_cap", "mode"},
                               "collection_queue")
             workers = execution["workers"]
@@ -654,7 +652,9 @@ def _parse_job(value):
                     or options.setdefault("mode", "continuous") not in ("serial", "continuous")):
                 raise ValueError("Invalid collection_queue mode or active/GPU capacity")
             self_play["collection_queue"] = options
-            self_play["search_mode"] = "fixed"
+            if self_play.setdefault("search_mode", "fixed") == "pcr" and (
+                    options["mode"] != "continuous" or self_play.get("search_backend", gns.BACKEND) != gns.BACKEND):
+                raise ValueError("PCR collection_queue requires continuous mode and daoqi-native-v1")
 
     tests = raw.get("ab_tests", [])
     if not isinstance(tests, list):

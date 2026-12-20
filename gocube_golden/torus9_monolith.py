@@ -672,6 +672,8 @@ class Torus9SelfPlayPosition:
     search_mode: str = 'fixed'
     search_simulations: int | None = None  # Historical records have no cap metadata.
     training_eligible: bool = True
+    reused_root: bool | None = None
+    inherited_visits: int | None = None
 
     def validate(self, expected_model_hash: str | None = None, *, board: BoardSpec = TORUS9, rule_state=None) -> None:
         if self.search_mode not in ('fixed', 'full', 'cheap'):

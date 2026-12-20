@@ -339,3 +339,32 @@ def test_start_outbox_and_manifest_show_resolved_pcr_without_sending(tmp_path):
     assert tunables['self_play_search_mode'] == 'pcr'
     assert tunables['self_play_pcr'] == dict(cfg.self_play['pcr'])
     assert 'Nominal mean: 200 sims' in tunables['self_play_search_description']
+
+
+def test_native_pcr_replay_keeps_only_full_total_visit_targets():
+    from gocube_golden import gns, golden2
+    from gocube_golden.board_spec import TORUS9
+
+    caps = PlayoutCapRandomization(100, 400, .25)
+    contract = PCRSearchContract(simulations=400, komi=1.5, pcr=caps, tree_reuse=True)
+    referee = golden2.referee_contract(1.5)
+    ctx = replace(context(contract), search_backend=gns.BACKEND, referee=referee,
+                  profile_fingerprint=TORUS9.target_fingerprint(referee))
+    for identity, budgets in (("0", (400, 100)), ("1", (100, 400))):
+        game = sp._Torus9CooperativeGame(ctx, identity, None)
+        step = game.advance()
+        while isinstance(step, InferenceNeed):
+            game.resume(Evaluation(policy=(0.,)*81 + (1.,), wdl=(0., 1., 0.)))
+            step = game.advance()
+        record = step.record
+        assert not record.technical_termination, record.error
+        first, second = record.positions[:2]
+        assert (first.search_simulations, second.search_simulations) == budgets
+        edge = 81 if first.selected_action == core.PASS else first.selected_action
+        assert second.reused_root and second.inherited_visits == first.root_visits[edge] - 1 > 0
+        assert sum(second.root_visits) >= 400
+        replay = game_targets(record)
+        full = [p for p in record.positions if p.search_simulations == 400]
+        assert replay["visits"].tolist() == [list(p.root_visits) for p in full]
+        for row, pos in zip(replay["pi"], full):
+            assert row.tolist() == pytest.approx(pos.pi)

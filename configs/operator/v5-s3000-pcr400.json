@@ -1,0 +1,54 @@
+{
+  "schema": "gocube-operator-job-v1",
+  "run_id": "torus9-v5-s3000-pcr400-kweighted-g3840-v1",
+  "parent": "torus9-v5-c-s9500-offline-fresh2880-lr1e4-decay200-20261220-v1/S3000",
+  "training": {
+    "iterations": 12,
+    "games_per_iteration": 320,
+    "mcts_simulations": 400
+  },
+  "execution": {
+    "workers": 16,
+    "device": "cuda",
+    "inference_profile": "auto",
+    "inference_batch_wait_ms": 1,
+    "prefetch_batches": false,
+    "prefetch_h2d": false,
+    "overlap_delivery": false
+  },
+  "self_play": {
+    "generate_only": true,
+    "search_mode": "pcr",
+    "master_seed": 2026122101,
+    "referee": "golden-2",
+    "board_mix": {
+      "9": 1
+    },
+    "komi_cycle": [
+      1.5,
+      2.5,
+      3.5,
+      3.5,
+      4.5,
+      4.5,
+      4.5,
+      5.5,
+      5.5,
+      5.5,
+      6.5,
+      6.5
+    ],
+    "search_backend": "daoqi-native-v1",
+    "tree_reuse": true,
+    "collection_queue": {
+      "mode": "continuous",
+      "active_games": 128,
+      "gpu_batch_cap": 64
+    },
+    "pcr": {
+      "cheap_simulations": 100,
+      "full_simulations": 400,
+      "full_probability": 0.25
+    }
+  }
+}
