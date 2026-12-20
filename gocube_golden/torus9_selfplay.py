@@ -244,6 +244,8 @@ class _Torus9CooperativeGame:
                     search_mode=self._search_mode,
                     search_simulations=self._search_simulations,
                     training_eligible=self._search_mode != 'cheap',
+                    reused_root=getattr(self._session, "reused_root", None),
+                    inherited_visits=getattr(self._session, "inherited_visits", None),
                 ))
                 self.trace.append(action)
                 try:
