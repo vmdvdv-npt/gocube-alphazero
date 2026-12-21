@@ -42,7 +42,7 @@ def test_full_queue_and_storage_are_independent():
         job.parse_job(raw)
 
 
-@pytest.mark.parametrize("pcr", [False, True])
+@pytest.mark.parametrize("pcr", [False, True, "all"])
 def test_frozen_queue_drain_resume_real_cpu(tmp_path, monkeypatch, capsys, pcr):
     torch.set_num_threads(1)
     parent = SimpleNamespace(path=tmp_path / "S1.pt", ref=node("S1", 1).ref)
@@ -55,6 +55,10 @@ def test_frozen_queue_drain_resume_real_cpu(tmp_path, monkeypatch, capsys, pcr):
     if pcr:
         play.update(search_mode="pcr", tree_reuse=True, games_per_iteration=133,
                     pcr=dict(cheap_simulations=4, full_simulations=8, full_probability=.25))
+    if pcr == "all":
+        play["games_per_iteration"] = 5
+        play["pcr"].update(cheap_simulations=64, full_simulations=400)
+        play["collection_queue"]["replay_positions"] = "all"
     n = play["games_per_iteration"]
     plan = dict(parent=parent.ref.to_dict(), run_id="frozen", workflow_id="schedule", iterations=2,
                 lineage_topology="torus9", execution={"device": "cpu", "workers": 1}, self_play=play)
@@ -102,24 +106,37 @@ def test_frozen_queue_drain_resume_real_cpu(tmp_path, monkeypatch, capsys, pcr):
         assert frozen.collect(plan, resolver=resolver, resume=True)["games"] == 2 * n
     assert sum("Self-play soft-stopped. Collection progress saved." in m for m in messages) == 1
     assert any(f"План: {n}" in m and "Активно: 2" in m and "Сохранено: 2" in m for m in messages)
-    if pcr:
+    if pcr is True:
         progress = [json.loads(line) for line in capsys.readouterr().out.splitlines() if '"saved":' in line]
         assert [r["active"] for r in progress if r["saved"] == 128] == [2, 2]
     for generation, komi in [(1, 2.5), (2, 3.5)]:
         metrics = json.loads((root / f"metrics/queue-g{generation:04d}.json").read_text())
         if pcr:
-            assert metrics["training_positions"] == metrics["full_black"] + metrics["full_white"]
+            expected = metrics["moves"] if pcr == "all" else metrics["full_black"] + metrics["full_white"]
+            assert metrics["training_positions"] == expected
             assert metrics["training_positions_per_hour"] > 0 and 0 < metrics["reuse_fraction"] < 1
         call, = metrics["engine_calls"]
         assert call["attempts"] == (n - 2 if generation == 1 else n)
         assert call["peak_active"] == 2 and call["gpu_batch_cap"] == 4
         shards = sorted((root / "replay").glob(f"shard-g{generation:04d}-*.pt"))
-        assert len(shards) == (2 if pcr else 1)
+        assert len(shards) == (2 if pcr is True else 1)
         ids = []
         for shard in shards:
             data = torch.load(shard, weights_only=True)
             assert set(data) == {"metadata", "games", "detail", "action_traces"}
             games = {g["game_id"]: (g, t) for g, t in zip(data["games"], data["action_traces"])}
+            if pcr == "all":
+                from gocube_golden.orchestrator_v2.replay_sources import ShardReader, IndexedWindow, _index
+                from gocube_golden.provenance import file_sha256
+                board = frozen.generation_mix(play, generation).board("9")
+                contract = data["games"][0]["contract"]
+                sha = file_sha256(shard)
+                reader = ShardReader()
+                rows = _index(reader, shard, sha, board, contract, None)
+                window = IndexedWindow.build(reader, [(shard, sha, r[0], r[1], r[2]) for r in rows],
+                                             board, contract)
+                assert window.positions == data["detail"]["positions"]
+                assert {n for g in window.for_update(123, 1) for n in g["new_simulations"].tolist()} == {64, 400}
             assert all(g["komi"] == komi for g in data["games"])
             for record in data["detail"]["records"]:
                 i = len(ids)
@@ -129,7 +146,7 @@ def test_frozen_queue_drain_resume_real_cpu(tmp_path, monkeypatch, capsys, pcr):
                     assert record == saved[i]["diagnostic"]
                 if pcr:
                     moves = record["search"]
-                    targets = [m["total_visits"] for m in moves if m["new_simulations"] == 8]
+                    targets = [m["total_visits"] for m in moves if pcr == "all" or m["new_simulations"] == 8]
                     assert not moves[0]["reused_root"]
                     if not targets:
                         assert key not in games and len(record["action_trace"]) == len(moves)
@@ -137,6 +154,10 @@ def test_frozen_queue_drain_resume_real_cpu(tmp_path, monkeypatch, capsys, pcr):
                     game, trace = games[key]
                     assert len(trace) == len(moves)
                     assert game["visits"].sum(1).tolist() == targets
+                    if pcr == "all":
+                        assert len(game["z"]) == len(trace)
+                        for field in ("new_simulations", "inherited_visits"):
+                            assert game[field].tolist() == [m[field] for m in moves]
                 else:
                     assert key in games
         assert ids == [game_identity("frozen", generation, i) for i in range(n)]
@@ -228,6 +249,8 @@ def test_pcr_job_caps_and_queue_scope():
     play = parsed["self_play"]
     assert play["tree_reuse"] and play["generate_only"] and play["search_mode"] == "pcr"
     assert play["pcr"] == dict(cheap_simulations=100, full_simulations=400, full_probability=.25)
+    all_raw = {**raw, "self_play": {**raw["self_play"], "collection_queue": {"replay_positions": "all"}}}
+    assert job.parse_job(all_raw)["self_play"]["collection_queue"]["replay_positions"] == "all"
     assert play["collection_queue"] == dict(active_games=128, gpu_batch_cap=64, mode="continuous")
     assert parsed["execution"]["workers"] == 16
     assert parsed["training"]["iterations"] == len(play["komi_cycle"])

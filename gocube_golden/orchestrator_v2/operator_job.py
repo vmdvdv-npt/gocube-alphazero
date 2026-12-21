@@ -643,7 +643,7 @@ def _parse_job(value):
                                                 and training["games_per_iteration"] > 128):
             if not eligible:
                 raise ValueError("collection_queue requires Torus9 generate_only without mixed budgets or opponents")
-            options = _object(self_play.get("collection_queue", {}), {"active_games", "gpu_batch_cap", "mode"},
+            options = _object(self_play.get("collection_queue", {}), {"active_games", "gpu_batch_cap", "mode", "replay_positions"},
                               "collection_queue")
             workers = execution["workers"]
             active = _integer(options.setdefault("active_games", min(128, 8 * workers)), "active_games")
@@ -651,6 +651,10 @@ def _parse_job(value):
             if (active > 1024 or cap > 512 or active > workers * cap
                     or options.setdefault("mode", "continuous") not in ("serial", "continuous")):
                 raise ValueError("Invalid collection_queue mode or active/GPU capacity")
+            if "replay_positions" in options and (
+                    options["replay_positions"] not in ("full", "all")
+                    or self_play.get("search_mode") != "pcr"):
+                raise ValueError("collection_queue.replay_positions requires PCR and must be full or all")
             self_play["collection_queue"] = options
             if self_play.setdefault("search_mode", "fixed") == "pcr" and (
                     options["mode"] != "continuous" or self_play.get("search_backend", gns.BACKEND) != gns.BACKEND):

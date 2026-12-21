@@ -39,6 +39,7 @@ class QueueJournal:
         self.board = board
         self.play = plan["self_play"]
         self.caps = resolve_search_mode(self.play)
+        self.all_positions = self.play.get("collection_queue", {}).get("replay_positions") == "all"
         self.totals = Counter()
         self.search = {}
         if self.caps:
@@ -49,6 +50,8 @@ class QueueJournal:
         self.count = self.play["games_per_iteration"]
         self.referee = golden2.referee_contract(board.komi)
         self.metadata = {**provenance, "batch_komi": board.komi, "board_size": board.width}
+        if self.all_positions:
+            self.search["replay_positions"] = self.metadata["replay_positions"] = "all"
         self.actor_hash = file_sha256(source)
         self.valid = {}
         self.failed = {}
@@ -91,7 +94,7 @@ class QueueJournal:
             elif any(p.search_simulations != self.play["mcts_simulations"] or p.search_mode != "fixed"
                      or not p.training_eligible for p in record.positions):
                 raise ValueError("Fixed MCTS budget mismatch")
-            game = game_targets(record, board=self.board)
+            game = game_targets(record, board=self.board, include_cheap=self.all_positions)
             if game is not None:
                 game["komi"] = self.board.komi
             elif self.caps:
@@ -106,6 +109,7 @@ class QueueJournal:
         if not moves or len(moves) != len(item["trace"]):
             raise ValueError("Incomplete PCR trajectory")
         targets = []
+        selected = []
         for ply, move in enumerate(moves, 1):
             mode = self.caps.mode(item["seed"], ply)
             if move["mode"] != mode:
@@ -118,12 +122,19 @@ class QueueJournal:
                     or type(inherited) is not int or inherited < 0 or (inherited and not reused)
                     or move["new_simulations"] != budget or move["total_visits"] != inherited + budget):
                 raise ValueError("PCR budget or tree reuse mismatch")
-            if full:
+            if full or self.all_positions:
                 targets.append(move["total_visits"])
+                selected.append(move)
         game = item["game"]
         if targets:
             if game is None or game["visits"].sum(1).tolist() != targets:
-                raise ValueError("PCR full policy targets differ from root visits")
+                raise ValueError("PCR replay policy targets differ from root visits")
+            if self.all_positions:
+                for field in ("new_simulations", "inherited_visits"):
+                    expected = [m[field] for m in selected]
+                    value = game.get(field)
+                    if not isinstance(value, torch.Tensor) or value.tolist() != expected:
+                        raise ValueError("PCR replay budget metadata mismatch: " + field)
         elif game is not None or diagnostic.get("action_trace") != item["trace"]:
             raise ValueError("Invalid all-cheap game")
 
@@ -230,7 +241,8 @@ def run_queue(plan, generation, mix, original, actor, source, provenance, output
     journal = QueueJournal(output, plan, generation, actor.board, provenance, source)
     n, tag = journal.count, journal.tag
     initial = len(journal.valid)
-    initial_positions = journal.totals["full_black"] + journal.totals["full_white"]
+    initial_positions = (journal.totals["moves"] if journal.all_positions else
+                         journal.totals["full_black"] + journal.totals["full_white"])
     resumed = bool(journal.paths)
     first = next((len(p) for group in groups if (p := journal.pending(group))), 0)
     common = dict(generate_only=True, model=source.name, board_size=actor.board.width, root_noise=True,

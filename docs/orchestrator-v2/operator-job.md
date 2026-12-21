@@ -574,3 +574,14 @@ resume and whole-game exclusion interface. Example:
 
 Этот пример выполняет обучение на 9×9. Для совместного обучения на нескольких
 размерах предусмотрен отдельный job с `self_play.board_mix`.
+
+### PCR replay positions
+
+For a continuous Torus9 generate-only job using PCR and the native search,
+set `self_play.collection_queue.replay_positions` to `"all"` to retain one
+training row per move in every valid game. The default `"full"` keeps the
+existing full-search-only replay. The `"all"` mode stores per-row integer
+`new_simulations` and `inherited_visits`; policy still uses total root visits.
+The normal offline reader trains on both groups without a special reader.
+Use a fresh run ID to change the replay mode; resume keeps the original mode.
+This does not change PCR budget selection, tree reuse, seeds or the game rules.
