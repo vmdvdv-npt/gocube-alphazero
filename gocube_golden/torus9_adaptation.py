@@ -356,7 +356,7 @@ def selfplay(model, *, checkpoint, run_id, ids, seed, device='cuda', workers=16,
     return result
 
 
-def game_targets(game, *, board=TORUS9) -> dict | None:
+def game_targets(game, *, board=TORUS9, include_cheap=False) -> dict | None:
     """Reconstruct formal trajectory; never accept inherited replay targets."""
     final = game.validate(board=board)
     if game.technical_termination or not game.formal_result:
@@ -387,22 +387,28 @@ def game_targets(game, *, board=TORUS9) -> dict | None:
         phase_moves = [0, 0, 0]
     replay = (core.torus9_state_from_identity(game.start_state, expected_komi=board.komi, board=board)
               if board not in (TORUS9, TORUS9_RULES) else None)
+    if include_cheap:
+        fields.update(new_simulations=[], inherited_visits=[])
     for p in game.positions:
+        keep = p.training_eligible or (include_cheap and p.search_mode == 'cheap')
         if replay is not None:
             state = replay
             replay = core.apply_action(state, p.selected_action).after
-            if p.training_eligible:
+            if keep:
                 context = core.prepare_legal_actions(state)
         elif board == TORUS9_RULES:
             state = read_state(oracle, final.profile, p.state["trace"])
             phase_moves[state.phase] += 1
             p.validate(expected_model_hash=game.model_hash, board=board, rule_state=state)
             context = state.context()
-        elif p.training_eligible:
+        elif keep:
             state = core.torus9_state_from_identity(p.state, expected_komi=board.komi, board=board)
             context = core.prepare_legal_actions(state)
-        if not p.training_eligible:
+        if not keep:
             continue
+        if include_cheap:
+            fields['new_simulations'].append(p.search_simulations)
+            fields['inherited_visits'].append(p.inherited_visits)
         fields['observation'].append(build_five_channel_observation(state, board, legal_context=context))
         fields['pi'].append(p.pi)
         fields['z'].append(core.torus9_z_target(game.formal_result, state.side_to_move))
@@ -418,7 +424,7 @@ def game_targets(game, *, board=TORUS9) -> dict | None:
         **({'profile': final.profile, 'white_bonus': final.white_bonus,
             'phase_moves': phase_moves} if board == TORUS9_RULES else {}),
         'observation': torch.stack(fields['observation']),
-        **{k: torch.tensor(v, dtype=(torch.long if k in ('ownership', 'visits') else
+        **{k: torch.tensor(v, dtype=(torch.long if k in ('ownership', 'visits', 'new_simulations', 'inherited_visits') else
                                     torch.bool if k == 'legal' else torch.float32))
            for k, v in fields.items() if k != 'observation'},
     }
@@ -471,6 +477,15 @@ def validate_game(g, *, contract=None, board=TORUS9):
         raise ValueError('Policy normalization')
     if (g['visits'] < 0).any() or (g['visits'][~g['legal']] != 0).any():
         raise ValueError('Invalid root visits')
+    search_fields = ("new_simulations", "inherited_visits")
+    if any(key in g for key in search_fields):
+        for key in search_fields:
+            value = g.get(key)
+            if not isinstance(value, torch.Tensor) or value.dtype != torch.long or value.shape != (n,):
+                raise ValueError("Invalid replay search budget tensor: " + key)
+        if ((g["new_simulations"] <= 0).any() or (g["inherited_visits"] < 0).any()
+                or not torch.equal(g["visits"].sum(1), g["new_simulations"] + g["inherited_visits"])):
+            raise ValueError("Replay search budget does not match root visits")
     visits = g['visits'].float()
     if not torch.allclose(g['pi'], visits / visits.sum(1, keepdim=True), atol=1e-5):
         raise ValueError('Policy does not match visits')

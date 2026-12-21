@@ -1683,7 +1683,7 @@ Policy Surprise weight. This provenance does not change either sampler or Adam.
 маркера ломают contract test и блокируют новый запуск. Старые job продолжают
 исполняться на своём прежнем commit; новую инструкцию читайте вместе с этим pin.
 
-<!-- reviewed-interface-sha256: 461da70b2aeba02deeb9fd2c2915d2168fd274a90a909575b6fedf9c43865527 -->
+<!-- reviewed-interface-sha256: 6aae71dfb2bb072e1b6f48acc24d8edc4a03056ac6d754d830e0486712a9a1fe -->
 
 ## Архивный режим replay_budget
 
@@ -2156,3 +2156,14 @@ Workflow удерживает исключительные блокировки 
 Для ACTIVE архивирование перемещает весь каталог в archive со статусом ARCHIVED.
 При удалении проверяются сохранённые ссылки, включая оценки и SHA replay.
 Отчёт в docs/experiments/discarded/ создаётся до удаления со статусом DISCARDED.
+
+### PCR replay positions
+
+For a continuous Torus9 generate-only job using PCR and the native search,
+set `self_play.collection_queue.replay_positions` to `"all"` to retain one
+training row per move in every valid game. The default `"full"` keeps the
+existing full-search-only replay. The `"all"` mode stores per-row integer
+`new_simulations` and `inherited_visits`; policy still uses total root visits.
+The normal offline reader trains on both groups without a special reader.
+Use a fresh run ID to change the replay mode; resume keeps the original mode.
+This does not change PCR budget selection, tree reuse, seeds or the game rules.
