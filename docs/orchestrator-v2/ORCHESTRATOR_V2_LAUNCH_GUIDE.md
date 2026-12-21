@@ -111,6 +111,11 @@ Adam, создания checkpoint и запуска арен. Для друго�
 `run_id`. Старый вход `dataset_only` удалён вместе с отдельным пилотом
 и фиксированным расписанием коми.
 
+При мягкой остановке frozen self-play после доигрывания начатых партий и
+сохранения прогресса оркестратор публикует одно уведомление в штатную очередь
+Telegram. Частичный блок сохраняется для Resume и не считается завершённым
+блоком replay. Уведомление не меняет поведение остановки или Resume.
+
 Для последовательного сбора V5 укажите `self_play.generate_only: true` и
 `self_play.komi_cycle: [1.5, 2.5, 3.5, 4.5, 5.5, 6.5]` без `komi` и `komi_mix`.
 При `training.games_per_iteration: 128` на Torus9 все workers играют 128 партий
@@ -1678,7 +1683,7 @@ Policy Surprise weight. This provenance does not change either sampler or Adam.
 маркера ломают contract test и блокируют новый запуск. Старые job продолжают
 исполняться на своём прежнем commit; новую инструкцию читайте вместе с этим pin.
 
-<!-- reviewed-interface-sha256: a18ed3021a2b2e901c08e13d847a89476d18921ebfc4e2fb1354a61439a2ca48 -->
+<!-- reviewed-interface-sha256: 461da70b2aeba02deeb9fd2c2915d2168fd274a90a909575b6fedf9c43865527 -->
 
 ## Архивный режим replay_budget
 
