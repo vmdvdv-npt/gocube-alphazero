@@ -97,7 +97,25 @@ def collect(plan, *, resolver, resume, supervised=False, heartbeat=None, boundar
         raise
     except _WorkflowStopped:
         state["last_committed_generation"] = len(ArtifactCatalog.load(catalog_path, root=output).payload["generations"])
-        persist(current_arena_boundary().state["state"])
+        workflow_state = current_arena_boundary().state
+        persist(workflow_state["state"])
+        request = workflow_state.get("acknowledged_request") or {}
+        if workflow_state["state"] == "SOFT_STOPPED" and request.get("operation") == "stop":
+            # The controller reaches this point after the collection worker has
+            # drained and persisted progress, including in supervised jobs.
+            try:
+                sink = create_telegram_dispatcher(output)
+                try:
+                    sink.publish(operator_event(
+                        "RUN_STOPPED", topology=topology, owner_type="lineage",
+                        owner_id=run_id, action_id="self-play-stop:" + request["id"],
+                        payload={"reason": "Self-play soft-stopped. Collection progress saved."},
+                        execution_code_commit=owner.code_identity,
+                    ))
+                finally:
+                    sink.close()
+            except (OSError, RuntimeError, ValueError):
+                logging.getLogger(__name__).exception("Could not enqueue self-play stop for %s", run_id)
         raise
     except BaseException:
         persist("FAILED")

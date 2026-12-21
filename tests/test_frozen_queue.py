@@ -92,12 +92,15 @@ def test_frozen_queue_drain_resume_real_cpu(tmp_path, monkeypatch, capsys, pcr):
         stage = root / "runtime/queue/g0001"
         assert sorted(p.stem for p in stage.glob("*.pt")) == ["000000", "000001"]
         assert json.loads((stage / "progress.json").read_text())["active"] == 0
+        assert json.loads((root / "runtime/state.json").read_text())["state"] == "SOFT_STOPPED"
+        assert sum("Self-play soft-stopped. Collection progress saved." in m for m in messages) == 1
         saved = {i: torch.load(stage / f"{i:06d}.pt", weights_only=True) for i in range(2)}
         resumed = run()
         assert resumed["state"] == "COMPLETED"
         result = resumed["steps"]["collect"]["outputs"]
         assert result["training_updates"] == 0 and result["games"] == 2 * n
         assert frozen.collect(plan, resolver=resolver, resume=True)["games"] == 2 * n
+    assert sum("Self-play soft-stopped. Collection progress saved." in m for m in messages) == 1
     assert any(f"План: {n}" in m and "Активно: 2" in m and "Сохранено: 2" in m for m in messages)
     if pcr:
         progress = [json.loads(line) for line in capsys.readouterr().out.splitlines() if '"saved":' in line]
