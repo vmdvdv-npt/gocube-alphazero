@@ -890,6 +890,72 @@ def test_full_finetune_six_komi_exact_resume_and_best_off_cadence(tmp_path, monk
     assert deterministic_history(result["validation"]) == deterministic_history(repeated["validation"])
 
 
+def test_full_finetune_continuation_keeps_adam_and_original_report(tmp_path, monkeypatch):
+    from gocube_golden.orchestrator_v2.scratch_training import ScratchTrainer
+    torch.set_num_threads(1)
+    raw = mixed_fixture(tmp_path)
+    resolver = ArtifactResolver(tmp_path)
+    sink = RecordingEventSink()
+    cpu(compiled(raw, resolver), resolver, sink)
+    cfg = raw["offline_scratch"]
+    raw["run_id"] = "finetune"
+    cfg.pop("arena", None)
+    cfg.update(initial_checkpoint="smoke/S4", parameter_mode="full_finetune",
+               schedule={"linear_knots": [{"step": 0, "lr": .001}, {"step": 4, "lr": .0001}]},
+               validate_every=1, save_every=1)
+    real_score = ScratchTrainer.score_split
+    def score(self, *args, **kwargs):
+        result = real_score(self, *args, **kwargs)
+        if self.finetune:
+            result["total"] = float(10 + abs(3 - self.update))
+        return result
+    monkeypatch.setattr(ScratchTrainer, "score_split", score)
+    def worker(plan, root, index, adapter, commit):
+        return train(plan, resolver, root, device="cpu", mark=lambda *x: None,
+                     control=lambda: None, sink=sink)
+    def execute():
+        with _test_authority():
+            return scratch_run.run(compiled(raw, resolver), resolver, sink_factory=lambda root: sink,
+                                   worker=worker, arena_action=lambda config: pytest.fail("unexpected Arena"))
+    root = Path(execute()["lineage_root"])
+    report = read_json(root / "report.json")
+    parent = report["best_checkpoint"]
+    assert parent["checkpoint_id"] == "S3"
+    parent_path = root / parent["path"]
+    saved = torch.load(parent_path, weights_only=True)
+    raw["run_id"] += "-continue"
+    cfg.update(continue_from="finetune/S3", continue_sha256=parent["sha256"],
+               max_steps=4, schedule={"linear_knots": [{"step": 0, "lr": .0001},
+                                                          {"step": 4, "lr": .00001}]})
+    plan = compiled(raw, resolver)
+    assert plan["reference"] == parent
+    assert plan["continuation"]["identity"] == saved["metadata"]["identity"]
+    trainer = ScratchTrainer(plan["offline_scratch"], "cpu")
+    trainer.restore(saved, plan["continuation"]["identity"])
+    assert trainer.update == 3
+    assert all(v["step"] == 3 for v in trainer.optimizer.state.values())
+    for key, value in trainer.optimizer.state_dict()["state"].items():
+        assert all(torch.equal(tensor, saved["optimizer_state_dict"]["state"][key][name])
+                   for name, tensor in value.items())
+    cfg["continue_sha256"] = "wrong"
+    with pytest.raises(ValueError, match="pinned"):
+        compiled(raw, resolver)
+    cfg["continue_sha256"] = parent["sha256"]
+    assert execute()["state"] == "COMPLETED"
+    assert read_json(root / "report.json") == report
+    result = read_json(root / "continuation/report.json")
+    assert result["step"] == 7 and result["optimizer_steps"] == 4
+    assert result["best_checkpoint"] == parent
+    assert result["arenas"] == []
+    assert result["continuation_parent"] == parent
+    assert file_sha256(parent_path) == parent["sha256"]
+    assert result["validation"][0]["lr"] == .0001
+    assert result["validation"][-1]["lr"] == .00001
+    final = torch.load(root / "checkpoints/S7.pt", weights_only=True)
+    assert all(value["step"] == 7 for value in final["optimizer_state_dict"]["state"].values())
+    assert execute()["state"] == "COMPLETED"
+
+
 def test_offline_temperature_guard_budget_and_fail_closed():
     from gocube_golden.orchestrator_v2.scratch_thermal import GpuThermalGuard, ThermalInterruption
 
