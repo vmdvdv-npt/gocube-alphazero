@@ -9,6 +9,7 @@ import time
 import torch
 
 from tools.training_efficiency_monitor import gpu_sample, process_sample
+from ..b64_perf_audit import trace_summary
 from ..process_supervision import read_json, atomic_write_json
 from ..provenance import file_sha256
 from ..torus9_five_channel_training import TrainingHeartbeat
@@ -20,6 +21,9 @@ from .scratch_training import ScratchTrainer, Checkpoints, step_rate
 
 
 def profile(payload, resolver, *, check):
+    mode = payload.get("mode", "auto")
+    if mode not in ("auto", "baseline"):
+        raise ValueError("Unknown diagnostic mode")
     root = Path(payload["run"]).resolve()
     out = Path(payload["output"]).resolve()
     runs = Path(resolver.runs_root).resolve()
@@ -48,10 +52,10 @@ def profile(payload, resolver, *, check):
     heartbeat.start()
     try:
         start = time.perf_counter()
-        panels, dataset = prepare_offline(plan, resolver, out, heartbeat.mark)
+        panels, dataset = prepare_offline(plan, resolver, out, heartbeat.mark, reuse=mode != "baseline")
         if dataset != {k: v for k, v in read_json(root / "dataset.json").items() if k != "sources"}:
             raise ValueError("Offline split drift")
-        report = dict(identity, prepare_s=time.perf_counter()-start)
+        report = dict(identity, mode=mode, prepare_s=time.perf_counter()-start)
         atomic_write_json(out / "report.json", report)
         measure(plan, initial, panels, out, heartbeat, report)
         return report
@@ -103,7 +107,7 @@ def measure(plan, initial, panels, out, heartbeat, report):
                 samples.append([process_sample(os.getpid()), gpu_sample("nvidia-smi")])
     report.update(seconds=time.perf_counter()-start, cpu_s=time.process_time()-cpu,
                   peak=torch.cuda.max_memory_allocated(), samples=samples, spans=collector.finish(),
-                  trajectory=trajectory, positions=hashlib.sha256(json.dumps(collector.positions).encode()).hexdigest())
+                  trajectory=list(trajectory), positions=hashlib.sha256(json.dumps(collector.positions).encode()).hexdigest())
     atomic_write_json(out / "report.json", report)
     start = time.perf_counter()
     report["scores"] = {name: trainer.score_split(val, "validation", heartbeat.mark, board=board)
@@ -115,4 +119,33 @@ def measure(plan, initial, panels, out, heartbeat, report):
     store.save(trainer, progress)
     report["save_s"] = time.perf_counter()-start
     report["checkpoint"] = store.last
+    report["gradient"] = hashlib.sha256(b"".join(
+        p.grad.detach().cpu().numpy().tobytes() for p in trainer.model.parameters()
+        if p.grad is not None)).hexdigest()
+    atomic_write_json(out / "report.json", report)
+    if report["mode"] == "auto":
+        report["validation_sweep"] = {}
+        for size in (256, 512, 1024):
+            torch.cuda.reset_peak_memory_stats()
+            start = time.perf_counter()
+            try:
+                scores = {name: trainer.score_split(val, "validation", heartbeat.mark,
+                                                    board=board, validation_batch_size=size)
+                          for name, (board, _, val, _) in panels.items()}
+            except torch.cuda.OutOfMemoryError:
+                report["validation_sweep"][str(size)] = {"oom": True}
+                break
+            report["validation_sweep"][str(size)] = dict(
+                seconds=time.perf_counter()-start, peak=torch.cuda.max_memory_allocated(), scores=scores)
+            atomic_write_json(out / "report.json", report)
+    with torch.profiler.profile() as trace:
+        start = time.perf_counter()
+        update()
+        update()
+        elapsed = time.perf_counter()-start
+    path = out / "trace.json"
+    trace.export_chrome_trace(str(path))
+    report["trace"] = trace_summary(path, 2, elapsed*1000)
+    report["calls"] = {e.key: e.count / 2 for e in trace.key_averages()
+                       if e.key.startswith("cuda")}
     atomic_write_json(out / "report.json", report)

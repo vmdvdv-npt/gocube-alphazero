@@ -104,7 +104,10 @@ class ScratchTrainer(OrdinaryTrainer):
         return raw["progress"]
 
     @torch.no_grad()
-    def score_split(self, window, phase, mark, *, board=None, thermal=None):
+    def score_split(self, window, phase, mark, *, board=None, thermal=None, validation_batch_size=None):
+        size = self.batch_size if validation_batch_size is None else validation_batch_size
+        if type(size) is not int or size <= 0:
+            raise ValueError("invalid validation batch size")
         model = self.board_model(board)
         self.check_replay_view(model, window)
         model.eval()
@@ -114,7 +117,7 @@ class ScratchTrainer(OrdinaryTrainer):
         for game in window:
             for row in range(len(game["score"])):
                 pending.append((game, row))
-                if len(pending) < self.batch_size and done + len(pending) < window.positions:
+                if len(pending) < size and done + len(pending) < window.positions:
                     continue
                 if thermal is not None:
                     thermal.check()
@@ -126,7 +129,7 @@ class ScratchTrainer(OrdinaryTrainer):
                     sums[k] = sums.get(k, 0.) + value.double() * len(pending)
                 done += len(pending)
                 pending.clear()
-                if done % (128 * self.batch_size) == 0:
+                if done % (128 * size) == 0:
                     mark(phase, done, window.positions)
         if done != window.positions or not done:
             raise ValueError("incomplete evaluation split")

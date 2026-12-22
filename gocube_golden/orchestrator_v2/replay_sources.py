@@ -3,6 +3,7 @@ from dataclasses import replace
 from bisect import bisect_right
 from functools import cached_property, lru_cache
 from itertools import accumulate, groupby
+import os
 import random
 import hashlib
 import json
@@ -107,8 +108,14 @@ def references(runs, source):
 
 
 class ShardReader:
-    """Shared by all panels. Keep only two decoded shard dictionaries."""
-    def __init__(self):
+    """Two hot shards, plus bounded reuse of immutable CPU mappings.
+
+    The outer LRU avoids stat per row. Its misses still run the original
+    stamp and SHA checks before consulting the longer-lived mapped objects.
+    """
+    def __init__(self, *, mapped_bytes=0):
+        self.remaining = mapped_bytes
+        self.mapped = {}
         self.verified = {}
         self.open = lru_cache(maxsize=2)(self._open)
 
@@ -119,7 +126,25 @@ class ShardReader:
             if sha256_file(path) != sha:
                 raise ValueError("Replay SHA mismatch")
             self.verified[path, sha] = stamp
-        return torch.load(path, map_location="cpu", weights_only=True, mmap=True)
+        key = (path, sha)
+        entry = self.mapped.get(key)
+        if entry is not None and entry[0] == stamp:
+            return entry[1]
+        raw = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
+        if len(self.mapped) < 256 and stat.st_size <= self.remaining:
+            self.mapped[key] = (stamp, raw)
+            self.remaining -= stat.st_size
+        return raw
+
+
+def mapping_budget():
+    # File-backed pages are reclaimable. Reserve headroom for tensor metadata,
+    # the model, and other processes. Unknown host capacity keeps streaming.
+    try:
+        free = os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+    except (AttributeError, OSError, ValueError):
+        return 0
+    return max(0, min(8 << 30, free // 4))
 
 
 class IndexedGames:
@@ -270,9 +295,9 @@ def _empty_board_pass_pass(reader, path, sha, offset, length):
             and not bool(raw["games"][offset]["observation"][:, :2].any()))
 
 
-def load_sources(spec, runs, online, validation, *, cache=None, split=None, mark=None, empty_pass_pass_audit=None):
+def load_sources(spec, runs, online, validation, *, cache=None, split=None, mark=None, empty_pass_pass_audit=None, mapped_bytes=0):
     ids, trajectories = set(), set()
-    reader = ShardReader()
+    reader = ShardReader(mapped_bytes=mapped_bytes)
     if empty_pass_pass_audit is not None and (split is None or online or validation):
         raise ValueError("Empty-board pass-pass filtering requires independent offline replay")
 
@@ -327,14 +352,14 @@ def schedule(spec, updates, mix):
     return [(name, next(online) if online and name == "online" else None) for name in sources.schedule()]
 
 
-def prepare_offline(plan, resolver, root, mark):
+def prepare_offline(plan, resolver, root, mark, *, reuse=True):
     from .scratch_data import immutable_json
     spec = plan["replay_sources"]
     split = plan["offline_scratch"]["split"]
     excluded = {} if plan["offline_scratch"].get("exclude_empty_board_pass_pass", False) else None
     panels = load_sources(spec, resolver.runs_root, (), (), split=split, mark=mark,
                           cache=root / "runtime/replay-index" if root else None,
-                          empty_pass_pass_audit=excluded)
+                          empty_pass_pass_audit=excluded, mapped_bytes=mapping_budget() if reuse else 0)
     names = ("train", "validation", "test")
     groups = {name: {} for name in names}
     counts = {}
