@@ -999,8 +999,11 @@ def test_mapped_replay_bound_and_stamp(tmp_path):
     original = reader.open(*pins[0])
     for pin in pins[1:]:
         reader.open(*pin)
-    assert len(reader.mapped) == 1 and reader.remaining == 0
+    assert len(reader.store.mapped) == 1 and reader.store.remaining == 0
     assert reader.open(*pins[0]) is original
+    import weakref
+    ref = weakref.ref(original["games"][0])
+    del original
     for pin in pins[1:]:
         reader.open(*pin)
     # Replace the fixture inode to exercise SHA on a cold outer-cache miss.
@@ -1008,6 +1011,8 @@ def test_mapped_replay_bound_and_stamp(tmp_path):
     save_torch(paths[0], {"games": [torch.arange(6)]})
     with pytest.raises(ValueError, match="SHA mismatch"):
         reader.open(*pins[0])
+    del reader
+    assert ref() is None
 
 
 def test_offline_mapped_resume_matches_streamed_training(tmp_path):

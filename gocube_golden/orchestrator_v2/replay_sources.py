@@ -114,12 +114,18 @@ class ShardReader:
     stamp and SHA checks before consulting the longer-lived mapped objects.
     """
     def __init__(self, *, mapped_bytes=0):
+        # Wrap a separate callable so the LRU cannot keep its owner alive.
+        self.store = _ShardStore(mapped_bytes)
+        self.open = lru_cache(maxsize=2)(self.store)
+
+
+class _ShardStore:
+    def __init__(self, mapped_bytes):
         self.remaining = mapped_bytes
         self.mapped = {}
         self.verified = {}
-        self.open = lru_cache(maxsize=2)(self._open)
 
-    def _open(self, path, sha):
+    def __call__(self, path, sha):
         stat = path.stat()
         stamp = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
         if self.verified.get((path, sha)) != stamp:
@@ -131,6 +137,10 @@ class ShardReader:
         if entry is not None and entry[0] == stamp:
             return entry[1]
         raw = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
+        if entry is not None:
+            # Same content pinned by SHA, new inode or timestamps.
+            self.remaining += entry[0][2]
+            del self.mapped[key]
         if len(self.mapped) < 256 and stat.st_size <= self.remaining:
             self.mapped[key] = (stamp, raw)
             self.remaining -= stat.st_size
@@ -144,6 +154,18 @@ def mapping_budget():
         free = os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
     except (AttributeError, OSError, ValueError):
         return 0
+    # Host memory may substantially exceed the worker's container limit.
+    for group, limit, used in (
+            ("/sys/fs/cgroup", "memory.max", "memory.current"),
+            ("/sys/fs/cgroup/memory", "memory.limit_in_bytes", "memory.usage_in_bytes")):
+        cap = Path(group) / limit
+        if cap.exists():
+            try:
+                maximum = cap.read_text().strip()
+                if maximum != "max":
+                    free = min(free, int(maximum) - int((Path(group) / used).read_text()))
+            except (OSError, ValueError):
+                return 0
     return max(0, min(8 << 30, free // 4))
 
 
@@ -295,7 +317,8 @@ def _empty_board_pass_pass(reader, path, sha, offset, length):
             and not bool(raw["games"][offset]["observation"][:, :2].any()))
 
 
-def load_sources(spec, runs, online, validation, *, cache=None, split=None, mark=None, empty_pass_pass_audit=None, mapped_bytes=0):
+def load_sources(spec, runs, online, validation, *, cache=None, split=None, mark=None,
+                 empty_pass_pass_audit=None, mapped_bytes=0):
     ids, trajectories = set(), set()
     reader = ShardReader(mapped_bytes=mapped_bytes)
     if empty_pass_pass_audit is not None and (split is None or online or validation):

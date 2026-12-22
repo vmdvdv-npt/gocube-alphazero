@@ -67,6 +67,8 @@ class PackedTransfer:
 
 
 def profile(payload, resolver, *, check):
+    if set(payload) - {"mode", "run", "output"}:
+        raise ValueError("Unknown offline profile parameter")
     mode = payload.get("mode", "auto")
     if mode not in ("auto", "baseline", "packed"):
         raise ValueError("Unknown diagnostic mode")
@@ -81,10 +83,10 @@ def profile(payload, resolver, *, check):
     request = root / "runtime/requests/scratch-0.json"
     plan = read_json(request)["plan"]
     cfg = plan["offline_scratch"]
-    if (plan["lineage_id"] != root.name or plan.get("continuation")
+    if (plan["lineage_id"] != root.name or plan.get("continuation") or "initial" not in plan
             or cfg["sampling"] != "uniform" or "linear_knots" not in cfg["schedule"]
             or "max_passes" in cfg or not plan.get("replay_sources")
-            or cfg["max_steps"] < 112):
+            or cfg.get("parameter_mode") != "full_finetune" or cfg["max_steps"] < 112):
         raise ValueError("Expected uniform fixed-step offline fine-tuning with linear schedule")
     manifest = read_json(root / "manifest.json")
     if (manifest["parent_checkpoint"] != plan["initial"]
@@ -105,9 +107,14 @@ def profile(payload, resolver, *, check):
         panels, dataset = prepare_offline(plan, resolver, out, heartbeat.mark, reuse=mode != "baseline")
         if dataset != {k: v for k, v in read_json(root / "dataset.json").items() if k != "sources"}:
             raise ValueError("Offline split drift")
-        report = dict(identity, mode=mode, prepare_s=time.perf_counter()-start)
+        report = dict(identity, mode=mode, prepare_s=time.perf_counter() - start,
+                      split=dataset["split_fingerprint"], dataset=dataset["dataset_fingerprint"])
         atomic_write_json(out / "report.json", report)
         measure(plan, initial, panels, out, heartbeat, report)
+        reader = next(iter(panels.values()))[1].games.reader
+        report["mapped_shards"] = len(reader.store.mapped)
+        report["mapped_bytes"] = sum(key[0].stat().st_size for key in reader.store.mapped)
+        atomic_write_json(out / "report.json", report)
         return report
     finally:
         heartbeat.close()
@@ -141,8 +148,9 @@ def measure(plan, initial, panels, out, heartbeat, report):
             games = window.for_update(trainer.seed, step)
         metrics = trainer.step(games, board=board)
         end.record()
-        end.synchronize()
-        record_step(progress, metrics, time.perf_counter()-begin, torch.cuda.max_memory_allocated())
+        with span("step.sync"):
+            end.synchronize()
+        record_step(progress, metrics, time.perf_counter() - begin, torch.cuda.max_memory_allocated())
         heartbeat.mark("training", step, budget)
         trajectory.append((source, metrics))
 
@@ -152,24 +160,31 @@ def measure(plan, initial, panels, out, heartbeat, report):
     collector = Collector(cuda=True, capture_positions=True)
     start = time.perf_counter()
     cpu = time.process_time()
+    monitor_seconds = 0.
     with collector.activate():
         for i in range(100):
             update()
             if i % 10 == 0:
+                before = time.perf_counter()
                 samples.append([process_sample(os.getpid()), gpu_sample("nvidia-smi")])
-    report.update(seconds=time.perf_counter()-start, cpu_s=time.process_time()-cpu,
+                monitor_seconds += time.perf_counter() - before
+    report.update(monitor_seconds=monitor_seconds, seconds=time.perf_counter() - start, cpu_s=time.process_time() - cpu,
                   peak=torch.cuda.max_memory_allocated(), samples=samples, spans=collector.finish(),
                   trajectory=list(trajectory), positions=hashlib.sha256(json.dumps(collector.positions).encode()).hexdigest())
     atomic_write_json(out / "report.json", report)
     start = time.perf_counter()
     report["scores"] = {name: trainer.score_split(val, "validation", heartbeat.mark, board=board)
                         for name, (board, _, val, _) in panels.items()}
-    report["validation_s"] = time.perf_counter()-start
+    report["validation_s"] = time.perf_counter() - start
+    weights = {source["id"]: source["weight"] for source in plan["replay_sources"]["datasets"]}
+    report["means"] = {
+        key: sum(weights[name] * row[key] for name, row in report["scores"].items()) / sum(weights.values())
+        for key in next(iter(report["scores"].values()))}
     store = Checkpoints(out, cfg, {"diagnostic": True})
     store.last = plan["initial"]
     start = time.perf_counter()
     store.save(trainer, progress)
-    report["save_s"] = time.perf_counter()-start
+    report["save_s"] = time.perf_counter() - start
     report["checkpoint"] = store.last
     report["gradient"] = hashlib.sha256(b"".join(
         p.grad.detach().cpu().numpy().tobytes() for p in trainer.model.parameters()
@@ -188,16 +203,18 @@ def measure(plan, initial, panels, out, heartbeat, report):
                 report["validation_sweep"][str(size)] = {"oom": True}
                 break
             report["validation_sweep"][str(size)] = dict(
-                seconds=time.perf_counter()-start, peak=torch.cuda.max_memory_allocated(), scores=scores)
+                seconds=time.perf_counter() - start, peak=torch.cuda.max_memory_allocated(), scores=scores)
             atomic_write_json(out / "report.json", report)
     with torch.profiler.profile() as trace:
         start = time.perf_counter()
         update()
         update()
-        elapsed = time.perf_counter()-start
+        elapsed = time.perf_counter() - start
     path = out / "trace.json"
     trace.export_chrome_trace(str(path))
-    report["trace"] = trace_summary(path, 2, elapsed*1000)
+    # Historical trace_summary groups async memcpy with synchronizations.
+    # Keep the actual runtime calls separate for synchronization accounting.
+    report["trace"] = trace_summary(path, 2, elapsed * 1000)
     report["calls"] = {e.key: e.count / 2 for e in trace.key_averages()
                        if e.key.startswith("cuda")}
     atomic_write_json(out / "report.json", report)

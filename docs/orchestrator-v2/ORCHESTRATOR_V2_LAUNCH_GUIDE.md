@@ -1704,7 +1704,7 @@ Policy Surprise weight. This provenance does not change either sampler or Adam.
 Для завершённого Torus9 uniform fine-tuning с replay_sources и linear_knots задайте JSON с полями `run` (каталог завершённой линии) и `output` (новый каталог вне runs). Выполните `job FILE --offline-profile --runs-root ROOT --check`, затем ту же команду без `--check`. Проверка разрешает родителя. Диагностика проверяет SHA replay и split, выполняет 10 шагов прогрева, 100 измерений, полную validation и сохранение локального диагностического состояния. Не регистрирует job и не публикует результат в runs.
 Параметр диагностики `mode` принимает `baseline` (исходное чтение, два shard), `auto` (по умолчанию) и `packed` (только диагностика, два закреплённых CPU-буфера с CUDA events и одна асинхронная передача). В offline replay_sources AUTO сохраняет ссылки на mmap до 256 shard в пределах четверти свободной RAM и 8 ГиБ файлов. Остальные читаются потоком. SHA и состав split проверяются как прежде. AUTO дополнительно сравнивает validation 256, 512, 1024 при наличии памяти. Размер production validation остаётся равен training batch size. После измерений два шага записываются в отдельный CUDA trace.
 
-<!-- reviewed-interface-sha256: f931c189f124aa8c358126f4e8d867fe335cf1a654cea31c81ccb0c6b5e3be65 -->
+<!-- reviewed-interface-sha256: d1c4d658d5091e4b775f8e953763a25f5b3a54e2efd55fc72d2bf7d671ddca2b -->
 
 ## Архивный режим replay_budget
 
