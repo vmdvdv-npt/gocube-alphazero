@@ -254,15 +254,34 @@ def _partition(rows, split):
     return groups
 
 
-def load_sources(spec, runs, online, validation, *, cache=None, split=None, mark=None):
+def _empty_board_pass_pass(reader, path, sha, offset, length):
+    """Exclude only a verified two-pass empty-board game, not a short sample."""
+    if length > 2:
+        return False
+    from ..state import PASS
+    raw = reader.open(path, sha)
+    traces = raw.get("action_traces")
+    if traces is None:
+        return False
+    if len(traces) != len(raw["games"]):
+        raise ValueError("Replay action trace alignment mismatch")
+    # The first two channels are the current player's and opponent's stones.
+    return (tuple(traces[offset]) == (PASS, PASS)
+            and not bool(raw["games"][offset]["observation"][:, :2].any()))
+
+
+def load_sources(spec, runs, online, validation, *, cache=None, split=None, mark=None, empty_pass_pass_audit=None):
     ids, trajectories = set(), set()
     reader = ShardReader()
+    if empty_pass_pass_audit is not None and (split is None or online or validation):
+        raise ValueError("Empty-board pass-pass filtering requires independent offline replay")
 
-    def admit(key, komi, digest):
-        if not isinstance(key, str) or not key or key in ids or (komi, digest) in trajectories:
+    def admit(key, komi, digest, *, excluded=False):
+        if not isinstance(key, str) or not key or key in ids or (not excluded and (komi, digest) in trajectories):
             raise ValueError("Duplicate replay game or train/validation overlap")
         ids.add(key)
-        trajectories.add((komi, digest))
+        if not excluded:
+            trajectories.add((komi, digest))
 
     for window in (online, validation):
         for game in window:
@@ -273,10 +292,18 @@ def load_sources(spec, runs, online, validation, *, cache=None, split=None, mark
     for source in spec["datasets"]:
         board, contract = condition(source)
         rows = []
+        if empty_pass_pass_audit is not None:
+            audit = empty_pass_pass_audit.setdefault(source["id"], {"games": 0, "positions": 0})
         for path, sha in references(runs, source):
             for offset, key, length, label, digest in _index(reader, path, sha, board, contract, cache):
-                admit(key, board.komi, digest)
-                rows.append(((path, sha, offset, key, length), label))
+                excluded = (empty_pass_pass_audit is not None
+                            and _empty_board_pass_pass(reader, path, sha, offset, length))
+                admit(key, board.komi, digest, excluded=excluded)
+                if excluded:
+                    audit["games"] += 1
+                    audit["positions"] += length
+                else:
+                    rows.append(((path, sha, offset, key, length), label))
             done += 1
             if mark:
                 mark("replay-index", done, total)
@@ -304,8 +331,10 @@ def prepare_offline(plan, resolver, root, mark):
     from .scratch_data import immutable_json
     spec = plan["replay_sources"]
     split = plan["offline_scratch"]["split"]
+    excluded = {} if plan["offline_scratch"].get("exclude_empty_board_pass_pass", False) else None
     panels = load_sources(spec, resolver.runs_root, (), (), split=split, mark=mark,
-                          cache=root / "runtime/replay-index" if root else None)
+                          cache=root / "runtime/replay-index" if root else None,
+                          empty_pass_pass_audit=excluded)
     names = ("train", "validation", "test")
     groups = {name: {} for name in names}
     counts = {}
@@ -316,10 +345,16 @@ def prepare_offline(plan, resolver, root, mark):
             counts[source][name] = {"games": len(window), "positions": window.positions}
     totals = {name: {key: sum(c[name][key] for c in counts.values()) for key in ("games", "positions")}
               for name in names}
-    dataset_sha = sha256_fingerprint(spec)
+    eligibility = {} if excluded is None else {"replay_eligibility": {
+        "policy": "exclude_empty_board_pass_pass", "reason": "two_passes_from_empty_board",
+        "by_source": excluded,
+        **{f"excluded_{key}": sum(s[key] for s in excluded.values()) for key in ("games", "positions")},
+    }}
+    dataset_sha = sha256_fingerprint(spec if excluded is None else
+                                     [spec, {"exclude_empty_board_pass_pass": True}])
     partition = {"dataset_fingerprint": dataset_sha, "split": split, "membership": groups}
     summary = {"dataset_fingerprint": dataset_sha, "split_fingerprint": sha256_fingerprint(partition),
-               "split_counts": totals, "by_source": counts,
+               "split_counts": totals, "by_source": counts, **eligibility,
                **{key: sum(c[key] for c in totals.values()) for key in ("games", "positions")}}
     if root:
         immutable_json(root / "dataset.json", {**summary, "sources": plan["sources"]})
