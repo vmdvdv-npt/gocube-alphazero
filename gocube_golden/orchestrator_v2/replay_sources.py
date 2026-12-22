@@ -90,6 +90,10 @@ def references(runs, source):
     if (root.resolve() != root or manifest.get("status") != status
             or any(source[k] != manifest.get(k) for k in ("lineage_id", "topology"))):
         raise ValueError("Replay manifest mismatch")
+    if manifest.get("experiment", {}).get("arm") == "stopped-replay":
+        state = root / "runtime/state.json"
+        if not state.is_file() or json.loads(state.read_text()).get("state") != "COMPLETED":
+            raise ValueError("Stopped replay export is not published")
     catalog_path = root / "runtime/artifact-catalog.json"
     catalog = ArtifactCatalog.load(catalog_path, root=root) if catalog_path.exists() else None
     for shard in source["shards"]:

@@ -1683,7 +1683,7 @@ Policy Surprise weight. This provenance does not change either sampler or Adam.
 маркера ломают contract test и блокируют новый запуск. Старые job продолжают
 исполняться на своём прежнем commit; новую инструкцию читайте вместе с этим pin.
 
-<!-- reviewed-interface-sha256: eefb545c669cce417f3b4b0290e780c80f31a3b3c1d7526d5aa6db6e0a1dcfdd -->
+<!-- reviewed-interface-sha256: f8ee523a5abf74e5d02338c17f24de0365e475f31b50c54738df9d629ef56932 -->
 
 ## Архивный режим replay_budget
 
@@ -2072,6 +2072,38 @@ Pause/Soft Stop перестают выдавать новые игры, даю�
 board/budget/opponent-режимы или диагностический \`serial\`.
 Для бесконечного однокомийного плана, у которого нет конечной общей
 квоты, один проход по заданному циклу ограничивает размер очереди.
+
+### Опубликовать партии из остановленной незаконченной квоты
+
+После подтверждённого \`SOFT_STOPPED\` самостоятельный frozen-collector
+может оставить валидные партии в журнале текущей квоты. Для явной
+финализации и использования в обучении выполните из актуальной ревизии:
+
+\`\`\`bash
+.venv/bin/python -m gocube_golden.orchestrator_v2.production_entrypoint \
+  job /path/to/original-job.json --runs-root /path/to/runs \
+  --export-stopped-replay --check
+.venv/bin/python -m gocube_golden.orchestrator_v2.production_entrypoint \
+  job /path/to/original-job.json --runs-root /path/to/runs \
+  --export-stopped-replay
+\`\`\`
+
+\`--check\` ничего не публикует: сверяет регистрацию, остановку, журнал, seed,
+родительский SHA и показывает число валидных партий, learner-партий и
+позиций. Без него создаётся отдельная lineage \`stopped-replay-…\` с
+каталогом immutable replay-шардов, SHA-256 и ссылкой на канонический
+checkpoint. Первоначальные stage, replay, каталог и code pin не меняются.
+В итоговом JSON \`shards\` перечислены по коми; добавьте их как отдельный
+источник \`replay_sources\`, не включая технические записи и не заменяя
+уже опубликованные шарды исходной lineage. \`positions_by_new_simulations\`
+показывает отдельно 64/400 для PCR с \`replay_positions: all\`.
+
+Операция изолирована блокировками и повторная команда возвращает тот же
+результат. Только после публикации текущий V2 launcher запрещает Resume
+исходного job (даже при старом зарегистрированном code pin). Не запускайте
+этот job через старый checkout: новая проверка там отсутствует. Даже при
+обходе запуска обучающий loader откажется учитывать одинаковые game ID
+дважды. Экспорт не запускает self-play, обучение, CUDA или Arena.
 
 Вне режима collection_queue контроль выполняется между группами пакетов. При аварии повторите исходную команду
 на прежней ревизии после выхода дочерних процессов. Зарегистрированные партии

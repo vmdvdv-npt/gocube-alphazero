@@ -916,6 +916,10 @@ def launch_operator_job(payload: Mapping[str, object], *, runs_root: str | Path 
     with (plan_root / ".registration.lock").open("a") as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
         require_completed_rollover(plan_root)
+        if any(step["action"] == "frozen_collection" for step in steps):
+            from .stopped_replay import is_exported
+            if is_exported(root, owner):
+                raise ValueError("Frozen collection has a finalized stopped replay export; resume is closed")
         # Existing run identities cannot be repurposed by editing the small file.
         for name, value in (("parameters.json", normalized), ("resolved.json", resolved)):
             path = plan_root / name
@@ -1161,7 +1165,8 @@ def main(argv: list[str] | None = None) -> int:
     operations = job.add_mutually_exclusive_group()
     for name in ("guide", "pause", "resume", "status", "stop", "stop-after-arena", "rollover",
                  "pause-audit", "dataset-audit", "synthetic-benchmark", "experiment-summary",
-                 "register-diagnostic-checkpoint", "adaptation-status", "notifications-drain", "telegram-test"):
+                 "register-diagnostic-checkpoint", "adaptation-status", "notifications-drain", "telegram-test",
+                 "export-stopped-replay"):
         operations.add_argument("--" + name, dest="kind", action="store_const", const=name)
     job.set_defaults(kind="job")
     job.add_argument("--check", action="store_true", help="validate without launching")
@@ -1182,7 +1187,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "job":
         if (args.config is None) != (args.kind in {"guide", "telegram-test"}):
             parser.error("expected one input except for --guide and --telegram-test")
-        if args.check and args.kind not in {"job", "rollover", "experiment-summary", "register-diagnostic-checkpoint"}:
+        if args.check and args.kind not in {"job", "rollover", "experiment-summary", "register-diagnostic-checkpoint", "export-stopped-replay"}:
             parser.error("--check is unsupported for this operation")
         if args.recover_runtime and args.kind != "job":
             parser.error("--recover-runtime requires a job launch")
@@ -1232,7 +1237,13 @@ def _dispatch(args):
         return 0
     payload = load_v2_config(args.config)
     result: object
-    if args.kind == "dataset-audit":
+    if args.kind == "export-stopped-replay":
+        from .stopped_replay import export_stopped_replay
+        validated = launch_operator_job(payload, runs_root=args.runs_root, check_only=True)
+        if not args.check:
+            _require_committed_job_code()
+        result = export_stopped_replay(payload, runs_root=args.runs_root, validated=validated, check_only=args.check)
+    elif args.kind == "dataset-audit":
         from .scratch_audit import audit_dataset
         result = audit_dataset(payload, ArtifactResolver(args.runs_root))
         print(json.dumps(result, indent=2, sort_keys=True))
