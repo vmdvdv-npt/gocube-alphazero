@@ -1169,9 +1169,9 @@ def test_v5_cuda_auto_resume_and_nonfinite(tmp_path):
     board, window, val, _ = next(iter(panels.values()))
     full = OrdinaryReplayWindow.from_games([val[0]] * 129)
     eager, fast = (ScratchTrainer(cfg, "cuda") for _ in range(2))
-    fast.enable_fast_paths(cfg, 2999)
+    fast.enable_fast_paths(cfg, 4999)
     assert fast.training_graphs is None
-    fast.enable_fast_paths(cfg, 3001)
+    fast.enable_fast_paths(cfg, 5001)
     root = tmp_path / "isolated"
     (root / "checkpoints").mkdir(parents=True)
     (root / "runtime").mkdir()
@@ -1193,7 +1193,7 @@ def test_v5_cuda_auto_resume_and_nonfinite(tmp_path):
                 checkpoint = torch.load(root / store.last["path"], map_location="cpu", weights_only=True)
                 fast.restore(checkpoint, {"fixture": True})
                 assert fast.training_graphs is None
-                fast.enable_fast_paths(cfg, 3000)
+                fast.enable_fast_paths(cfg, 5000)
         assert fast.training_graphs.replays == 4
         bad = dict(games[0], score=torch.full_like(games[0]["score"], float("nan")))
         before = state_hash(fast.optimizer.state_dict())

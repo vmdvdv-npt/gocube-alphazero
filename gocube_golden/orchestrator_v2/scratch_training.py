@@ -90,7 +90,7 @@ class ScratchTrainer(OrdinaryTrainer):
         self.slice_validation = self.batch_size >= 64
         # Full-size V5 only. Multiple forward passes in a balanced-komi step
         # could overwrite saved activations before the single backward.
-        if (self.finetune and cfg.get("sampling") == "uniform" and remaining >= 3000
+        if (self.finetune and cfg.get("sampling") == "uniform" and remaining >= 5000
                 and self.batch_size == 128 and not torch.is_anomaly_enabled()):
             from .training_graphs import TrainingGraphs
             self.training_graphs = TrainingGraphs()
