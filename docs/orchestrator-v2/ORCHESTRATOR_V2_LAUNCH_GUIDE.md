@@ -1719,13 +1719,18 @@ Policy Surprise weight. This provenance does not change either sampler or Adam.
 - `packed` использует два закреплённых CPU-буфера с CUDA events и одну
   асинхронную передачу на батч.
 
+Режим `history` выполняет два прохода OrdinaryTrainer по 10 шагов прогрева
+и 100 измерений без Collector и опросов монитора. Нужен локальный Git-объект
+`01b7e4a`. Обе версии используют seed и Adam родителя. В этом режиме нет
+validation, сохранения checkpoint или CUDA trace.
+
 После измерений ещё два шага записываются в отдельный CUDA trace.
 В обычном offline с `replay_sources` повторно используются ссылки на mmap
 для 256 файлов максимум. Бюджет ограничен четвертью свободной RAM и 8 ГиБ
 файлов. Остальные читаются потоком. SHA и состав split проверяются как
 прежде. Размер production validation остаётся равен training batch size.
 
-<!-- reviewed-interface-sha256: d1c4d658d5091e4b775f8e953763a25f5b3a54e2efd55fc72d2bf7d671ddca2b -->
+<!-- reviewed-interface-sha256: 8cf7cd96d1bf93e848132c26728fa082b10c82b74316a239177585217dd14143 -->
 
 ## Архивный режим replay_budget
 
