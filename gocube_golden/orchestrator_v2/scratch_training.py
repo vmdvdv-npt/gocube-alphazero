@@ -476,13 +476,14 @@ def _train(plan, resolver, root, *, device, mark, control, sink, completed_arena
         schedule_text = f"{rates}, {transitions}, warmup {warmup}"
     final = (f"{arena['reference']}, {arena['games']} games × {arena['mcts_simulations']} sims, "
              f"referee {arena['referee']}") if arena else "OFF"
-    notify(sink, root, "TRAINING_STARTED", "start", mode=("Offline V5 komi_only" if trainer.parameter_mode == "komi_only" else
-                 "Offline V5 full fine-tuning" if trainer.finetune else
-                 "Offline continuation" if continuation else "Offline training from scratch"),
+    notify(sink, root, "TRAINING_STARTED", "start", mode=("Offline continuation (Adam/RNG restored)" if continuation else
+                 "Offline V5 komi_only" if trainer.parameter_mode == "komi_only" else
+                 "Offline V5 full fine-tuning" if trainer.finetune else "Offline training from scratch"),
            architecture=f"{cfg['blocks']} × {cfg['hidden']} • " + ("V5 5CH" if spec else "Torus9 5CH"),
            dataset=", ".join(weights) if spec else f"M{cfg['dataset']['first']}–M{cfg['dataset']['last']}",
            games=dataset["games"], positions=dataset["positions"], batch_size=cfg["batch_size"],
-           initial_lr=initial_rate(schedule) / max(1, warmup),
+           initial_lr=(step_rate(schedule, offset + 1, budget, 0) if continuation and "linear_knots" in schedule
+                       else initial_rate(schedule) / max(1, warmup)),
            schedule=schedule_text, max_steps=budget,
            max_passes=cfg.get("max_passes"), validate_every=cfg["validate_every"],
            final_arena=final, self_play="OFF")

@@ -93,7 +93,7 @@ def schedule(raw):
 def normalize(raw):
     _object(raw, {"schema", "run_id", "topology", "offline_scratch", "replay_sources"}, "scratch job")
     cfg = _object(raw["offline_scratch"], {
-        "continue_sha256", "architecture_id", "blocks", "hidden", "initialization_seed", "initial_checkpoint", "training_seed",
+        "continue_sha256", "continue_from", "architecture_id", "blocks", "hidden", "initialization_seed", "initial_checkpoint", "training_seed",
         "dataset", "split", "batch_size", "adam", "schedule", "sampling", "gradient_clip",
         "max_steps", "max_passes", "validate_every", "save_every", "arena", "parameter_mode",
         "gpu_temperature_limit_c", "exclude_empty_board_pass_pass",
@@ -135,7 +135,7 @@ def normalize(raw):
     cfg["schedule"] = schedule(cfg.get("schedule"))
     if "linear_knots" in cfg["schedule"] and (
             cfg.get("max_steps") != cfg["schedule"]["linear_knots"][-1]["step"]
-            or "max_passes" in cfg or "continue_sha256" in cfg):
+            or "max_passes" in cfg or ("continue_sha256" in cfg and "continue_from" not in cfg)):
         raise ValueError("linear_knots requires an exact max_steps budget ending at the last knot")
     if "gpu_temperature_limit_c" in cfg:
         limit = _integer(cfg["gpu_temperature_limit_c"], "gpu_temperature_limit_c", 50)
@@ -192,7 +192,15 @@ def normalize(raw):
         if every is not None:
             arena["every_steps"] = _integer(every, "arena.every_steps")
         cfg["arena"] = arena
-    if "continue_sha256" in cfg:
+    if "continue_from" in cfg:
+        _selector(cfg["continue_from"], "continue_from")
+        if ("continue_sha256" not in cfg or cfg.get("parameter_mode") != "full_finetune"
+                or "arena" in cfg or "linear_knots" not in cfg["schedule"]
+                or raw["run_id"] != cfg["continue_from"].split("/")[0] + "-continue"
+                or cfg["max_steps"] < 2
+                or cfg["schedule"]["linear_knots"][1]["step"] < 2):
+            raise ValueError("V5 continuation requires full_finetune, pinned winner, linear tail and no Arena")
+    elif "continue_sha256" in cfg:
         if ("arena" not in cfg or "initial_checkpoint" in cfg or cfg["schedule"]["warmup"]
                 or raw["run_id"] != cfg["arena"]["reference"].split("/")[0] + "-continue"):
             raise ValueError("continuation requires lineage-continue, Arena reference and no initialization or warmup")
@@ -337,7 +345,39 @@ def compile_scratch(job, resolver):
         node = resolve_checkpoint(cfg["arena"]["reference"], resolver=resolver)
         _require_five_channel_checkpoint(node, "Arena reference", board_size=cfg["arena"].get("board_size", 9))
         plan["reference"] = node.ref.to_dict()
-    if "continue_sha256" in cfg:
+    if "continue_from" in cfg:
+        # The operator specifies a new relative LR tail. Keep the original
+        # parent, data and split; restore the winner including optimizer/RNG.
+        node = resolve_checkpoint(cfg["continue_from"], resolver=resolver)
+        winner = validation_winner(node.ref.lineage_id, resolver)
+        root = node.owner_root
+        report = json.loads((root / "report.json").read_text())
+        manifest = json.loads((root / "manifest.json").read_text())
+        old = node.effective_config.config.to_dict()["training"]
+        meta = json.loads(node.path.with_suffix(".metadata.json").read_text())
+        ignored = {"schedule", "max_steps", "continue_sha256", "continue_from"}
+        unchanged = lambda settings: {k: v for k, v in settings.items() if k not in ignored}
+        if (winner.ref != node.ref or cfg["continue_sha256"] != node.ref.sha256
+                or manifest["status"] != "ACTIVE" or manifest["sources"] != plan["sources"]
+                or unchanged(cfg) != unchanged(old) or "linear_knots" not in old["schedule"]
+                or meta["identity"] != node.effective_config.config.to_dict()["replay"]
+                or meta["optimizer_step"] != report["best"]["step"]):
+            raise ValueError("V5 continuation requires the pinned completed winner and unchanged training/data contract")
+        offset = meta["optimizer_step"]
+        rate = meta["learning_rate"]
+        knots = cfg["schedule"]["linear_knots"]
+        if knots[0]["lr"] > rate or any(a["lr"] < b["lr"] for a, b in zip(knots, knots[1:])):
+            raise ValueError("V5 continuation must not increase the winning checkpoint LR")
+        # Absolute coordinates are required for checkpoint LR verification.
+        # Keep the exact original prefix and the restored checkpoint's LR.
+        prefix = [dict(k) for k in old["schedule"]["linear_knots"] if k["step"] < offset]
+        prefix.append({"step": offset, "lr": rate})
+        tail = [{"step": offset + max(1, k["step"]), "lr": k["lr"]} for k in knots]
+        cfg = dict(cfg, schedule={"linear_knots": prefix + tail})
+        plan.update(lineage_id=root.name, offline_scratch=cfg, reference=node.ref.to_dict(),
+                    continuation={"job": job["run_id"], "best": report["best"],
+                                  "identity": meta["identity"], "previous_step": report["step"]})
+    elif "continue_sha256" in cfg:
         root = node.owner_root
         report = json.loads((root / "report.json").read_text())
         manifest = json.loads((root / "manifest.json").read_text())

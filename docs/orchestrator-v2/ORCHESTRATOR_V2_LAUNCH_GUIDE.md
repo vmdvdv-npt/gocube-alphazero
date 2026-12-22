@@ -1758,7 +1758,22 @@ forward и backward. Adam и проверки выполняются как об
 файлов. Остальные читаются потоком. SHA и состав split проверяются как
 прежде. Размер production validation остаётся равен training batch size.
 
-<!-- reviewed-interface-sha256: d8121f2f4027ee3c0e9cc20836866eeb9f9344e79f39d0924feb4b68544ce559 -->
+### V5: точное продолжение full fine-tuning без Arena
+
+Для завершённого V5 full_finetune с linear_knots сохраните исходные
+replay_sources, split, sampler seed, initial_checkpoint и параметры Adam.
+В том же operator JSON добавьте суффикс -continue к run_id, укажите
+offline_scratch.continue_from (lineage/Sxxxx — лучший исходный checkpoint)
+и continue_sha256 (точный хэш чекпоинта). Arena не добавляйте.
+max_steps — число дополнительных обновлений; linear_knots задаются
+относительно нового хвоста (0 до max_steps), LR не должен расти.
+Первые две точки хвоста должны отличаться не менее чем на 2 шага.
+Оркестратор переводит LR в абсолютный номер Adam-шага, восстанавливает
+Adam, RNG и счётчики исходного победителя, сохраняет исходный report.json,
+а новый отчёт и validation помещает в continuation/. Не копирует replay
+или веса. При возобновлении используйте тот же JSON и run_id.
+
+<!-- reviewed-interface-sha256: 767eb7f0b2b950e121bd670d8745ce709f7f85705ec901a50d26bff2e77c7411 -->
 
 ## Архивный режим replay_budget
 
