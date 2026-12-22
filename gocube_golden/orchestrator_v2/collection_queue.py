@@ -231,27 +231,84 @@ class Tail:
         self.last = now
 
 
+def finish_pending_quota(output, sink, commit, identity, committed, *, verify=True):
+    """Recover a quota that drained before all its catalog entries were committed."""
+    receipt = output / "runtime/queue/finalize.json"
+    if not receipt.exists():
+        return
+    if receipt.resolve() != receipt:
+        raise ValueError("Unsafe collection finalization receipt")
+    pending = json.loads(receipt.read_text())
+    members = pending["members"]
+    owner = active_authority()
+    if (pending["event"]["owner_id"] != owner.run_id
+            or pending["event"]["execution_code_commit"] != owner.code_identity
+            or pending["event"]["topology"] != owner.topology
+            or pending["event"]["owner_type"] != "lineage"
+            or len(members) < 2):
+        raise ValueError("Collection finalization receipt identity mismatch")
+    for member in members:
+        generation, artifacts, games = member["generation"], member["artifacts"], member["games"]
+        if verify:
+            for artifact in artifacts:
+                path = output / artifact["path"]
+                if (path.parent not in (output / "metrics", output / "replay")
+                        or path.resolve() != path or artifact != identity(output, path)):
+                    raise ValueError("Collection finalization artifact mismatch")
+        previous = committed.get(str(generation))
+        if previous is None:
+            commit(generation, artifacts, games)
+        elif (set(previous["artifact_paths"]) != {ref["path"] for ref in artifacts}
+              or previous["transaction"]["games"] != games):
+            raise ValueError("Committed collection differs from prepared quota")
+    fact = operator_event("SELF_PLAY_COMPLETED", **pending["event"])
+    if sink.store.read_event(fact.event_id) is None:
+        sink.publish(fact)
+    for member in members:
+        stage = output / "runtime/queue" / f"g{member['generation']:04d}"
+        if stage.resolve() != stage:
+            raise ValueError("Unsafe queue directory")
+        for path in stage.glob("*.pt"):
+            path.unlink()
+    receipt.unlink()
+
+
 def run_queue(plan, generation, mix, original, actor, source, provenance, output,
-              sink, heartbeat, boundary, requested, commit, identity):
+              sink, heartbeat, boundary, requested, commit, identity, *, quota_end=None):
     workers = plan["execution"]["workers"]
     play = plan["self_play"]
     options = play["collection_queue"]
     mode, capacity, gpu = options["mode"], options["active_games"], options["gpu_batch_cap"]
-    groups = mix.collection_groups(mode)
-    journal = QueueJournal(output, plan, generation, actor.board, provenance, source)
-    n, tag = journal.count, journal.tag
-    initial = len(journal.valid)
-    initial_positions = (journal.totals["moves"] if journal.all_positions else
-                         journal.totals["full_black"] + journal.totals["full_white"])
-    resumed = bool(journal.paths)
-    first = next((len(p) for group in groups if (p := journal.pending(group))), 0)
+    end = generation if quota_end is None else quota_end
+    if end < generation or (end > generation and mode != "continuous"):
+        raise ValueError("Multi-generation quota requires a continuous queue")
+    journals = [QueueJournal(output, plan, g, actor.board, provenance, source)
+                for g in range(generation, end + 1)]
+    first_journal = journals[0]
+    groups = ([(tuple(journals), mix.collection_groups(mode)[0])] if mode == "continuous"
+              else [((first_journal,), group) for group in mix.collection_groups(mode)])
+    grouped = end != generation
+    n = sum(j.count for j in journals)
+    tag = first_journal.tag
+    quota_tag = f"{tag}-g{end:04d}" if grouped else tag
+    initial = sum(len(j.valid) for j in journals)
+    initial_positions = sum(j.totals["moves"] if j.all_positions else
+                            j.totals["full_black"] + j.totals["full_white"] for j in journals)
+    resumed = any(j.paths for j in journals)
+    saved = initial
+    attempts = sum(len(j.paths) for j in journals)
+
+    def pending(members, slots):
+        return [(j, index) for j in members for index in j.pending(slots)]
+
+    first = next((len(tickets) for m, g in groups if (tickets := pending(m, g))), 0)
     common = dict(generate_only=True, model=source.name, board_size=actor.board.width, root_noise=True,
                   dirichlet_epsilon=0.25, temperature_until_ply=8, games=n, planned_games=n,
-                  simulations=journal.caps.full_simulations if journal.caps else play["mcts_simulations"],
-                  **journal.search, referee="golden-2", seed=play["master_seed"],
+                  simulations=first_journal.caps.full_simulations if first_journal.caps else play["mcts_simulations"],
+                  **first_journal.search, referee="golden-2", seed=play["master_seed"],
                   komi=actor.board.komi, gpu_batch_cap=gpu, queue_mode=mode)
     owner = active_authority()
-    action = f"{plan['run_id']}:{tag}-k{actor.board.komi}"
+    action = f"{plan['run_id']}:{quota_tag}-k{actor.board.komi}"
 
     def event(phase, active, **fields):
         graph = graph_facts(counts for run in runs for counts in (run.get("cuda_graph_outcomes") or {}).values())
@@ -260,8 +317,8 @@ def run_queue(plan, generation, mix, original, actor, source, provenance, output
                                    observed_graph=graph if phase == "COMPLETED" else None)
         return operator_event("SELF_PLAY_" + phase, topology=plan["lineage_topology"],
                               owner_type="lineage", owner_id=plan["run_id"],
-                              action_id=action + (f":from-{len(journal.paths)}" if phase == "STARTED" else ""),
-                              payload=dict(common, active_games=active, saved_games=len(journal.valid), inference=infer, **fields),
+                              action_id=action + (f":from-{attempts}" if phase == "STARTED" else ""),
+                              payload=dict(common, active_games=active, saved_games=saved, inference=infer, **fields),
                               execution_code_commit=owner.code_identity)
 
     if shutil.disk_usage(output).free < 10 * 2**30:
@@ -269,28 +326,39 @@ def run_queue(plan, generation, mix, original, actor, source, provenance, output
     runs = []
     start = last = None
 
-    def process(indices):
-        nonlocal last
-        lookup = {journal.identity(i): i for i in indices}
-        tail = Tail(min(capacity, len(indices)))
+    def write_progress(journal, active):
+        progress = dict(planned=journal.count, active=active, saved=len(journal.valid),
+                        attempts=len(journal.paths), komi=actor.board.komi, mode=mode,
+                        generation=journal.generation)
+        if grouped:
+            progress.update(quota_planned=n, quota_saved=saved, quota_attempts=attempts,
+                            quota_first=generation, quota_last=end)
+        atomic_write_json(journal.root / "progress.json", progress, strict=True)
+        return progress
+
+    def process(tickets):
+        nonlocal last, saved, attempts
+        lookup = {j.identity(i): (j, i) for j, i in tickets}
+        tail = Tail(min(capacity, len(tickets)))
         futures = deque()
 
-        def save(index, record, active):
+        def save(journal, index, record, active):
+            nonlocal saved, attempts
             journal.store(index, record)
-            done = len(journal.valid)
-            progress = dict(planned=n, active=active, saved=done, attempts=len(journal.paths),
-                            komi=actor.board.komi, mode=mode, generation=generation)
-            atomic_write_json(journal.root / "progress.json", progress, strict=True)
+            if index % journal.count in journal.valid:
+                saved += 1
+            attempts += 1
+            progress = write_progress(journal, active)
             if heartbeat:
-                heartbeat.mark(f"queue-{tag} active={active}", done, n)
+                heartbeat.mark(f"queue-{quota_tag} active={active}", saved, n)
             print(json.dumps(progress), flush=True)
 
         def completed(record, active):
             tail.observe(active)
-            index = lookup.pop(record.game_id)
+            journal, index = lookup.pop(record.game_id)
             while futures and (len(futures) >= 16 or futures[0].done()):
                 futures.popleft().result()
-            futures.append(writer.submit(save, index, record, active))
+            futures.append(writer.submit(save, journal, index, record, active))
 
         # Refill happens in the engine before this callback. Validation and
         # fsync run on a single writer, not the inference or scheduling thread.
@@ -298,9 +366,10 @@ def run_queue(plan, generation, mix, original, actor, source, provenance, output
             try:
                 result = generate_shard(
                     selfplay, original, actor, play=play, run_id=plan["run_id"],
-                    generation=generation, offset=indices[0], number=len(indices), game_indices=indices,
+                    generation=generation, offset=tickets[0][1], number=len(tickets),
+                    game_slots=[(j.generation, i) for j, i in tickets],
                     checkpoint=source, seed=play["master_seed"], workers=workers,
-                    device=plan["execution"]["device"], referee_options={"referee": journal.referee},
+                    device=plan["execution"]["device"], referee_options={"referee": first_journal.referee},
                     active_games_per_worker=(capacity + workers - 1) // workers,
                     total_active_contexts=capacity, inference_batch_cap=gpu,
                     inference_batch_wait_ms=plan["execution"].get("inference_batch_wait_ms", 1.0),
@@ -313,15 +382,18 @@ def run_queue(plan, generation, mix, original, actor, source, provenance, output
             except BatchSuspended:
                 for future in futures:
                     future.result()
+                if grouped:
+                    for journal in journals:
+                        write_progress(journal, 0)
                 boundary()
                 raise RuntimeError("Collection drained without a control request")
             for future in futures:
                 future.result()
-        if lookup or result.telemetry["games_completed"] != len(indices):
+        if lookup or result.telemetry["games_completed"] != len(tickets):
             raise RuntimeError("Missing self-play completions")
         last = tail.last
         telemetry = result.telemetry
-        runs.append(dict(attempts=len(indices), tail_seconds=tail.seconds,
+        runs.append(dict(attempts=len(tickets), tail_seconds=tail.seconds,
                          idle_slot_seconds=tail.idle_slot_seconds,
                          peak_active=telemetry["peak_concurrent_search_contexts"],
                          gpu_batch_cap=telemetry["inference_batch_cap"],
@@ -337,41 +409,70 @@ def run_queue(plan, generation, mix, original, actor, source, provenance, output
         if first:
             with announced_selfplay(sink, event("STARTED", min(capacity, first))):
                 start = time.perf_counter()
-                for group in groups:
-                    while indices := journal.pending(group):
+                for members, group in groups:
+                    while tickets := pending(members, group):
                         boundary()
-                        if max(indices) >= 4 * n:
+                        if any(i >= 4 * j.count for j, i in tickets):
                             raise RuntimeError("Repeated technical games: refusing to change komi")
-                        process(indices)
-        if len(journal.valid) != n:
+                        process(tickets)
+        if saved != n or any(len(j.valid) != j.count for j in journals):
             raise RuntimeError("Incomplete frozen collection")
-        artifacts, positions = journal.publish(mix, output, identity)
         elapsed = last - start if start is not None else 0.0
-        metrics = dict(common, resumed=resumed, active_limit=capacity, actor_sha256=journal.actor_hash,
-                       game_seeds={game_id: seed for _, game_id, seed in journal.valid.values()},
-                       initial_valid=initial, valid_games=n, engine_calls=runs,
-                       last_valid_seconds=elapsed, games_per_hour=(n - initial) * 3600 / elapsed if elapsed else None,
-                       tail_seconds=sum(r["tail_seconds"] for r in runs),
-                       idle_slot_seconds=sum(r["idle_slot_seconds"] for r in runs))
-        if journal.caps:
-            totals = journal.totals
-            metrics.update(totals, missing_roots=totals["missing_roots"], training_positions=positions,
-                           reuse_fraction=totals["reused_roots"] / totals["moves"],
-                           training_positions_per_hour=(positions - initial_positions) * 3600 / elapsed
-                           if elapsed else None)
-        report = output / "metrics" / f"queue-{tag}.json"
-        if not report.exists():
-            atomic_write_json(report, metrics, strict=True)
-        artifacts.append(identity(output, report))
-        sink.publish(event("COMPLETED", 0, valid_games=n, positions=positions, replay=str(output / "replay")))
-        commit(generation, artifacts, n)
+        publications = []
+        total_positions = 0
+        for journal in journals:
+            if grouped:
+                write_progress(journal, 0)
+            artifacts, positions = journal.publish(mix, output, identity)
+            publications.append((journal, artifacts, positions))
+            total_positions += positions
+        for journal, artifacts, positions in publications:
+            metrics = dict(common, games=journal.count, planned_games=journal.count, resumed=resumed,
+                           active_limit=capacity, actor_sha256=journal.actor_hash,
+                           game_seeds={game_id: seed for _, game_id, seed in journal.valid.values()},
+                           valid_games=journal.count)
+            if grouped:
+                metrics.update(quota_first=generation, quota_last=end, quota_planned=n,
+                               quota_metrics=f"metrics/queue-{tag}.json")
+            if journal is first_journal:
+                metrics.update(initial_valid=initial, engine_calls=runs, last_valid_seconds=elapsed,
+                               games_per_hour=(n - initial) * 3600 / elapsed if elapsed else None,
+                               tail_seconds=sum(r["tail_seconds"] for r in runs),
+                               idle_slot_seconds=sum(r["idle_slot_seconds"] for r in runs))
+                if first_journal.caps:
+                    metrics["training_positions_per_hour"] = (
+                        (total_positions - initial_positions) * 3600 / elapsed if elapsed else None)
+            if journal.caps:
+                totals = journal.totals
+                metrics.update(totals, missing_roots=totals["missing_roots"], training_positions=positions,
+                               reuse_fraction=totals["reused_roots"] / totals["moves"])
+            report = output / "metrics" / f"queue-{journal.tag}.json"
+            if not report.exists():
+                atomic_write_json(report, metrics, strict=True)
+            artifacts.append(identity(output, report))
+        fact = event("COMPLETED", 0, valid_games=n, positions=total_positions, replay=str(output / "replay"))
+        if grouped:
+            receipt = output / "runtime/queue/finalize.json"
+            if receipt.exists() or receipt.is_symlink():
+                raise ValueError("Previous collection quota finalization is pending")
+            atomic_write_json(receipt, {
+                "members": [dict(generation=j.generation, games=j.count, artifacts=artifacts)
+                            for j, artifacts, _ in publications],
+                "event": dict(topology=plan["lineage_topology"], owner_type="lineage",
+                              owner_id=plan["run_id"], action_id=action, payload=dict(fact.payload),
+                              execution_code_commit=owner.code_identity)
+            }, strict=True)
+            finish_pending_quota(output, sink, commit, identity, {}, verify=False)
+        else:
+            sink.publish(fact)
+            commit(generation, publications[0][1], n)
+            # Only private staging copies can be removed after the catalog commit.
+            for path in first_journal.paths:
+                path.unlink(missing_ok=True)
     except Exception as exc:
         try:
             sink.publish(event("FAILED", 0, error_code=type(exc).__name__))
         except Exception:
             logging.getLogger(__name__).exception("Could not publish collection failure")
         raise
-    # Only the private staging copies can be removed after the catalog commit.
-    for path in journal.paths:
-        path.unlink(missing_ok=True)
     return n

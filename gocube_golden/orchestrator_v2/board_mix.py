@@ -213,7 +213,7 @@ def game_identity(run_id, generation, index):
 
 
 def generate_shard(selfplay, model, actor, *, play, run_id, generation, offset, number,
-                   game_indices=None,
+                   game_indices=None, game_slots=None,
                    referee_options, budget=None, **kwargs):
     """Use the same game identities, search settings and scoring in both outputs."""
     from ..torus9_pcr import resolve_search_mode
@@ -225,8 +225,12 @@ def generate_shard(selfplay, model, actor, *, play, run_id, generation, offset, 
         raise ValueError("Unexpected shard budget")
     if "komi_mix" in play or "komi_schedule" in play:
         referee_options = {"referee": golden2.referee_contract(actor.board.komi)}
-    indices = range(offset, offset + number) if game_indices is None else game_indices
-    ids = [game_identity(run_id, generation, i) for i in indices]
+    if game_slots is None:
+        indices = range(offset, offset + number) if game_indices is None else game_indices
+        game_slots = ((generation, index) for index in indices)
+    elif game_indices is not None:
+        raise ValueError("Specify exactly one source of game slots")
+    ids = [game_identity(run_id, g, index) for g, index in game_slots]
     if len(ids) != number or len(set(ids)) != number:
         raise ValueError("Mismatch in requested game identities")
     result = selfplay(model, run_id=run_id, ids=ids, offset=offset,

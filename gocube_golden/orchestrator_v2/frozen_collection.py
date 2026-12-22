@@ -130,9 +130,29 @@ def _identity(root, path):
             "size_bytes": path.stat().st_size}
 
 
-def generation_mix(settings, generation):
+def generation_komi(settings, generation):
     cycle = settings.get("komi_cycle")
-    komi = cycle[(generation - 1) % len(cycle)] if cycle else settings["komi"]
+    return cycle[(generation - 1) % len(cycle)] if cycle else settings["komi"]
+
+
+def quota_end(settings, start, iterations):
+    """Last original generation in the next homogeneous continuous queue."""
+    komi = generation_komi(settings, start)
+    cycle = settings.get("komi_cycle")
+    # A job with no end and no komi change has no finite aggregate quota.
+    # Bound lookahead to one configured cycle; never consume an infinite iterator.
+    period = len(cycle or (komi,))
+    stop = (iterations if iterations is not None else
+            ((start - 1) // period + 1) * period if not cycle or all(k == komi for k in cycle)
+            else start + period - 1)
+    end = start
+    while end < stop and generation_komi(settings, end + 1) == komi:
+        end += 1
+    return end
+
+
+def generation_mix(settings, generation):
+    komi = generation_komi(settings, generation)
     return BoardMix.parse(settings["board_mix"], settings["games_per_iteration"], None,
                           referee=golden2.referee_contract(komi), komi_mix=settings.get("komi_mix"),
                           mcts_mix=settings.get("mcts_mix"))
@@ -153,6 +173,9 @@ def _run(plan, source, provenance, output, sink, catalog, commit, heartbeat, bou
 
     settings = plan["self_play"]
     caps = resolve_search_mode(settings)
+    if "collection_queue" in settings:
+        from .collection_queue import finish_pending_quota, run_queue
+        finish_pending_quota(output, sink, commit, _identity, catalog.payload["generations"])
 
     def batch(item, workers):
         offset, number, board, _ = item
@@ -273,7 +296,10 @@ def _run(plan, source, provenance, output, sink, catalog, commit, heartbeat, bou
         return detail
 
     total = 0
+    next_generation = 1
     for generation in count(1) if plan["iterations"] is None else range(1, plan["iterations"] + 1):
+        if generation < next_generation:
+            continue
         committed = catalog.payload["generations"].get(str(generation))
         if committed is not None:
             boundary()
@@ -286,16 +312,20 @@ def _run(plan, source, provenance, output, sink, catalog, commit, heartbeat, bou
         games = 0
         mix = generation_mix(settings, generation)
         if "collection_queue" in settings:
-            from .collection_queue import run_queue
             boundary()
             board = mix.board("9")
             actor = shared_board_model(original, board).eval().requires_grad_(False)
             if actor.board != board or any(p.requires_grad for p in actor.parameters()):
                 raise RuntimeError("Actor is not frozen on the requested board")
+            end = (quota_end(settings, generation, plan["iterations"])
+                   if settings["collection_queue"]["mode"] == "continuous" else generation)
+            if any(str(g) in catalog.payload["generations"] for g in range(generation + 1, end + 1)):
+                raise ValueError("Collection catalog contains a gap in the planned quota")
             total += run_queue(plan, generation, mix, original, actor, source, provenance, output,
-                               sink, heartbeat, boundary, requested, commit, _identity)
+                               sink, heartbeat, boundary, requested, commit, _identity, quota_end=end)
+            next_generation = end + 1
             if heartbeat:
-                heartbeat.mark("generation", generation, plan["iterations"])
+                heartbeat.mark("generation", end, plan["iterations"])
             boundary()
             continue
         for wave in mix.waves():
