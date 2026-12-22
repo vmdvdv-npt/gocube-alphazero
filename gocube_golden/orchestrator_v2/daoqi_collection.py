@@ -36,36 +36,62 @@ def decode_visits(policy, unused):
     return tuple(map(int, policy.tolist()))
 
 
+def write_reuse_trace(payload, destination):
+    slot, actions = payload
+    destination[0] = slot
+    write_trace(actions, destination[1:])
+
+
+def decode_reuse_visits(policy, telemetry):
+    return decode_visits(policy, telemetry), int(telemetry[0])
+
+
 class DaoqiAdapter(Torus9SelfPlayAdapter):
-    def __init__(self, analysis, board, referee, run_id, seed):
+    def __init__(self, analysis, board, referee, run_id, seed, ids=()):
         player = analysis.player
         self.analysis = analysis
         self.requests = count()
+        self.tree_reuse = player.options.tree_reuse
+        slots = {game_id: i for i, game_id in enumerate(ids)} if self.tree_reuse else None
+        if slots is not None and (not slots or len(slots) != len(ids) or len(slots) > player.options.analysis_workers):
+            raise ValueError("Daoqi tree reuse requires one exclusive analysis slot per game")
         watchdog = BoardSearchContract.move_limit(board)
         contract = BoardSearchContract(board=board, contract_id=search_id_for(board), komi=board.komi,
-                                       simulations=player.options.visits, watchdog=watchdog)
+                                       simulations=player.options.visits, watchdog=watchdog, tree_reuse=self.tree_reuse)
         self.worker_context = Torus9SelfPlayWorkerContext(
             run_id=run_id, model_checkpoint_label=player.name, checkpoint_artifact_hash=player.artifact_sha256,
             master_seed=seed, board=board, profile_fingerprint=board.target_fingerprint(referee),
             code_identity=capture_code_identity(), contract=contract, search_backend="daoqi-analysis",
-            profile_id=profile_id_for(board), expected_model_hash=player.model_hash, referee=referee)
+            profile_id=profile_id_for(board), expected_model_hash=player.model_hash, referee=referee,
+            daoqi_slots=slots)
         # Only trace and root counts cross the shared buffer. Terminal targets
         # are computed by game_targets from the complete Golden-2 history.
-        self.shared_memory = SharedMemorySpec((watchdog + 1,), board.action_count, 1, write_trace, decode_visits)
+        self.shared_memory = (SharedMemorySpec((watchdog + 2,), board.action_count, 1, write_reuse_trace, decode_reuse_visits)
+                              if self.tree_reuse else
+                              SharedMemorySpec((watchdog + 1,), board.action_count, 1, write_trace, decode_visits))
 
     def infer_shared_batch(self, rows):
         futures = []
         for row in rows:
+            slot = int(row[0]) if self.tree_reuse else None
+            if self.tree_reuse:
+                row = row[1:]
             actions = [PASS if n == -1 else int(n) for n in row[1:1 + int(row[0])].tolist()]
-            futures.append(self.analysis.submit(str(next(self.requests)), actions))
-        return torch.tensor([f.result() for f in futures]), torch.zeros(len(rows), 1)
+            futures.append(self.analysis.submit(str(next(self.requests)), actions, slot=slot)
+                           if self.tree_reuse else self.analysis.submit(str(next(self.requests)), actions))
+        results = [f.result() for f in futures]
+        if self.tree_reuse:
+            return torch.tensor([r[0] for r in results]), torch.tensor([[r[1]] for r in results])
+        return torch.tensor(results), torch.zeros(len(rows), 1)
 
 
 def play_games(player, *, board_model, log_dir, referee, run_id, seed, ids, workers, device,
-               progress, simulations, checkpoint, offset, root_noise):
+               progress, simulations, checkpoint, offset, root_noise, tree_reuse=False):
     board = board_model.board
     if player.path != checkpoint or player.options.visits != simulations:
         raise ValueError("Daoqi collection source mismatch")
+    if tree_reuse != player.options.tree_reuse:
+        raise ValueError("Daoqi tree reuse option drift")
     if root_noise is not True:
         raise ValueError("Daoqi self-play requires root_noise=true")
     options = NoisyCollectionOptions.from_dict(player.options.to_dict())
@@ -77,7 +103,7 @@ def play_games(player, *, board_model, log_dir, referee, run_id, seed, ids, work
     try:
         analysis.start()
         return run_cooperative_selfplay(
-            ids, adapter=DaoqiAdapter(analysis, board, referee, run_id, seed),
+            ids, adapter=DaoqiAdapter(analysis, board, referee, run_id, seed, ids),
             engine_config=SelfPlayEngineConfig(workers=workers, device=device, inference_batch_cap=64,
                 inference_batch_wait_ms=1., inference_request_timeout_s=player.options.timeout_seconds + 10,
                 process_start_method="spawn", lanes_per_worker=1, active_games_per_worker=4),

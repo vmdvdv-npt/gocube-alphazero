@@ -215,3 +215,67 @@ def _run_illegal_external_action():
     }]
     worker.join(timeout=2)
     assert not worker.is_alive()
+
+def test_tree_reuse_collection_contract_and_slot_codec():
+    import torch
+    from gocube_golden.orchestrator_v2.daoqi_collection import write_reuse_trace, decode_reuse_visits
+    raw = {"schema":"gocube-operator-job-v1","run_id":"reuse16",
+           "self_play":{"generate_only":True,"tree_reuse":True,"root_noise":True,
+                        "board_mix":{"16":1},"komi_cycle":[5.5,4.5,3.5],
+                        "external_player":{"engine":"daoqi","installation":"/opt/daoqi",
+                                           "capacity":64,"analysis_workers":64}},
+           "training":{"iterations":None,"games_per_iteration":64,"mcts_simulations":256},
+           "execution":{"workers":16}}
+    job = parse_job(raw)
+    assert parse_job(job) == job
+    opts = DaoqiOptions.from_dict(job["self_play"]["external_player"])
+    assert opts.tree_reuse and opts.executable == Path("/opt/daoqi/build/cuda-reuse/katago")
+    raw["training"]["games_per_iteration"] = 128
+    with pytest.raises(ValueError, match="exclusive slot"):
+        parse_job(raw)
+    dest = torch.zeros(10)
+    write_reuse_trace((7, [0, PASS, 255]), dest)
+    assert dest[:5].tolist() == [7,3,0,-1,255]
+    assert decode_reuse_visits(torch.tensor([1,2]), torch.tensor([23])) == ((1,2),23)
+    arena = _job()
+    arena["arenas"][0]["external_player"]["tree_reuse"] = True
+    with pytest.raises(ValueError, match="collection-only"):
+        parse_job(arena)
+
+
+def test_reuse_request_validates_inherited_budget(tmp_path):
+    import asyncio
+    import json
+    from tools.arena_daoqi import DaoqiAnalysis, DaoqiPlayer
+    async def exercise():
+        class MockProcess:
+            def __init__(self):
+                self.requests = asyncio.Queue()
+                self.stdout = asyncio.StreamReader()
+                self.stdin = self
+                self.returncode = None
+            def write(self, data): self.requests.put_nowait(json.loads(data))
+            async def drain(self): pass
+        options = DaoqiOptions(tmp_path, timeout_seconds=1, tree_reuse=True)
+        client = DaoqiAnalysis(DaoqiPlayer(options,"","",""), tmp_path, targets=True)
+        client.loop.close()
+        client.loop = asyncio.get_running_loop()
+        process = client.process = MockProcess()
+        reader = asyncio.create_task(client._read())
+        for inherited in [17,None,64]:
+            task = asyncio.create_task(client._request("game:4", [0,80,PASS,8], slot=3))
+            query = await process.requests.get()
+            assert query["gocubeReuseSlot"] == 3
+            reply = _response()
+            if inherited is not None:
+                reply["gocubeInheritedRootVisits"] = inherited
+            process.stdout.feed_data((json.dumps(reply)+"\n").encode())
+            if inherited == 17:
+                counts, measured = await task
+                assert sum(counts) == 63 and measured == 17
+            else:
+                with pytest.raises(DaoqiPlayerError, match="inherited"):
+                    await task
+        process.stdout.feed_eof()
+        await reader
+    asyncio.run(exercise())

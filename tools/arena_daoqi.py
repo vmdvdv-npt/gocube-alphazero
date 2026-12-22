@@ -38,11 +38,12 @@ class DaoqiOptions:
     analysis_workers: int = 64
     timeout_seconds: float = DEFAULT_TIMEOUT
     board_size: int = 9
+    tree_reuse: bool = False
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, object]) -> DaoqiOptions:
         allowed = {"engine", "installation", "visits", "precision", "capacity",
-                   "analysis_workers", "timeout_seconds", "board_size"}
+                   "analysis_workers", "timeout_seconds", "board_size", "tree_reuse"}
         if set(raw) - allowed or raw.get("engine") != "daoqi":
             raise ValueError("external_player requires engine=daoqi and supported Daoqi options")
         location = raw.get("installation")
@@ -66,7 +67,10 @@ class DaoqiOptions:
         size = raw.get("board_size", 9)
         if type(size) is not int or size not in (9, 13, 16, 19):
             raise ValueError("Unsupported Daoqi board size")
-        return cls(Path(location).resolve(), visits, precision, capacity, workers, float(timeout), size)
+        reuse = raw.get("tree_reuse", False)
+        if type(reuse) is not bool:
+            raise ValueError("Daoqi tree_reuse must be boolean")
+        return cls(Path(location).resolve(), visits, precision, capacity, workers, float(timeout), size, reuse)
 
     @property
     def weights(self) -> Path:
@@ -74,7 +78,7 @@ class DaoqiOptions:
 
     @property
     def executable(self) -> Path:
-        return self.installation / "build/cuda/katago"
+        return self.installation / ("build/cuda-reuse/katago" if self.tree_reuse else "build/cuda/katago")
 
     @property
     def config(self) -> Path:
@@ -93,6 +97,7 @@ class DaoqiOptions:
 
     def to_dict(self) -> dict[str, object]:
         return {**({"board_size": self.board_size} if self.board_size != 9 else {}),
+                **({"tree_reuse": True} if self.tree_reuse else {}),
                 "engine": "daoqi", "installation": str(self.installation),
                 "visits": self.visits, "precision": self.precision, "capacity": self.capacity,
                 "analysis_workers": self.analysis_workers, "timeout_seconds": self.timeout_seconds}
@@ -139,6 +144,14 @@ class DaoqiPlayer:
         )
         if config_diff:
             raise ValueError("Daoqi Analysis config differs from the pinned source")
+        if options.tree_reuse:
+            build = json.loads((options.executable.parent / "build.json").read_text())
+            patch = Path(__file__).parent / "daoqi/analysis-tree-reuse.patch"
+            if (build.get("upstream") != UPSTREAM
+                    or build.get("patch_sha256") != file_sha256(patch)
+                    or build.get("executable_sha256") != file_sha256(options.executable)
+                    or build.get("original_binary_sha256") != file_sha256(options.installation / "build/cuda/katago")):
+                raise ValueError("Daoqi tree reuse executable does not match reviewed patch and pinned build")
         version = subprocess.check_output(
             [str(options.executable), "version"], env=options.environment(), text=True, timeout=15,
         ).strip()
@@ -298,11 +311,17 @@ class DaoqiAnalysis:
             if not pending.done():
                 pending.set_exception(DaoqiPlayerError(self.failure))
 
-    async def _request(self, request_id: str, actions: Sequence[int | str]) -> tuple[int | str, int]:
+    async def _request(self, request_id: str, actions: Sequence[int | str], slot=None):
         if self.failure is not None:
             raise DaoqiPlayerError(self.failure)
         options = self.player.options
         query = analysis_query(request_id, actions, options.visits, options.board_size, self.komi)
+        if options.tree_reuse:
+            if not self.targets or type(slot) is not int or not 0 <= slot < options.analysis_workers:
+                raise DaoqiPlayerError("Daoqi reuse requires a dedicated collection slot")
+            query["gocubeReuseSlot"] = slot
+        elif slot is not None:
+            raise DaoqiPlayerError("Unexpected Daoqi reuse slot")
         pending = self.loop.create_future()
         self.pending[request_id] = pending
         async def exchange() -> object:
@@ -312,6 +331,14 @@ class DaoqiAnalysis:
 
         try:
             reply = await asyncio.wait_for(exchange(), timeout=options.timeout_seconds)
+            if options.tree_reuse:
+                counts = visit_target(reply, query)
+                inherited = reply.get("gocubeInheritedRootVisits")
+                if type(inherited) is not int or not 0 <= inherited < options.visits:
+                    raise DaoqiPlayerError("Invalid Daoqi inherited root visits; reuse protocol unavailable")
+                if not actions and inherited:
+                    raise DaoqiPlayerError("Daoqi reuse leaked visits into a new game")
+                return counts, inherited
             return visit_target(reply, query) if self.targets else selected_action(reply, query)
         except (asyncio.TimeoutError, OSError) as exc:
             self.pending.pop(request_id, None)
@@ -325,8 +352,8 @@ class DaoqiAnalysis:
         finally:
             self.pending.pop(request_id, None)
 
-    def submit(self, request_id: str, actions: Sequence[int | str]):
-        return asyncio.run_coroutine_threadsafe(self._request(request_id, actions), self.loop)
+    def submit(self, request_id: str, actions: Sequence[int | str], *, slot=None):
+        return asyncio.run_coroutine_threadsafe(self._request(request_id, actions, slot), self.loop)
 
     async def _close(self) -> None:
         if self.process is None:

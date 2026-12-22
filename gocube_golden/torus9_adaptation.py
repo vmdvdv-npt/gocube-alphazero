@@ -356,7 +356,7 @@ def selfplay(model, *, checkpoint, run_id, ids, seed, device='cuda', workers=16,
     return result
 
 
-def game_targets(game, *, board=TORUS9, include_cheap=False) -> dict | None:
+def game_targets(game, *, board=TORUS9, include_cheap=False, actual_search_budget=False) -> dict | None:
     """Reconstruct formal trajectory; never accept inherited replay targets."""
     final = game.validate(board=board)
     if game.technical_termination or not game.formal_result:
@@ -387,7 +387,7 @@ def game_targets(game, *, board=TORUS9, include_cheap=False) -> dict | None:
         phase_moves = [0, 0, 0]
     replay = (core.torus9_state_from_identity(game.start_state, expected_komi=board.komi, board=board)
               if board not in (TORUS9, TORUS9_RULES) else None)
-    if include_cheap:
+    if include_cheap or actual_search_budget:
         fields.update(new_simulations=[], inherited_visits=[])
     for p in game.positions:
         keep = p.training_eligible or (include_cheap and p.search_mode == 'cheap')
@@ -406,9 +406,12 @@ def game_targets(game, *, board=TORUS9, include_cheap=False) -> dict | None:
             context = core.prepare_legal_actions(state)
         if not keep:
             continue
-        if include_cheap:
-            fields['new_simulations'].append(p.search_simulations)
-            fields['inherited_visits'].append(p.inherited_visits)
+        if include_cheap or actual_search_budget:
+            inherited = p.inherited_visits
+            if actual_search_budget and (type(inherited) is not int or not 0 <= inherited < sum(p.root_visits)):
+                raise ValueError("External tree reuse missing or invalid inherited visits")
+            fields['new_simulations'].append(sum(p.root_visits) - inherited if actual_search_budget else p.search_simulations)
+            fields['inherited_visits'].append(inherited)
         fields['observation'].append(build_five_channel_observation(state, board, legal_context=context))
         fields['pi'].append(p.pi)
         fields['z'].append(core.torus9_z_target(game.formal_result, state.side_to_move))

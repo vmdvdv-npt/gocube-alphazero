@@ -1786,7 +1786,7 @@ offline_scratch.required_new_simulations (например 400). Это поло
 Dataset fingerprint меняется, а отчёт содержит фактическое количество
 допущенных позиций. Loss разных фильтров не сравнивать напрямую.
 
-<!-- reviewed-interface-sha256: daa431b6315a86c8a031ff60c2351c7466a38c4f8745f9a5e4b1b38fba42ceea -->
+<!-- reviewed-interface-sha256: baec2cef5ed49056c6efc37d5323fa7e3a5f138a47eefd65d271d1c941fd3a72 -->
 
 ## Архивный режим replay_budget
 
@@ -2126,7 +2126,17 @@ GPU. После серии отдельно проверьте и запусти
 [Сбор Daoqi](../../configs/operator/daoqi-collection-v2.json) использует
 `self_play.external_player` вместо `parent`. Укажите абсолютный путь к проверенной
 CUDA-установке. Число `visits` равно `training.mcts_simulations`, минимум 2.
-Действует фиксированный бюджет без PCR и повторного использования дерева.
+Действует фиксированный бюджет без PCR. По умолчанию Analysis очищает дерево.
+Для opt-in `self_play.tree_reuse: true` сбор использует отдельный session binary,
+собранный `.venv/bin/python tools/daoqi/build-tree-reuse.py /absolute/external/daoqi`.
+Он сохраняет оригинальный бинарник, веса и upstream checkout. Обязательны одна
+форма доски, одно komi за волну (komi_cycle допустим), отдельный Analysis slot на
+каждую игру (games_per_iteration <= analysis_workers). Голова дерева продвигается
+ровно на выбранный ход, проверяются история, доска и коми. Бюджет остаётся
+фиксированным общим числом root visits, включая унаследованные; replay сохраняет
+отдельно новые и унаследованные дочерние визиты. Не использовать в Arena.
+Новый режим запускается в новой lineage с уникальным seed, не меняя старую
+lineage или её артефакты.
 Размеры 9, 13, 16 и 19 задавайте в `board_mix`, коми от 1.5 до 6.5 с шагом 1
 в `komi` либо `komi_mix`. Каждая параллельная группа коми использует собственный
 процесс Analysis. Учитывайте память GPU. SHA весов, бинарника, конфигурация и

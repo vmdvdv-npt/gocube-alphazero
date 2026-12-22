@@ -275,10 +275,14 @@ def _run(plan, source, provenance, output, sink, catalog, commit, heartbeat, bou
         for r in result.records:
             d = dict(id=r.game_id, moves=len(r.final_action_trace), formal=r.formal_result,
                      technical=r.technical_termination, error=r.error, komi=komi, **search)
+            if external and settings.get("tree_reuse"):
+                d.update(reused_root_positions=sum(pos.reused_root is True for pos in r.positions),
+                         inherited_child_visits=sum(pos.inherited_visits or 0 for pos in r.positions))
             diagnostics.append(d)
             if r.technical_termination or not r.formal_result:
                 continue
-            g = game_targets(r, board=board)
+            g = game_targets(r, board=board, **({"actual_search_budget": True}
+                            if external and settings.get("tree_reuse") else {}))
             if not g:
                 continue
             g.update(komi=komi, **search)
@@ -288,6 +292,10 @@ def _run(plan, source, provenance, output, sink, catalog, commit, heartbeat, bou
             rows.append((g, list(r.final_action_trace)))
         detail = dict(batch=batch_id, games=len(rows), positions=sum(len(x[0]["z"]) for x in rows),
                       simulations=budget or (caps.full_simulations if caps else settings["mcts_simulations"]), records=diagnostics)
+        if external and settings.get("tree_reuse"):
+            detail.update(tree_reuse=True, budget_semantics="fixed-total-root-visits",
+                          reused_root_positions=sum(d["reused_root_positions"] for d in diagnostics),
+                          inherited_child_visits=sum(d["inherited_child_visits"] for d in diagnostics))
         print(json.dumps(detail), flush=True)
         if len(result.records) != number or len(rows) < max(1, (number * 3 + 3) // 4):
             raise RuntimeError(f"Quality gate failed for {batch_id}")

@@ -1,0 +1,183 @@
+--- a/cpp/command/analysis.cpp
++++ b/cpp/command/analysis.cpp
+@@ -18,6 +18,8 @@
+ 
+ struct AnalyzeRequest {
+   int64_t internalId;
++  int reuseSlot;
++  int64_t inheritedRootVisits;
+   string id;
+   int turnNumber;
+   int64_t priority;
+@@ -201,7 +203,10 @@
+       delete s;
+   };
+ 
+-  ThreadSafePriorityQueue<std::pair<int64_t,int64_t>, AnalyzeRequest*> toAnalyzeQueue;
++  using ReuseQueue = ThreadSafePriorityQueue<std::pair<int64_t,int64_t>, AnalyzeRequest*>;
++  vector<std::unique_ptr<ReuseQueue>> sessionQueues;
++  for(int i = 0; i<numAnalysisThreads; i++)
++    sessionQueues.emplace_back(new ReuseQueue());
+   int64_t numRequestsSoFar = 0; // Used as tie breaker for requests with same priority
+   int64_t internalIdCounter = 0; // Counter for internalId on requests.
+ 
+@@ -246,6 +251,7 @@
+     ret["id"] = request->id;
+     ret["turnNumber"] = request->turnNumber;
+     ret["isDuringSearch"] = isDuringSearch;
++    ret["gocubeInheritedRootVisits"] = request->inheritedRootVisits;
+ 
+     bool success = search->getAnalysisJson(
+       request->perspective,
+@@ -262,11 +268,13 @@
+   };
+ 
+   auto analysisLoop = [
+-    &logger,&toAnalyzeQueue,&reportAnalysis,&reportNoAnalysis,&logSearchInfo,&nnEval,&openRequestsMutex,&openRequests
++    &logger,&sessionQueues,&reportAnalysis,&reportNoAnalysis,&reportErrorForId,&logSearchInfo,&nnEval,&openRequestsMutex,&openRequests,&preventEncore
+   ](AsyncBot* bot, int threadIdx) {
++    bool initialized = false;
++    int64_t visitCap = 0;
+     while(true) {
+       std::pair<std::pair<int64_t,int64_t>,AnalyzeRequest*> analysisItem;
+-      bool suc = toAnalyzeQueue.waitPop(analysisItem);
++      bool suc = sessionQueues[threadIdx]->waitPop(analysisItem);
+       if(!suc)
+         break;
+       AnalyzeRequest* request = analysisItem.second;
+@@ -277,16 +285,44 @@
+       }
+       //Else, the request is live and we marked it as popped
+       else {
+-        bot->setPosition(request->nextPla,request->board,request->hist);
+-        bot->setAlwaysIncludeOwnerMap(request->includeOwnership || request->includeOwnershipStdev || request->includeMovesOwnership || request->includeMovesOwnershipStdev);
+-        bot->setParams(request->params);
+-        bot->setAvoidMoveUntilByLoc(request->avoidMoveUntilByLocBlack,request->avoidMoveUntilByLocWhite);
++        bool valid = request->reuseSlot == threadIdx;
++        if(!initialized) {
++          valid = valid && request->turnNumber == 0;
++          if(valid) {
++            bot->setPosition(request->nextPla,request->board,request->hist);
++            bot->setParams(request->params);
++            visitCap = request->params.maxVisits;
++            initialized = true;
++          }
++        }
++        else if(valid) {
++          const auto& previous = bot->getRootHist();
++          const auto& moves = request->hist.moveHistory;
++          valid = previous.rules == request->hist.rules && request->turnNumber == (int)moves.size()
++            && moves.size() == previous.moveHistory.size() + 1
++            && request->params.maxVisits == visitCap;
++          for(size_t i = 0; valid && i<previous.moveHistory.size(); i++)
++            valid = moves[i].loc == previous.moveHistory[i].loc && moves[i].pla == previous.moveHistory[i].pla;
++          if(valid)
++            valid = bot->makeMove(moves.back().loc,moves.back().pla,preventEncore)
++              && bot->getRootPla() == request->nextPla
++              && bot->getRootBoard().isEqualForTesting(request->board,true,true);
++        }
++        if(!valid) {
++          bot->clearSearch();
++          reportErrorForId(request->id,"gocubeReuseSlot","nonconsecutive or mismatched session history");
++          std::lock_guard<std::mutex> lock(openRequestsMutex);
++          openRequests.erase(request->internalId);
++          delete request;
++          continue;
++        }
+ 
+         Player pla = request->nextPla;
+         double searchFactor = 1.0;
+ 
+         //Handle termination between the time we pop and the search starts
+         std::function<void()> onSearchBegun = [&request,&bot,&threadIdx]() {
++          request->inheritedRootVisits = bot->getSearch()->getRootVisits();
+           //Try to record that we're handling this request and indicate that the search is started by this thread
+           int expected2 = AnalyzeRequest::STATUS_POPPED;
+           //If it was terminated, then stop our search
+@@ -330,8 +366,10 @@
+         }
+       }
+ 
+-      //Free up bot resources in case it's a while before we do more search
+-      bot->clearSearch();
++      // Each slot belongs to one game for this process lifetime.
++      // Preserve the promoted subtree; interrupted searches are never reused.
++      if(request->status.load(std::memory_order_acquire) == AnalyzeRequest::STATUS_TERMINATED)
++        bot->clearSearch();
+ 
+       //This request is no longer open
+       {
+@@ -400,6 +438,7 @@
+         if(action == "query_version") {
+           input["version"] = Version::getKataGoVersion();
+           input["git_hash"] = Version::getGitRevision();
++          input["gocubeTreeReuseProtocol"] = 1;
+           pushToWrite(new string(input.dump()));
+         }
+         else if(action == "clear_cache") {
+@@ -475,6 +514,18 @@
+         continue;
+       }
+ 
++      // This separately built executable supports fixed, single-game sessions only.
++      static const std::set<string> allowedFields = {"id","moves","initialPlayer","boardXSize","boardYSize","rules","komi","maxVisits","analyzeTurns","gocubeReuseSlot"};
++      bool validFields = true;
++      for(auto it = input.begin(); it != input.end(); ++it)
++        if(allowedFields.find(it.key()) == allowedFields.end()) validFields = false;
++      if(!validFields || !input.contains("gocubeReuseSlot") || !input["gocubeReuseSlot"].is_number_integer()
++         || input["gocubeReuseSlot"].get<int64_t>() < 0 || input["gocubeReuseSlot"].get<int64_t>() >= numAnalysisThreads) {
++        reportErrorForId(rbase.id,"gocubeReuseSlot","invalid session slot or unsupported query field");
++        continue;
++      }
++      rbase.reuseSlot = input["gocubeReuseSlot"].get<int>();
++      rbase.inheritedRootVisits = 0;
+       //Defaults
+       rbase.params = defaultParams;
+       rbase.perspective = defaultPerspective;
+@@ -709,6 +760,10 @@
+         shouldAnalyze[shouldAnalyze.size()-1] = true;
+       }
+ 
++      if(!shouldAnalyze.back() || std::count(shouldAnalyze.begin(),shouldAnalyze.end(),true) != 1) {
++        reportErrorForId(rbase.id,"analyzeTurns","session requires exactly the final turn");
++        continue;
++      }
+       std::map<int,int64_t> priorities;
+       if(input.find("priorities") != input.end()) {
+         vector<int64_t> prioritiesVec;
+@@ -1008,6 +1063,8 @@
+           AnalyzeRequest* newRequest = new AnalyzeRequest();
+           newRequest->internalId = internalIdCounter++;
+           newRequest->id = rbase.id;
++          newRequest->reuseSlot = rbase.reuseSlot;
++          newRequest->inheritedRootVisits = 0;
+           newRequest->turnNumber = turnNumber;
+           newRequest->board = board;
+           newRequest->hist = hist;
+@@ -1067,7 +1124,7 @@
+       for(int i = 0; i<newRequests.size(); i++) {
+         //Compare first by user-provided priority, and next breaks ties by preferring earlier requests.
+         std::pair<int64_t,int64_t> priorityKey = std::make_pair(newRequests[i]->priority, -numRequestsSoFar);
+-        bool suc = toAnalyzeQueue.forcePush( std::make_pair(priorityKey, newRequests[i]) );
++        bool suc = sessionQueues[newRequests[i]->reuseSlot]->forcePush( std::make_pair(priorityKey, newRequests[i]) );
+         assert(suc);
+         (void)suc;
+         numRequestsSoFar++;
+@@ -1085,7 +1142,7 @@
+     //Making this readOnly will halt futher output that isn't already queued and signal the write loop thread to terminate.
+     toWriteQueue.setReadOnly();
+     //Making this readOnly should signal the analysis loop threads to terminate once they have nothing left.
+-    toAnalyzeQueue.setReadOnly();
++    for(auto& queue : sessionQueues) queue->setReadOnly();
+     //Interrupt any searches going on to help the analysis threads realize to terminate faster.
+     for(int i = 0; i<bots.size(); i++)
+       bots[i]->stopWithoutWait();
+@@ -1097,7 +1154,7 @@
+   }
+   else {
+     //Making this readOnly should signal the analysis loop threads to terminate once they have nothing left.
+-    toAnalyzeQueue.setReadOnly();
++    for(auto& queue : sessionQueues) queue->setReadOnly();
+     //Wait patiently for everything to finish
+     for(int i = 0; i<threads.size(); i++)
+       threads[i].join();
