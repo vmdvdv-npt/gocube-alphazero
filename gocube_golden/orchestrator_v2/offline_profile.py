@@ -1,0 +1,118 @@
+"""Bounded, non-publishing diagnostics on a completed uniform offline split."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import random
+import time
+
+import torch
+
+from tools.training_efficiency_monitor import gpu_sample, process_sample
+from ..process_supervision import read_json, atomic_write_json
+from ..provenance import file_sha256
+from ..torus9_five_channel_training import TrainingHeartbeat
+from ..training_profile import Collector, span
+from .board_mix import BoardMix
+from .replay_sources import prepare_offline, quotas
+from .scratch_metrics import record_step
+from .scratch_training import ScratchTrainer, Checkpoints, step_rate
+
+
+def profile(payload, resolver, *, check):
+    root = Path(payload["run"]).resolve()
+    out = Path(payload["output"]).resolve()
+    runs = Path(resolver.runs_root).resolve()
+    if (root.parent not in (runs / "torus9/active", runs / "torus9/archive")
+            or out.exists() or out == runs or runs in out.parents):
+        raise ValueError("Expected a registered run and a fresh output outside runs")
+    if read_json(root / "runtime/state.json")["state"] != "COMPLETED":
+        raise ValueError("Expected a completed run")
+    request = root / "runtime/requests/scratch-0.json"
+    plan = read_json(request)["plan"]
+    cfg = plan["offline_scratch"]
+    if (plan["lineage_id"] != root.name or plan.get("continuation")
+            or cfg["sampling"] != "uniform" or "linear_knots" not in cfg["schedule"]
+            or "max_passes" in cfg or not plan.get("replay_sources")
+            or cfg["max_steps"] < 112):
+        raise ValueError("Expected uniform fixed-step offline fine-tuning with linear schedule")
+    initial = resolver.checkpoint(plan["initial"]).path
+    identity = {"request": file_sha256(request), "parent": plan["initial"]["sha256"]}
+    if check:
+        return identity
+    out.mkdir(parents=True)
+    (out / "runtime").mkdir()
+    (out / "checkpoints").mkdir()
+    atomic_write_json(out / "manifest.json", {"checkpoint_hashes": {}})
+    heartbeat = TrainingHeartbeat(out / "runtime/heartbeat.json", 0)
+    heartbeat.start()
+    try:
+        start = time.perf_counter()
+        panels, dataset = prepare_offline(plan, resolver, out, heartbeat.mark)
+        if dataset != {k: v for k, v in read_json(root / "dataset.json").items() if k != "sources"}:
+            raise ValueError("Offline split drift")
+        report = dict(identity, prepare_s=time.perf_counter()-start)
+        atomic_write_json(out / "report.json", report)
+        measure(plan, initial, panels, out, heartbeat, report)
+        return report
+    finally:
+        heartbeat.close()
+
+
+def measure(plan, initial, panels, out, heartbeat, report):
+    cfg = plan["offline_scratch"]
+    random.seed(cfg["training_seed"])
+    torch.manual_seed(cfg["training_seed"])
+    trainer = ScratchTrainer(cfg, "cuda", initial=initial)
+    budget = cfg["max_steps"]
+    batches = BoardMix({}, quotas(plan["replay_sources"], budget)).schedule()
+    progress = {}
+    trajectory = []
+    samples = []
+
+    def update():
+        step = trainer.update + 1
+        lr = step_rate(cfg["schedule"], step, budget, 0)
+        trainer.learning_rate = lr
+        for group in trainer.optimizer.param_groups:
+            group["lr"] = lr
+        begin = time.perf_counter()
+        start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+        start.record()
+        with span("replay"):
+            source = next(batches)
+            board, window, _, _ = panels[source]
+            games = window.for_update(trainer.seed, step)
+        metrics = trainer.step(games, board=board)
+        end.record()
+        end.synchronize()
+        record_step(progress, metrics, time.perf_counter()-begin, torch.cuda.max_memory_allocated())
+        heartbeat.mark("training", step, budget)
+        trajectory.append((source, metrics))
+
+    for _ in range(10):
+        update()
+    torch.cuda.reset_peak_memory_stats()
+    collector = Collector(cuda=True, capture_positions=True)
+    start = time.perf_counter()
+    cpu = time.process_time()
+    with collector.activate():
+        for i in range(100):
+            update()
+            if i % 10 == 0:
+                samples.append([process_sample(os.getpid()), gpu_sample("nvidia-smi")])
+    report.update(seconds=time.perf_counter()-start, cpu_s=time.process_time()-cpu,
+                  peak=torch.cuda.max_memory_allocated(), samples=samples, spans=collector.finish(),
+                  trajectory=trajectory, positions=hashlib.sha256(json.dumps(collector.positions).encode()).hexdigest())
+    atomic_write_json(out / "report.json", report)
+    start = time.perf_counter()
+    report["scores"] = {name: trainer.score_split(val, "validation", heartbeat.mark, board=board)
+                        for name, (board, _, val, _) in panels.items()}
+    report["validation_s"] = time.perf_counter()-start
+    store = Checkpoints(out, cfg, {"diagnostic": True})
+    store.last = plan["initial"]
+    start = time.perf_counter()
+    store.save(trainer, progress)
+    report["save_s"] = time.perf_counter()-start
+    report["checkpoint"] = store.last
+    atomic_write_json(out / "report.json", report)

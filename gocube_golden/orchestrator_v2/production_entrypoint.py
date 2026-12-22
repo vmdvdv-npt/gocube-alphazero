@@ -1164,7 +1164,7 @@ def main(argv: list[str] | None = None) -> int:
     job.add_argument("--runs-root", type=Path, default=RUNS_ROOT)
     operations = job.add_mutually_exclusive_group()
     for name in ("guide", "pause", "resume", "status", "stop", "stop-after-arena", "rollover",
-                 "pause-audit", "dataset-audit", "synthetic-benchmark", "experiment-summary",
+                 "pause-audit", "offline-profile", "dataset-audit", "synthetic-benchmark", "experiment-summary",
                  "register-diagnostic-checkpoint", "adaptation-status", "notifications-drain", "telegram-test",
                  "export-stopped-replay"):
         operations.add_argument("--" + name, dest="kind", action="store_const", const=name)
@@ -1187,7 +1187,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "job":
         if (args.config is None) != (args.kind in {"guide", "telegram-test"}):
             parser.error("expected one input except for --guide and --telegram-test")
-        if args.check and args.kind not in {"job", "rollover", "experiment-summary", "register-diagnostic-checkpoint", "export-stopped-replay"}:
+        if args.check and args.kind not in {"job", "offline-profile", "rollover", "experiment-summary", "register-diagnostic-checkpoint", "export-stopped-replay"}:
             parser.error("--check is unsupported for this operation")
         if args.recover_runtime and args.kind != "job":
             parser.error("--recover-runtime requires a job launch")
@@ -1243,6 +1243,10 @@ def _dispatch(args):
         if not args.check:
             _require_committed_job_code()
         result = export_stopped_replay(payload, runs_root=args.runs_root, validated=validated, check_only=args.check)
+    elif args.kind == "offline-profile":
+        from .offline_profile import profile
+        with _authority(mode="performance-tuning", topology="torus9", run_id=args.kind):
+            result = profile(payload, ArtifactResolver(args.runs_root), check=args.check)
     elif args.kind == "dataset-audit":
         from .scratch_audit import audit_dataset
         result = audit_dataset(payload, ArtifactResolver(args.runs_root))

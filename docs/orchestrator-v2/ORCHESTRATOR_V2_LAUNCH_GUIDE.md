@@ -1699,7 +1699,11 @@ Policy Surprise weight. This provenance does not change either sampler or Adam.
 маркера ломают contract test и блокируют новый запуск. Старые job продолжают
 исполняться на своём прежнем commit; новую инструкцию читайте вместе с этим pin.
 
-<!-- reviewed-interface-sha256: 21f56561ff977975703aa940f5be8d7201b2cdcfa824c88511cd9f341572fd54 -->
+## Короткое профилирование offline
+
+Для завершённого Torus9 uniform fine-tuning с replay_sources и linear_knots задайте JSON с полями `run` (каталог завершённой линии) и `output` (новый каталог вне runs). Выполните `job FILE --offline-profile --runs-root ROOT --check`, затем ту же команду без `--check`. Проверка разрешает родителя. Диагностика проверяет SHA replay и split, выполняет 10 шагов прогрева, 100 измерений, полную validation и сохранение локального диагностического состояния. Не регистрирует job и не публикует результат в runs.
+
+<!-- reviewed-interface-sha256: d8c34a63457e86b0788ba461089c1d22a22a659aa321f9a9cc580533e0f3ff02 -->
 
 ## Архивный режим replay_budget
 
