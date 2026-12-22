@@ -48,7 +48,11 @@ class ValidationTransfer:
             shape = (self.size, *first.shape[1:])
             buf = buffers.get(key)
             if buf is None or buf.shape != shape or buf.dtype != first.dtype:
-                buf = torch.empty(shape, dtype=first.dtype, pin_memory=True)
+                try:
+                    buf = torch.empty(shape, dtype=first.dtype, pin_memory=True)
+                except torch.cuda.OutOfMemoryError:
+                    # Pageable memory remains correct on the same stream.
+                    buf = torch.empty(shape, dtype=first.dtype)
                 buffers[key] = buf
             fields[key] = torch.cat(parts, out=buf[:count])
         result = {k: v.to(self.device, non_blocking=True) for k, v in fields.items()}

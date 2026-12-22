@@ -70,7 +70,7 @@ def profile(payload, resolver, *, check):
     if set(payload) - {"mode", "run", "output"}:
         raise ValueError("Unknown offline profile parameter")
     mode = payload.get("mode", "auto")
-    if mode not in ("auto", "baseline", "packed", "history", "graphs"):
+    if mode not in ("auto", "baseline", "packed", "history", "graphs", "paired"):
         raise ValueError("Unknown diagnostic mode")
     root = Path(payload["run"]).resolve()
     out = Path(payload["output"]).resolve()
@@ -86,7 +86,7 @@ def profile(payload, resolver, *, check):
     if (plan["lineage_id"] != root.name or plan.get("continuation") or "initial" not in plan
             or cfg["sampling"] != "uniform" or "linear_knots" not in cfg["schedule"]
             or "max_passes" in cfg or not plan.get("replay_sources")
-            or cfg.get("parameter_mode") != "full_finetune" or cfg["max_steps"] < (132 if mode == "graphs" else 112)):
+            or cfg.get("parameter_mode") != "full_finetune" or cfg["max_steps"] < (132 if mode in ("graphs", "paired") else 112)):
         raise ValueError("Expected uniform fixed-step offline fine-tuning with linear schedule")
     manifest = read_json(root / "manifest.json")
     if (manifest["parent_checkpoint"] != plan["initial"]
@@ -95,7 +95,7 @@ def profile(payload, resolver, *, check):
     initial = resolver.checkpoint(plan["initial"]).path
     identity = {"request": file_sha256(request), "parent": plan["initial"]["sha256"]}
     if mode == "history":
-        from .offline_comparison import history, reference_source
+        from .offline_comparison import reference_source
         reference_source()
     if check:
         return identity
@@ -113,10 +113,8 @@ def profile(payload, resolver, *, check):
         report = dict(identity, mode=mode, prepare_s=time.perf_counter() - start,
                       split=dataset["split_fingerprint"], dataset=dataset["dataset_fingerprint"])
         atomic_write_json(out / "report.json", report)
-        if mode == "graphs":
-            from .offline_comparison import graphs as operation
-        else:
-            operation = history if mode == "history" else measure
+        from .offline_comparison import graphs, history, paired
+        operation = {"history": history, "graphs": graphs, "paired": paired}.get(mode, measure)
         operation(plan, initial, panels, out, heartbeat, report)
         reader = next(iter(panels.values()))[1].games.reader
         report["mapped_shards"] = len(reader.store.mapped)

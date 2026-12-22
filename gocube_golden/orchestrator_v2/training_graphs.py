@@ -8,10 +8,11 @@ from ..torus9_m137_5ch import MultiValueGraphNet
 
 def _matches(expected, actual, params):
     """One-time parity gate. Leave .grad untouched for the actual update."""
-    if any(a.keys() != b.keys() for a, b in zip(expected, actual)):
+    if any(tuple(a) != tuple(b) for a, b in zip(expected, actual)):
         return False
     for left, right in zip(expected, actual):
-        if not torch.equal(torch.stack(list(left.values())), torch.stack(list(right.values()))):
+        if not torch.equal(torch.stack(list(left.values())).view(torch.uint8),
+                           torch.stack(list(right.values())).view(torch.uint8)):
             return False
     if not params:
         return True
@@ -36,16 +37,24 @@ class TrainingGraphs:
         if (type(model) is not MultiValueGraphNet or model.training == validation
                 or torch.is_grad_enabled() == validation or torch.is_autocast_enabled()
                 or not all(t.is_cuda and t.is_contiguous() and not t.requires_grad for t in args)
+                or args[0].device.index != torch.cuda.current_device()
                 or not all(p.requires_grad and p.dtype == torch.float32 for p in params)):
             return eager(batch, model=model, evaluation_metrics=validation)
+        # Adam changes values in-place. Parameter versions change on every
+        # update, while replacing or moving storage must invalidate capture.
         signature = (model.board, tuple(batch), tuple((x.shape, x.dtype, x.device) for x in args),
-                     tuple((id(t), t.data_ptr()) for t in (*params, *model.buffers())),
+                     tuple((id(t), t.data_ptr(), t.shape, t.stride(), t.dtype, t.device)
+                           for t in (*params, *model.buffers())),
+                     torch.cuda.current_stream().cuda_stream, torch.backends.cuda.matmul.allow_tf32,
                      torch.get_float32_matmul_precision(), torch.are_deterministic_algorithms_enabled())
         entry = (model, validation)
         if entry not in self.entries:
             if len(self.entries) >= 12 or torch.cuda.mem_get_info(args[0].device)[0] < 1 << 30:
                 self.skips += 1
                 return eager(batch, model=model, evaluation_metrics=validation)
+            expected = eager(batch, model=model, evaluation_metrics=validation)
+            if not validation and not torch.isfinite(sum(expected[0].values())):
+                return expected
             names = tuple(batch)
 
             def objective(*inputs):
@@ -61,17 +70,15 @@ class TrainingGraphs:
                 else:
                     sample = tuple(x.clone() for x in args) + params
                     graph = torch.cuda.make_graphed_callables(objective, sample, num_warmup_iters=2)
+                if not _matches(expected, graph(*args, *params), () if validation else params):
+                    logging.getLogger(__name__).warning("Graph parity failed, using eager")
+                    graph = None
             except RuntimeError as exc:
                 if not isinstance(exc, torch.cuda.OutOfMemoryError) and not any(
                         text in str(exc).lower() for text in ("stream is capturing", "cudaerrorstreamcaptureunsupported")):
                     raise
                 torch.cuda.synchronize(args[0].device)
                 logging.getLogger(__name__).warning("Capture unavailable, using eager: %s", exc)
-                graph = None
-            if graph is not None and not _matches(
-                    eager(batch, model=model, evaluation_metrics=validation),
-                    graph(*args, *params), () if validation else params):
-                logging.getLogger(__name__).warning("Graph parity failed, using eager")
                 graph = None
             self.entries[entry] = (signature, graph)
         key, graph = self.entries[entry]

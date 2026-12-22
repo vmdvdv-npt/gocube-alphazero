@@ -84,6 +84,17 @@ class ScratchTrainer(OrdinaryTrainer):
     training_graphs = None
     slice_validation = False
 
+    def enable_fast_paths(self, cfg, remaining):
+        if not next(self.model.parameters()).is_cuda:
+            return
+        self.slice_validation = self.batch_size >= 64
+        # Full-size V5 only. Multiple forward passes in a balanced-komi step
+        # could overwrite saved activations before the single backward.
+        if (self.finetune and cfg.get("sampling") == "uniform" and remaining >= 3000
+                and self.batch_size == 128 and not torch.is_anomaly_enabled()):
+            from .training_graphs import TrainingGraphs
+            self.training_graphs = TrainingGraphs()
+
     def losses(self, batch, *, evaluation_metrics=False, model=None):
         if self.training_graphs is not None and model is not None and len(batch["score"]) == self.batch_size:
             return self.training_graphs.losses(model, batch, super().losses, validation=evaluation_metrics)
@@ -130,7 +141,8 @@ class ScratchTrainer(OrdinaryTrainer):
         sums = {}
         from .validation_batches import batches, ValidationTransfer
         device = next(self.model.parameters()).device
-        transfer = ValidationTransfer(device, size) if self.slice_validation and device.type == "cuda" else None
+        transfer = (ValidationTransfer(device, min(size, window.positions))
+                    if self.slice_validation and device.type == "cuda" else None)
         done = 0
         for pieces, count in batches(window, size):
             if thermal is not None:
@@ -430,7 +442,9 @@ def _train(plan, resolver, root, *, device, mark, control, sink, completed_arena
         if store.last != plan.get("reference") and store.last["checkpoint_id"] != checkpoint_label(trainer.update, store.previous_step):
             raise ValueError("scratch cursor step mismatch")
         del raw
+        trainer.enable_fast_paths(cfg, budget - trainer.update)
     else:
+        trainer.enable_fast_paths(cfg, budget)
         progress = {"scheduler": {"stage": 0, "start": schedule.get("warmup", 0), "baseline": None, "stale": 0},
                     "validation": [], "best": None, "gpu_seconds": 0., "finished": None}
         if initial:
