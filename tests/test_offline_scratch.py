@@ -727,6 +727,57 @@ def test_offline_sources_resume_and_stream(tmp_path, monkeypatch):
         operator_job.parse_job(raw)
 
 
+def test_offline_new_simulations_selection_preserves_game_split(tmp_path):
+    from gocube_golden.orchestrator_v2.replay_sources import prepare_offline
+    from gocube_golden.orchestrator_v2.validation_batches import batches
+    torch.set_num_threads(1)
+    raw = mixed_fixture(tmp_path)
+    resolver = ArtifactResolver(tmp_path)
+    sink = RecordingEventSink()
+    for source in raw["replay_sources"]["datasets"]:
+        owner = tmp_path / source["topology"] / "archive" / source["lineage_id"]
+        for shard in source["shards"]:
+            path = owner / shard["path"]
+            contents = torch.load(path, weights_only=True)
+            game = contents["games"][0]
+            for key, value in list(game.items()):
+                if isinstance(value, torch.Tensor):
+                    game[key] = torch.cat([value, value], dim=0)
+            game["visits"] *= 6
+            game["new_simulations"] = torch.tensor([64, 400])
+            game["inherited_visits"] = game["visits"].sum(1) - game["new_simulations"]
+            save_torch(path, contents)
+            shard["sha256"] = file_sha256(path)
+    original, _ = cpu(compiled(raw, resolver), resolver, sink)
+    raw["run_id"] = "filtered"
+    cfg = raw["offline_scratch"]
+    cfg.update(initial_checkpoint="smoke/S4", parameter_mode="full_finetune", required_new_simulations=400)
+    unfiltered = compiled({**raw, "run_id": "all", "offline_scratch": {
+        k: v for k, v in cfg.items() if k != "required_new_simulations"}}, resolver)
+    panels_all, stats_all = prepare_offline(unfiltered, resolver, None, None)
+    plan = compiled(raw, resolver)
+    panels, stats = prepare_offline(plan, resolver, None, None)
+    assert stats["positions"] * 2 == stats_all["positions"]
+    assert stats["games"] == stats_all["games"]
+    assert stats["dataset_fingerprint"] != stats_all["dataset_fingerprint"]
+    for panel in panels:
+        for w, all_w in zip(panels[panel][1:], panels_all[panel][1:]):
+            assert [game["game_id"] for game in w] == [game["game_id"] for game in all_w]
+            assert all(game["visits"][0].sum() > 400 for game in w)
+            for _ in range(20):
+                sampled = w.for_update(123, _ + 1)
+                assert all(sampled[index]["new_simulations"][i] == 400
+                           for index in range(len(sampled)) for i in range(len(sampled[index]["score"]))
+                           if (sampled.cumulative[index] - len(sampled[index]["score"]) + i) in sampled.eligible)
+            assert sum(n for _, n in batches(w, 2)) == w.positions
+            assert all(game["new_simulations"][i] == 400
+                       for pieces, _ in batches(w, 2) for game, a, b in pieces for i in range(a, b))
+    root, result = cpu(plan, resolver, sink)
+    assert result["state"] == "COMPLETED"
+    assert not list((root / "replay").glob("*.pt"))
+    assert result["dataset"]["positions"] == stats["positions"]
+
+
 def test_offline_komi_only_from_trained_v5(tmp_path):
     torch.set_num_threads(1)
     raw = mixed_fixture(tmp_path)
