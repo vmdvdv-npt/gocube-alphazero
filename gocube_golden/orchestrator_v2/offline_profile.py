@@ -70,7 +70,7 @@ def profile(payload, resolver, *, check):
     if set(payload) - {"mode", "run", "output"}:
         raise ValueError("Unknown offline profile parameter")
     mode = payload.get("mode", "auto")
-    if mode not in ("auto", "baseline", "packed", "history"):
+    if mode not in ("auto", "baseline", "packed", "history", "graphs"):
         raise ValueError("Unknown diagnostic mode")
     root = Path(payload["run"]).resolve()
     out = Path(payload["output"]).resolve()
@@ -113,7 +113,10 @@ def profile(payload, resolver, *, check):
         report = dict(identity, mode=mode, prepare_s=time.perf_counter() - start,
                       split=dataset["split_fingerprint"], dataset=dataset["dataset_fingerprint"])
         atomic_write_json(out / "report.json", report)
-        operation = history if mode == "history" else measure
+        if mode == "graphs":
+            from .offline_comparison import graphs as operation
+        else:
+            operation = history if mode == "history" else measure
         operation(plan, initial, panels, out, heartbeat, report)
         reader = next(iter(panels.values()))[1].games.reader
         report["mapped_shards"] = len(reader.store.mapped)

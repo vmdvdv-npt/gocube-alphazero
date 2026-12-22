@@ -1724,13 +1724,17 @@ Policy Surprise weight. This provenance does not change either sampler or Adam.
 `01b7e4a`. Обе версии используют seed и Adam родителя. В этом режиме нет
 validation, сохранения checkpoint или CUDA trace.
 
+Режим `graphs` сравнивает два прохода fine-tuning по 10 + 100 шагов
+без профилировщика. Во втором проходе используются CUDA Graph для
+forward и backward. Adam и проверки выполняются как обычно.
+
 После измерений ещё два шага записываются в отдельный CUDA trace.
 В обычном offline с `replay_sources` повторно используются ссылки на mmap
 для 256 файлов максимум. Бюджет ограничен четвертью свободной RAM и 8 ГиБ
 файлов. Остальные читаются потоком. SHA и состав split проверяются как
 прежде. Размер production validation остаётся равен training batch size.
 
-<!-- reviewed-interface-sha256: 8cf7cd96d1bf93e848132c26728fa082b10c82b74316a239177585217dd14143 -->
+<!-- reviewed-interface-sha256: 6ad5f5ddf1b99e6e9525fd4ec77da7630a651b328f69dac6fdf4ca91ce3cb1cb -->
 
 ## Архивный режим replay_budget
 

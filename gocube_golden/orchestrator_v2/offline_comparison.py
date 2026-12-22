@@ -86,3 +86,26 @@ def history(plan, initial, panels, out, heartbeat, report):
         atomic_write_json(out / "report.json", report)
         del trainer
     check_pair(report["passes"])
+
+
+def graphs(plan, initial, panels, out, heartbeat, report):
+    from .scratch_training import ScratchTrainer
+    from .training_graphs import TrainingGraphs
+    cfg = plan["offline_scratch"]
+    report["passes"] = []
+    for capture in (False, True):
+        random.seed(cfg["training_seed"])
+        torch.manual_seed(cfg["training_seed"])
+        trainer = ScratchTrainer(cfg, "cuda", initial=initial)
+        if capture:
+            trainer.training_graphs = TrainingGraphs()
+        start = time.perf_counter()
+        row = timed_steps(trainer, plan, panels, heartbeat)
+        row["total_s"] = time.perf_counter() - start
+        if capture:
+            cache = trainer.training_graphs
+            row.update(graphs=len(cache.entries), replays=cache.replays, skips=cache.skips)
+        report["passes"].append(row)
+        atomic_write_json(out / "report.json", report)
+        del trainer
+    check_pair(report["passes"])

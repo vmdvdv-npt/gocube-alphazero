@@ -81,6 +81,12 @@ class ScratchTrainer(OrdinaryTrainer):
 
     # Diagnostic transport is deliberately opt-in and never serialized.
     diagnostic_transfer = None
+    training_graphs = None
+
+    def losses(self, batch, *, evaluation_metrics=False, model=None):
+        if self.training_graphs is not None and model is not None and not evaluation_metrics:
+            return self.training_graphs.losses(model, batch, super().losses)
+        return super().losses(batch, evaluation_metrics=evaluation_metrics, model=model)
 
     def _stack_rows(self, indices):
         if self.diagnostic_transfer is not None:
@@ -88,6 +94,7 @@ class ScratchTrainer(OrdinaryTrainer):
         return super()._stack_rows(indices)
 
     def restore(self, raw, identity):
+        self.training_graphs = None
         meta = raw["metadata"]
         if (meta.get("offline_parameter_mode", "full") != self.parameter_mode
                 or identity != meta["identity"] or self.model.architecture_config != meta["architecture_config"]
