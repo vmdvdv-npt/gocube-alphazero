@@ -96,7 +96,7 @@ def normalize(raw):
         "continue_sha256", "architecture_id", "blocks", "hidden", "initialization_seed", "initial_checkpoint", "training_seed",
         "dataset", "split", "batch_size", "adam", "schedule", "sampling", "gradient_clip",
         "max_steps", "max_passes", "validate_every", "save_every", "arena", "parameter_mode",
-        "gpu_temperature_limit_c",
+        "gpu_temperature_limit_c", "exclude_empty_board_pass_pass",
     }, "offline_scratch")
     if cfg.get("architecture_id", SCRATCH_ARCHITECTURE_ID) not in SCRATCH_ARCHITECTURE_IDS:
         raise ValueError("Unsupported offline_scratch.architecture_id")
@@ -112,6 +112,9 @@ def normalize(raw):
         raise ValueError("offline parameter_mode requires komi_only or full_finetune with V5, initial_checkpoint and replay_sources")
     if "initial_checkpoint" in cfg:
         _selector(cfg["initial_checkpoint"], "initial_checkpoint")
+    if "exclude_empty_board_pass_pass" in cfg and (
+            type(cfg["exclude_empty_board_pass_pass"]) is not bool or "replay_sources" not in raw):
+        raise ValueError("exclude_empty_board_pass_pass requires a boolean and offline replay_sources")
     if cfg.setdefault("sampling", "uniform") not in ("uniform", "balanced_komi"):
         raise ValueError("scratch sampling requires uniform or balanced_komi")
     if cfg["sampling"] == "balanced_komi" and cfg.get("parameter_mode") not in ("komi_only", "full_finetune"):
