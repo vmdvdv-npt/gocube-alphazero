@@ -79,6 +79,14 @@ class ScratchTrainer(OrdinaryTrainer):
                                        "exp_avg_sq": torch.zeros_like(p)}
         self.validate_clocks()
 
+    # Diagnostic transport is deliberately opt-in and never serialized.
+    diagnostic_transfer = None
+
+    def _stack_rows(self, indices):
+        if self.diagnostic_transfer is not None:
+            return self.diagnostic_transfer(indices, next(self.model.parameters()).device)
+        return super()._stack_rows(indices)
+
     def restore(self, raw, identity):
         meta = raw["metadata"]
         if (meta.get("offline_parameter_mode", "full") != self.parameter_mode
@@ -121,8 +129,7 @@ class ScratchTrainer(OrdinaryTrainer):
                     continue
                 if thermal is not None:
                     thermal.check()
-                batch = {k: torch.stack([g[k][i] for g, i in pending]).to(next(self.model.parameters()).device)
-                         for k in ("observation", "pi", "z", "ownership", "score")}
+                batch = self._stack_rows(pending)
                 losses, metrics = self.losses(batch, evaluation_metrics=True, model=model)
                 values = {**losses, **metrics}
                 for k, value in values.items():

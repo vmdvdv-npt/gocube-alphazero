@@ -20,9 +20,55 @@ from .scratch_metrics import record_step
 from .scratch_training import ScratchTrainer, Checkpoints, step_rate
 
 
+class PackedTransfer:
+    """Experimental single async H2D. An event protects each pinned slot.
+
+    Allocate a fresh device result per call because komi views can keep
+    multiple batches alive until backward. Each field is byte-aligned for
+    its original dtype, including int64 ownership and short final batches.
+    """
+    def __init__(self):
+        self.slots = [None, None]
+        self.cursor = 0
+
+    def __call__(self, indices, device):
+        with span("stack.packed"):
+            fields = {}
+            total = 0
+            for key in ("observation", "pi", "z", "ownership", "score"):
+                rows = [game[key][row] for game, row in indices]
+                first = rows[0]
+                if any(t.dtype != first.dtype or t.shape != first.shape for t in rows):
+                    raise ValueError("Nonuniform packed replay tensors")
+                nbytes = first.numel() * first.element_size() * len(rows)
+                total = (total + 15) // 16 * 16
+                fields[key] = (total, nbytes, rows)
+                total += nbytes
+
+            slot = self.slots[self.cursor]
+            if slot is not None:
+                slot[1].synchronize()
+            if slot is None or slot[0].numel() < total:
+                slot = (torch.empty(total, dtype=torch.uint8, pin_memory=True), torch.cuda.Event())
+            host, ready = slot
+
+            def views(storage):
+                return {key: storage[offset:offset+n].view(rows[0].dtype).view(len(rows), *rows[0].shape)
+                        for key, (offset, n, rows) in fields.items()}
+
+            for key, target in views(host).items():
+                torch.stack(fields[key][2], out=target)
+        with span("h2d.packed"):
+            result = host[:total].to(device, non_blocking=True)
+            ready.record(torch.cuda.current_stream(device))
+            self.slots[self.cursor] = slot
+            self.cursor ^= 1
+            return views(result)
+
+
 def profile(payload, resolver, *, check):
     mode = payload.get("mode", "auto")
-    if mode not in ("auto", "baseline"):
+    if mode not in ("auto", "baseline", "packed"):
         raise ValueError("Unknown diagnostic mode")
     root = Path(payload["run"]).resolve()
     out = Path(payload["output"]).resolve()
@@ -40,6 +86,10 @@ def profile(payload, resolver, *, check):
             or "max_passes" in cfg or not plan.get("replay_sources")
             or cfg["max_steps"] < 112):
         raise ValueError("Expected uniform fixed-step offline fine-tuning with linear schedule")
+    manifest = read_json(root / "manifest.json")
+    if (manifest["parent_checkpoint"] != plan["initial"]
+            or read_json(root / "metadata/scratch-config.json")["training"] != cfg):
+        raise ValueError("Offline request differs from registered training")
     initial = resolver.checkpoint(plan["initial"]).path
     identity = {"request": file_sha256(request), "parent": plan["initial"]["sha256"]}
     if check:
@@ -68,6 +118,8 @@ def measure(plan, initial, panels, out, heartbeat, report):
     random.seed(cfg["training_seed"])
     torch.manual_seed(cfg["training_seed"])
     trainer = ScratchTrainer(cfg, "cuda", initial=initial)
+    if report["mode"] == "packed":
+        trainer.diagnostic_transfer = PackedTransfer()
     budget = cfg["max_steps"]
     batches = BoardMix({}, quotas(plan["replay_sources"], budget)).schedule()
     progress = {}

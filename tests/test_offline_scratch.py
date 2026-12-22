@@ -986,3 +986,78 @@ def test_offline_thermal_pause_round_trips_through_operator_resume(fixture):
         assert control.authorize_resume() is None
         assert runner.run()["state"] == "COMPLETED"
         assert read_json(paths.state)["active_generation"] == 4
+
+
+def test_mapped_replay_bound_and_stamp(tmp_path):
+    from gocube_golden.orchestrator_v2.replay_sources import ShardReader
+
+    paths = [tmp_path / f"{i}.pt" for i in range(3)]
+    for path in paths:
+        save_torch(path, {"games": [torch.arange(5)]})
+    pins = [(path, file_sha256(path)) for path in paths]
+    reader = ShardReader(mapped_bytes=paths[0].stat().st_size)
+    original = reader.open(*pins[0])
+    for pin in pins[1:]:
+        reader.open(*pin)
+    assert len(reader.mapped) == 1 and reader.remaining == 0
+    assert reader.open(*pins[0]) is original
+    for pin in pins[1:]:
+        reader.open(*pin)
+    # Replace the fixture inode to exercise SHA on a cold outer-cache miss.
+    paths[0].unlink()
+    save_torch(paths[0], {"games": [torch.arange(6)]})
+    with pytest.raises(ValueError, match="SHA mismatch"):
+        reader.open(*pins[0])
+
+
+def test_offline_mapped_resume_matches_streamed_training(tmp_path):
+    from gocube_golden.b64_perf_audit import exact_equal
+    from gocube_golden.orchestrator_v2.replay_sources import prepare_offline, quotas
+    from gocube_golden.orchestrator_v2.board_mix import BoardMix
+    from gocube_golden.orchestrator_v2.scratch_training import ScratchTrainer
+    from gocube_golden.training_profile import Collector
+
+    torch.set_num_threads(1)
+    resolver = ArtifactResolver(tmp_path)
+    plan = compiled(mixed_fixture(tmp_path), resolver)
+    cfg = plan["offline_scratch"]
+    streamed, dataset = prepare_offline(plan, resolver, None, None, reuse=False)
+    mapped, other = prepare_offline(plan, resolver, None, None)
+    assert dataset == other
+    left, right = (ScratchTrainer(cfg, "cpu") for _ in range(2))
+    sources = BoardMix({}, quotas(plan["replay_sources"], 4)).schedule()
+    with _test_authority():
+        for step, name in enumerate(sources, 1):
+            def run(trainer, panels):
+                board, window, _, _ = panels[name]
+                with Collector(timings=False, capture_positions=True).activate() as collector:
+                    metrics = trainer.step(window.for_update(trainer.seed, step), board=board)
+                return collector.positions, metrics
+
+            assert run(left, streamed) == run(right, mapped)
+            assert exact_equal(left.model.state_dict(), right.model.state_dict())
+            assert exact_equal(left.optimizer.state_dict(), right.optimizer.state_dict())
+            for a, b in zip(left.model.parameters(), right.model.parameters()):
+                assert exact_equal(a.grad, b.grad)
+    sink = RecordingEventSink()
+    decisions = iter([None, "PAUSED"])
+    root, paused = cpu(plan, resolver, sink, lambda: next(decisions))
+    assert paused["state"] == "PAUSED"
+    _, completed = cpu(plan, resolver, sink)
+    saved = torch.load(root / "checkpoints/S4.pt", weights_only=True)
+    assert completed["state"] == "COMPLETED"
+    assert exact_equal(left.model.state_dict(), saved["model_state_dict"])
+    assert exact_equal(left.optimizer.state_dict(), saved["optimizer_state_dict"])
+    assert saved["sampler"] == [left.seed, 5]
+
+
+def test_offline_profile_rejects_live_or_unsafe_output(tmp_path):
+    from gocube_golden.orchestrator_v2.offline_profile import profile
+
+    runs = tmp_path / "runs"
+    root = runs / "torus9/active/sample"
+    atomic_write_json(root / "runtime/state.json", {"state": "RUNNING"})
+    for output, error in [(root / "profile", "outside runs"), (tmp_path / "out", "completed run")]:
+        with pytest.raises(ValueError, match=error):
+            profile({"run": str(root), "output": str(output)}, ArtifactResolver(runs), check=True)
+        assert not output.exists()
