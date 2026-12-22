@@ -28,12 +28,15 @@ class QueueJournal:
     game uses up an attempt, never a slot. Replacements are numbered above
     the original range, independently of the order in which games finish.
     """
-    def __init__(self, output, plan, generation, board, provenance, source):
+    def __init__(self, output, plan, generation, board, provenance, source, *, read_only=False):
         self.tag = f"g{generation:04d}"
         self.root = output / "runtime/queue" / self.tag
         if self.root.resolve() != self.root:
             raise ValueError("Unsafe queue directory")
-        self.root.mkdir(parents=True, exist_ok=True)
+        if not read_only:
+            self.root.mkdir(parents=True, exist_ok=True)
+        elif not self.root.is_dir():
+            raise ValueError("Missing staged collection generation")
         self.plan = plan
         self.generation = generation
         self.board = board
@@ -174,7 +177,7 @@ class QueueJournal:
                     if move["mode"] == "full":
                         self.totals["full_black" if ply % 2 else "full_white"] += 1
 
-    def publish(self, mix, output, identity):
+    def publish(self, mix, output, identity, *, partial=False):
         """Same replay keys, stable offsets and row order as the legacy generator."""
         artifacts, positions = [], 0
         for offset, n, board, _ in mix.shards():
@@ -182,11 +185,18 @@ class QueueJournal:
             shard = output / "replay" / (batch + ".pt")
             report = output / "metrics" / (batch + ".json")
             slots = range(offset, offset + n)
+            if partial:
+                slots = [i for i in slots if i in self.valid]
+                if not slots:
+                    continue
             rows = [torch.load(self.valid[i][0], map_location="cpu", weights_only=True) for i in slots]
             learner = [r for r in rows if r["game"] is not None]
+            if partial and not learner:
+                continue
             games = [r["game"] for r in learner]
             traces = [r["trace"] for r in learner]
-            diagnostics = [d for i in slots for d in self.failed.get(i, [])] + [r["diagnostic"] for r in rows]
+            diagnostics = [d for i in slots for d in self.failed.get(i, [])] + [
+                (dict(r["diagnostic"], seed=r["seed"]) if partial else r["diagnostic"]) for r in rows]
             detail = dict(batch=batch, games=len(games), positions=sum(len(g["z"]) for g in games),
                           simulations=self.caps.full_simulations if self.caps else self.play["mcts_simulations"],
                           records=diagnostics, **self.search)
