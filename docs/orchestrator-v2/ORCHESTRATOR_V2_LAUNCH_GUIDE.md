@@ -1758,7 +1758,7 @@ forward и backward. Adam и проверки выполняются как об
 файлов. Остальные читаются потоком. SHA и состав split проверяются как
 прежде. Размер production validation остаётся равен training batch size.
 
-<!-- reviewed-interface-sha256: 5a77d325cf4f148c1887f1cdb9d4856401eed9c28a87ab7c139157243e9df4ce -->
+<!-- reviewed-interface-sha256: 5770081d871175da0f74d3aad0ff92b07c6228b27bc4e623050484984dd2c503 -->
 
 ## Архивный режим replay_budget
 

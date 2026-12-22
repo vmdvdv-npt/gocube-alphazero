@@ -1152,3 +1152,51 @@ def test_validation_slices_preserve_order_and_tail():
         got = torch.cat([batch[k] for batch in retained]).cpu()
         assert got.dtype == expected.dtype
         assert torch.equal(got, expected)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="V5 graph resume")
+def test_v5_cuda_auto_resume_and_nonfinite(tmp_path):
+    from gocube_golden.b64_speedup_comparison import state_hash
+    from gocube_golden.orchestrator_v2.replay_sources import prepare_offline
+    from gocube_golden.orchestrator_v2.scratch_training import ScratchTrainer, Checkpoints
+    from gocube_golden.torus9_five_channel_training import OrdinaryReplayWindow
+
+    torch.set_num_threads(1)
+    resolver = ArtifactResolver(tmp_path)
+    plan = compiled(mixed_fixture(tmp_path, six=True), resolver)
+    cfg = dict(plan["offline_scratch"], parameter_mode="full_finetune", sampling="uniform")
+    panels, _ = prepare_offline(plan, resolver, None, None)
+    board, window, val, _ = next(iter(panels.values()))
+    full = OrdinaryReplayWindow.from_games([val[0]] * 129)
+    eager, fast = (ScratchTrainer(cfg, "cuda") for _ in range(2))
+    fast.enable_fast_paths(cfg, 2999)
+    assert fast.training_graphs is None
+    fast.enable_fast_paths(cfg, 3001)
+    root = tmp_path / "isolated"
+    (root / "checkpoints").mkdir(parents=True)
+    (root / "runtime").mkdir()
+    atomic_write_json(root / "manifest.json", {"checkpoint_hashes": {}})
+    atomic_write_json(root / "split.json", {})
+    store = Checkpoints(root, cfg, {"fixture": True})
+
+    with _test_authority():
+        for step in range(1, 5):
+            games = window.for_update(eager.seed, step)
+            assert eager.step(games, board=board) == fast.step(games, board=board)
+            assert state_hash(eager.model.state_dict()) == state_hash(fast.model.state_dict())
+            assert state_hash(eager.optimizer.state_dict()) == state_hash(fast.optimizer.state_dict())
+            assert fast.score_split(full, "validation", print, board=board) == eager.score_split(
+                full, "validation", print, board=board)
+            if step == 2:
+                assert fast.training_graphs.replays == 4
+                store.save(fast, {})
+                checkpoint = torch.load(root / store.last["path"], map_location="cpu", weights_only=True)
+                fast.restore(checkpoint, {"fixture": True})
+                assert fast.training_graphs is None
+                fast.enable_fast_paths(cfg, 3000)
+        assert fast.training_graphs.replays == 4
+        bad = dict(games[0], score=torch.full_like(games[0]["score"], float("nan")))
+        before = state_hash(fast.optimizer.state_dict())
+        with pytest.raises(FloatingPointError, match="Nonfinite ordinary loss"):
+            fast.step(OrdinaryReplayWindow.from_games([bad]), board=board)
+        assert fast.update == 4 and state_hash(fast.optimizer.state_dict()) == before

@@ -52,9 +52,14 @@ class TrainingGraphs:
             if len(self.entries) >= 12 or torch.cuda.mem_get_info(args[0].device)[0] < 1 << 30:
                 self.skips += 1
                 return eager(batch, model=model, evaluation_metrics=validation)
-            expected = eager(batch, model=model, evaluation_metrics=validation)
-            if not validation and not torch.isfinite(sum(expected[0].values())):
-                return expected
+            # A live autograd tape on the default stream can make CUDA
+            # capture of backward wait on the legacy stream. Keep only
+            # detached values until both graphs have finished capturing.
+            if not validation:
+                with torch.no_grad():
+                    probe, _ = eager(batch, model=model)
+                if not torch.isfinite(sum(probe.values())):
+                    return eager(batch, model=model)
             names = tuple(batch)
 
             def objective(*inputs):
@@ -70,6 +75,7 @@ class TrainingGraphs:
                 else:
                     sample = tuple(x.clone() for x in args) + params
                     graph = torch.cuda.make_graphed_callables(objective, sample, num_warmup_iters=2)
+                expected = eager(batch, model=model, evaluation_metrics=validation)
                 if not _matches(expected, graph(*args, *params), () if validation else params):
                     logging.getLogger(__name__).warning("Graph parity failed, using eager")
                     graph = None
