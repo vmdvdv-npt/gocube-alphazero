@@ -84,8 +84,8 @@ class ScratchTrainer(OrdinaryTrainer):
     training_graphs = None
 
     def losses(self, batch, *, evaluation_metrics=False, model=None):
-        if self.training_graphs is not None and model is not None and not evaluation_metrics:
-            return self.training_graphs.losses(model, batch, super().losses)
+        if self.training_graphs is not None and model is not None and len(batch["score"]) == self.batch_size:
+            return self.training_graphs.losses(model, batch, super().losses, validation=evaluation_metrics)
         return super().losses(batch, evaluation_metrics=evaluation_metrics, model=model)
 
     def _stack_rows(self, indices):

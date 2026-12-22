@@ -86,7 +86,7 @@ def profile(payload, resolver, *, check):
     if (plan["lineage_id"] != root.name or plan.get("continuation") or "initial" not in plan
             or cfg["sampling"] != "uniform" or "linear_knots" not in cfg["schedule"]
             or "max_passes" in cfg or not plan.get("replay_sources")
-            or cfg.get("parameter_mode") != "full_finetune" or cfg["max_steps"] < 112):
+            or cfg.get("parameter_mode") != "full_finetune" or cfg["max_steps"] < (132 if mode == "graphs" else 112)):
         raise ValueError("Expected uniform fixed-step offline fine-tuning with linear schedule")
     manifest = read_json(root / "manifest.json")
     if (manifest["parent_checkpoint"] != plan["initial"]

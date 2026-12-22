@@ -29,15 +29,17 @@ def reference_source():
     return data
 
 
-def timed_steps(trainer, plan, panels, heartbeat, *, window_class=None):
+def timed_steps(trainer, plan, panels, heartbeat, *, window_class=None, warmup=10):
     cfg = plan["offline_scratch"]
     budget = cfg["max_steps"]
     batches = BoardMix({}, quotas(plan["replay_sources"], budget)).schedule()
     metrics = []
     torch.cuda.reset_peak_memory_stats()
-    for step in range(1, 111):
-        if step == 11:
+    for step in range(1, warmup + 101):
+        if step == warmup + 1:
             torch.cuda.synchronize()
+            cache = getattr(trainer, "training_graphs", None)
+            ready = len(cache.entries) if cache else 0
             start = time.perf_counter()
         trainer.learning_rate = step_rate(cfg["schedule"], step, budget, 0)
         for group in trainer.optimizer.param_groups:
@@ -51,7 +53,7 @@ def timed_steps(trainer, plan, panels, heartbeat, *, window_class=None):
         heartbeat.mark("training", step, budget)
     torch.cuda.synchronize()
     seconds = time.perf_counter() - start
-    return dict(seconds=seconds, peak_bytes=torch.cuda.max_memory_allocated(),
+    return dict(seconds=seconds, warmup=warmup, ready=ready, peak_bytes=torch.cuda.max_memory_allocated(),
                 metrics=state_hash(metrics), model=state_hash(trainer.model.state_dict()),
                 adam=state_hash(trainer.optimizer.state_dict()),
                 gradients=state_hash([p.grad for p in trainer.model.parameters()]),
@@ -93,14 +95,14 @@ def graphs(plan, initial, panels, out, heartbeat, report):
     from .training_graphs import TrainingGraphs
     cfg = plan["offline_scratch"]
     report["passes"] = []
-    for capture in (False, True):
+    for capture in (True, False):
         random.seed(cfg["training_seed"])
         torch.manual_seed(cfg["training_seed"])
         trainer = ScratchTrainer(cfg, "cuda", initial=initial)
         if capture:
             trainer.training_graphs = TrainingGraphs()
         start = time.perf_counter()
-        row = timed_steps(trainer, plan, panels, heartbeat)
+        row = timed_steps(trainer, plan, panels, heartbeat, warmup=32)
         row["total_s"] = time.perf_counter() - start
         if capture:
             cache = trainer.training_graphs
@@ -109,3 +111,32 @@ def graphs(plan, initial, panels, out, heartbeat, report):
         atomic_write_json(out / "report.json", report)
         del trainer
     check_pair(report["passes"])
+    validation(plan, initial, panels, out, heartbeat, report)
+
+
+def validation(plan, initial, panels, out, heartbeat, report):
+    from .scratch_training import ScratchTrainer
+    from .training_graphs import TrainingGraphs
+    from .offline_profile import PackedTransfer
+
+    cfg = plan["offline_scratch"]
+    trainer = ScratchTrainer(cfg, "cuda", initial=initial)
+    report["validation"] = []
+    for mode in ("eager", "capture", "replay", "packed", "eager"):
+        if mode == "capture":
+            trainer.training_graphs = TrainingGraphs()
+        if mode == "packed":
+            trainer.diagnostic_transfer = PackedTransfer()
+        if mode == "eager":
+            trainer.training_graphs = None
+            trainer.diagnostic_transfer = None
+        torch.cuda.reset_peak_memory_stats()
+        start = time.perf_counter()
+        scores = {name: trainer.score_split(val, "validation", heartbeat.mark, board=board)
+                  for name, (board, _, val, _) in panels.items()}
+        row = dict(seconds=time.perf_counter() - start, mode=mode, scores=state_hash(scores),
+                   peak_bytes=torch.cuda.max_memory_allocated())
+        report["validation"].append(row)
+        atomic_write_json(out / "report.json", report)
+        if row["scores"] != report["validation"][0]["scores"]:
+            raise RuntimeError("Validation parity failed")

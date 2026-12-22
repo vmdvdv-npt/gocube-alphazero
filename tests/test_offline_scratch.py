@@ -1104,3 +1104,31 @@ def test_offline_validation_size_is_independent(fixture):
     trainer.score_split(window, "validation", lambda *args: marks.append(args), validation_batch_size=7)
     assert marks == [("validation", 896, 1024)]
     assert trainer.batch_size == 2 and trainer.update == 0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="training CUDA graph")
+def test_offline_graphs_follow_live_adam(tmp_path):
+    from gocube_golden.b64_speedup_comparison import state_hash
+    from gocube_golden.orchestrator_v2.replay_sources import prepare_offline
+    from gocube_golden.orchestrator_v2.scratch_training import ScratchTrainer
+    from gocube_golden.orchestrator_v2.training_graphs import TrainingGraphs
+
+    torch.set_num_threads(1)
+    resolver = ArtifactResolver(tmp_path)
+    plan = compiled(mixed_fixture(tmp_path), resolver)
+    cfg = plan["offline_scratch"]
+    panels, _ = prepare_offline(plan, resolver, None, None)
+    eager, replay = (ScratchTrainer(cfg, "cuda") for _ in range(2))
+    replay.training_graphs = TrainingGraphs()
+    with _test_authority():
+        for step in range(1, 7):
+            board, window, val, _ = list(panels.values())[step % 2]
+            games = window.for_update(eager.seed, step)
+            assert eager.step(games, board=board) == replay.step(games, board=board)
+            for state in (lambda t: t.model.state_dict(), lambda t: t.optimizer.state_dict(),
+                          lambda t: [p.grad for p in t.model.parameters()]):
+                assert state_hash(state(eager)) == state_hash(state(replay))
+            assert eager.score_split(val, "validation", print, board=board) == replay.score_split(
+                val, "validation", print, board=board)
+    assert replay.training_graphs.replays >= 6
+    assert sum(not v for _, v in replay.training_graphs.entries) == 2
