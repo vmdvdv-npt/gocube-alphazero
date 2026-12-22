@@ -82,6 +82,7 @@ class ScratchTrainer(OrdinaryTrainer):
     # Diagnostic transport is deliberately opt-in and never serialized.
     diagnostic_transfer = None
     training_graphs = None
+    slice_validation = False
 
     def losses(self, batch, *, evaluation_metrics=False, model=None):
         if self.training_graphs is not None and model is not None and len(batch["score"]) == self.batch_size:
@@ -127,24 +128,25 @@ class ScratchTrainer(OrdinaryTrainer):
         self.check_replay_view(model, window)
         model.eval()
         sums = {}
-        pending = []
+        from .validation_batches import batches, ValidationTransfer
+        device = next(self.model.parameters()).device
+        transfer = ValidationTransfer(device, size) if self.slice_validation and device.type == "cuda" else None
         done = 0
-        for game in window:
-            for row in range(len(game["score"])):
-                pending.append((game, row))
-                if len(pending) < size and done + len(pending) < window.positions:
-                    continue
-                if thermal is not None:
-                    thermal.check()
-                batch = self._stack_rows(pending)
-                losses, metrics = self.losses(batch, evaluation_metrics=True, model=model)
-                values = {**losses, **metrics}
-                for k, value in values.items():
-                    sums[k] = sums.get(k, 0.) + value.double() * len(pending)
-                done += len(pending)
-                pending.clear()
-                if done % (128 * size) == 0:
-                    mark(phase, done, window.positions)
+        for pieces, count in batches(window, size):
+            if thermal is not None:
+                thermal.check()
+            if transfer is None:
+                batch = self._stack_rows([(game, row) for game, start, stop in pieces
+                                          for row in range(start, stop)])
+            else:
+                batch = transfer(pieces, count)
+            losses, metrics = self.losses(batch, evaluation_metrics=True, model=model)
+            values = {**losses, **metrics}
+            for k, value in values.items():
+                sums[k] = sums.get(k, 0.) + value.double() * count
+            done += count
+            if done % (128 * size) == 0:
+                mark(phase, done, window.positions)
         if done != window.positions or not done:
             raise ValueError("incomplete evaluation split")
         means = {k: float(v / done) for k, v in sums.items()}

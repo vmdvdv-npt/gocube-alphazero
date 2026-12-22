@@ -1132,3 +1132,23 @@ def test_offline_graphs_follow_live_adam(tmp_path):
                 val, "validation", print, board=board)
     assert replay.training_graphs.replays >= 6
     assert sum(not v for _, v in replay.training_graphs.entries) == 2
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="asynchronous validation")
+def test_validation_slices_preserve_order_and_tail():
+    from gocube_golden.orchestrator_v2.validation_batches import batches, ValidationTransfer
+
+    transfer = ValidationTransfer(torch.device("cuda"), 7)
+    games = []
+    for n in (1, 8, 0, 19, 3):
+        base = torch.arange(n) + 100 * len(games)
+        games.append({"score": base.float(), "z": base[:, None].expand(n, 3).float(),
+                      "pi": base.float()[:, None], "ownership": base[:, None],
+                      "observation": base[:, None, None].float()})
+    retained = [transfer(pieces, n) for pieces, n in batches(games, 7)]
+    assert [len(b["score"]) for b in retained] == [7, 7, 7, 7, 3]
+    for k in games[0]:
+        expected = torch.cat([g[k] for g in games])
+        got = torch.cat([batch[k] for batch in retained]).cpu()
+        assert got.dtype == expected.dtype
+        assert torch.equal(got, expected)

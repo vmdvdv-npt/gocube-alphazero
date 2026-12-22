@@ -1725,10 +1725,11 @@ Policy Surprise weight. This provenance does not change either sampler or Adam.
 validation, сохранения checkpoint или CUDA trace.
 
 Режим `graphs` сравнивает два прохода fine-tuning по 32 + 100 шагов
-без профилировщика. В первом проходе используются CUDA Graph для
+без профилировщика. Во втором проходе используются CUDA Graph для
 forward и backward. Adam и проверки выполняются как обычно.
 Далее сравниваются полные validation на исходных весах с разными способами
 доставки данных и выполнения графов, без изменения размера батча.
+Сравниваются сборка по позициям и сборка срезами игр в два pinned-буфера.
 
 После измерений ещё два шага записываются в отдельный CUDA trace.
 В обычном offline с `replay_sources` повторно используются ссылки на mmap
@@ -1736,7 +1737,7 @@ forward и backward. Adam и проверки выполняются как об
 файлов. Остальные читаются потоком. SHA и состав split проверяются как
 прежде. Размер production validation остаётся равен training batch size.
 
-<!-- reviewed-interface-sha256: c821d36e10c1a201948b0109c3fece838b5d76cc4855cd692c4c638b08c6c1b4 -->
+<!-- reviewed-interface-sha256: 2153a3c68f11ce4496de2edb0c4d1280d9009d9493eee2a4f4bce3ecac0fdc3f -->
 
 ## Архивный режим replay_budget
 

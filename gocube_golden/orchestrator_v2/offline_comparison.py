@@ -95,7 +95,7 @@ def graphs(plan, initial, panels, out, heartbeat, report):
     from .training_graphs import TrainingGraphs
     cfg = plan["offline_scratch"]
     report["passes"] = []
-    for capture in (True, False):
+    for capture in (False, True):
         random.seed(cfg["training_seed"])
         torch.manual_seed(cfg["training_seed"])
         trainer = ScratchTrainer(cfg, "cuda", initial=initial)
@@ -107,6 +107,7 @@ def graphs(plan, initial, panels, out, heartbeat, report):
         if capture:
             cache = trainer.training_graphs
             row.update(graphs=len(cache.entries), replays=cache.replays, skips=cache.skips)
+            del cache
         report["passes"].append(row)
         atomic_write_json(out / "report.json", report)
         del trainer
@@ -117,25 +118,24 @@ def graphs(plan, initial, panels, out, heartbeat, report):
 def validation(plan, initial, panels, out, heartbeat, report):
     from .scratch_training import ScratchTrainer
     from .training_graphs import TrainingGraphs
-    from .offline_profile import PackedTransfer
 
     cfg = plan["offline_scratch"]
     trainer = ScratchTrainer(cfg, "cuda", initial=initial)
     report["validation"] = []
-    for mode in ("eager", "capture", "replay", "packed", "eager"):
+    for mode in ("eager", "slices", "capture", "replay", "slices", "eager"):
         if mode == "capture":
             trainer.training_graphs = TrainingGraphs()
-        if mode == "packed":
-            trainer.diagnostic_transfer = PackedTransfer()
-        if mode == "eager":
+        trainer.slice_validation = mode != "eager"
+        if mode in ("eager", "slices"):
             trainer.training_graphs = None
-            trainer.diagnostic_transfer = None
         torch.cuda.reset_peak_memory_stats()
         start = time.perf_counter()
         scores = {name: trainer.score_split(val, "validation", heartbeat.mark, board=board)
                   for name, (board, _, val, _) in panels.items()}
         row = dict(seconds=time.perf_counter() - start, mode=mode, scores=state_hash(scores),
                    peak_bytes=torch.cuda.max_memory_allocated())
+        if trainer.training_graphs is not None:
+            row.update(replays=trainer.training_graphs.replays, skips=trainer.training_graphs.skips)
         report["validation"].append(row)
         atomic_write_json(out / "report.json", report)
         if row["scores"] != report["validation"][0]["scores"]:
