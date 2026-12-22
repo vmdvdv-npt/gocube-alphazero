@@ -4,12 +4,28 @@ import torch
 FIELDS = ("observation", "pi", "z", "ownership", "score")
 
 
+def eligible_slices(window):
+    eligible = getattr(window, "eligible", None)
+    if eligible is None:
+        for game in window:
+            yield game, 0, len(game["score"])
+        return
+    # Eligible coordinates are relative to the original unfiltered game rows.
+    from bisect import bisect_left
+    from itertools import groupby
+    for index, game in enumerate(window):
+        lower = window.cumulative[index - 1] if index else 0
+        end = window.cumulative[index]
+        selected = eligible[bisect_left(eligible, lower):bisect_left(eligible, end)]
+        for _, chunk in groupby(enumerate(selected), lambda item: item[1] - item[0]):
+            rows = [row - lower for _, row in chunk]
+            yield game, rows[0], rows[-1] + 1
+
+
 def batches(window, size):
     pieces = []
     count = 0
-    for game in window:
-        start = 0
-        length = len(game["score"])
+    for game, start, length in eligible_slices(window):
         while start < length:
             stop = min(length, start + size - count)
             pieces.append((game, start, stop))
