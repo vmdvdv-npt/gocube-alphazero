@@ -73,6 +73,7 @@ class Torus9SelfPlayWorkerContext:
     daoqi_oracle: str | None = field(default=None, compare=False)
     board: BoardSpec = TORUS9
     search_backend: str = gns.PYTHON
+    daoqi_slots: dict[str, int] | None = None
 
 
 def _write_torus9_shared_observation(payload: object, destination: Any) -> None:
@@ -213,7 +214,8 @@ class _Torus9CooperativeGame:
                         return GameFinished(self._finish())
                     if self.context.search_backend == "daoqi-analysis":
                         self._nn_evaluations += 1
-                        return InferenceNeed(tuple(self.trace))
+                        return InferenceNeed((self.context.daoqi_slots[self.game_id], tuple(self.trace))
+                                             if self.context.daoqi_slots is not None else tuple(self.trace))
                     self._start_search()
                 step = self._session if isinstance(self._session, _t9.SearchResult) else self._session.advance()
                 if isinstance(step, SearchEvaluationRequest):
@@ -244,8 +246,10 @@ class _Torus9CooperativeGame:
                     search_mode=self._search_mode,
                     search_simulations=self._search_simulations,
                     training_eligible=self._search_mode != 'cheap',
-                    reused_root=getattr(self._session, "reused_root", None),
-                    inherited_visits=getattr(self._session, "inherited_visits", None),
+                    reused_root=(self._external_root_visits > 0 if self.context.daoqi_slots is not None
+                                 else getattr(self._session, "reused_root", None)),
+                    inherited_visits=(max(0, self._external_root_visits - 1) if self.context.daoqi_slots is not None
+                                      else getattr(self._session, "inherited_visits", None)),
                 ))
                 self.trace.append(action)
                 try:
@@ -287,6 +291,8 @@ class _Torus9CooperativeGame:
         if self.technical is not None or self.formal is not None:
             return
         if self.context.search_backend == "daoqi-analysis":
+            if self.context.daoqi_slots is not None:
+                evaluation, self._external_root_visits = evaluation
             actions = _t9.prepare_legal_actions(self.state).actions
             total = sum(evaluation)
             self._session = _t9.SearchResult(actions[0], actions, evaluation,

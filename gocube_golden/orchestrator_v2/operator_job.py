@@ -259,6 +259,8 @@ def _arena_runs(value, *, defaults):
         reuse = _tree_reuse(item.get("tree_reuse", defaults.get("tree_reuse", False)), f"arenas[{index}].tree_reuse")
         size = _board_size(item.get("board_size", defaults.get("board_size", 9)))
         if external is not None:
+            if player.tree_reuse:
+                raise ValueError("Daoqi session tree reuse is collection-only")
             if "board_size" in external:
                 if ("board_size" in item or "board_size" in defaults) and size != player.board_size:
                     raise ValueError("External Daoqi board_size mismatch")
@@ -787,13 +789,17 @@ def _parse_job(value):
     if self_play and "external_player" in self_play:
         options = self_play["external_player"]
         if (not self_play.get("generate_only") or parent is not None or not isinstance(options, Mapping)
-                or "board_size" in options or self_play.get("tree_reuse")
+                or "board_size" in options or ("tree_reuse" in options and options["tree_reuse"] != self_play.get("tree_reuse", False))
                 or self_play.get("search_mode", "fixed") != "fixed" or "search_backend" in self_play):
-            raise ValueError("Daoqi replaces parent in fixed generate_only without tree reuse")
+            raise ValueError("Daoqi replaces parent in fixed generate_only")
         visits = training["mcts_simulations"]
         if options.get("visits", visits) != visits:
             raise ValueError("Daoqi visits must equal mcts_simulations")
-        self_play["external_player"] = DaoqiOptions.from_dict({**options, "visits": visits}).to_dict()
+        self_play["external_player"] = DaoqiOptions.from_dict({**options, "visits": visits,
+            "tree_reuse": self_play.get("tree_reuse", False)}).to_dict()
+        if self_play.get("tree_reuse") and (len(self_play["board_mix"]) != 1 or "komi_mix" in self_play
+                or training["games_per_iteration"] > self_play["external_player"]["analysis_workers"]):
+            raise ValueError("Daoqi reuse requires one homogeneous batch and an exclusive slot per game")
     elif needs_parent and winner_selection is None:
         parent = _selector(parent, "parent")
     elif parent is not None:
