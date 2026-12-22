@@ -1066,3 +1066,41 @@ def test_offline_profile_rejects_live_or_unsafe_output(tmp_path):
         with pytest.raises(ValueError, match=error):
             profile({"run": str(root), "output": str(output)}, ArtifactResolver(runs), check=True)
         assert not output.exists()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="pinned CUDA transport")
+def test_offline_packed_transfer_retains_live_views():
+    from gocube_golden.orchestrator_v2.offline_profile import PackedTransfer
+
+    transfer = PackedTransfer()
+    retained = []
+    for count in (128, 3, 1, 31, 3):
+        game = {
+            "observation": torch.arange(count * 5 * 81).float().view(count, 5, 81),
+            "pi": torch.arange(count * 82).float().view(count, 82),
+            "z": torch.arange(count * 3).float().view(count, 3),
+            "ownership": torch.arange(count * 81).view(count, 81),
+            "score": torch.arange(count).float(),
+        }
+        packed = transfer([(game, i) for i in reversed(range(count))], torch.device("cuda"))
+        retained.append((game, packed))
+    for game, packed in retained:
+        for name, value in game.items():
+            assert packed[name].dtype == value.dtype
+            assert torch.equal(packed[name].cpu(), value.flip(0))
+
+
+def test_offline_validation_size_is_independent(fixture):
+    from gocube_golden.orchestrator_v2.scratch_training import ScratchTrainer
+    from gocube_golden.orchestrator_v2.scratch_benchmark import synthetic_window
+
+    raw, resolver, _ = fixture
+    cfg = compiled(raw, resolver)["offline_scratch"]
+    trainer = ScratchTrainer(cfg, "cpu")
+    window = synthetic_window()
+    marks = []
+    with pytest.raises(ValueError, match="validation batch size"):
+        trainer.score_split(window, "validation", lambda *args: None, validation_batch_size=0)
+    trainer.score_split(window, "validation", lambda *args: marks.append(args), validation_batch_size=7)
+    assert marks == [("validation", 896, 1024)]
+    assert trainer.batch_size == 2 and trainer.update == 0
