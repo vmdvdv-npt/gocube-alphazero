@@ -986,3 +986,217 @@ def test_offline_thermal_pause_round_trips_through_operator_resume(fixture):
         assert control.authorize_resume() is None
         assert runner.run()["state"] == "COMPLETED"
         assert read_json(paths.state)["active_generation"] == 4
+
+
+def test_mapped_replay_bound_and_stamp(tmp_path):
+    from gocube_golden.orchestrator_v2.replay_sources import ShardReader
+
+    paths = [tmp_path / f"{i}.pt" for i in range(3)]
+    for path in paths:
+        save_torch(path, {"games": [torch.arange(5)]})
+    pins = [(path, file_sha256(path)) for path in paths]
+    reader = ShardReader(mapped_bytes=paths[0].stat().st_size)
+    original = reader.open(*pins[0])
+    for pin in pins[1:]:
+        reader.open(*pin)
+    assert len(reader.store.mapped) == 1 and reader.store.remaining == 0
+    assert reader.open(*pins[0]) is original
+    import weakref
+    ref = weakref.ref(original["games"][0])
+    del original
+    for pin in pins[1:]:
+        reader.open(*pin)
+    # Replace the fixture inode to exercise SHA on a cold outer-cache miss.
+    paths[0].unlink()
+    save_torch(paths[0], {"games": [torch.arange(6)]})
+    with pytest.raises(ValueError, match="SHA mismatch"):
+        reader.open(*pins[0])
+    del reader
+    assert ref() is None
+
+
+def test_offline_mapped_resume_matches_streamed_training(tmp_path):
+    from gocube_golden.b64_perf_audit import exact_equal
+    from gocube_golden.orchestrator_v2.replay_sources import prepare_offline, quotas
+    from gocube_golden.orchestrator_v2.board_mix import BoardMix
+    from gocube_golden.orchestrator_v2.scratch_training import ScratchTrainer
+    from gocube_golden.training_profile import Collector
+
+    torch.set_num_threads(1)
+    resolver = ArtifactResolver(tmp_path)
+    plan = compiled(mixed_fixture(tmp_path), resolver)
+    cfg = plan["offline_scratch"]
+    streamed, dataset = prepare_offline(plan, resolver, None, None, reuse=False)
+    mapped, other = prepare_offline(plan, resolver, None, None)
+    assert dataset == other
+    left, right = (ScratchTrainer(cfg, "cpu") for _ in range(2))
+    sources = BoardMix({}, quotas(plan["replay_sources"], 4)).schedule()
+    with _test_authority():
+        for step, name in enumerate(sources, 1):
+            def run(trainer, panels):
+                board, window, _, _ = panels[name]
+                with Collector(timings=False, capture_positions=True).activate() as collector:
+                    metrics = trainer.step(window.for_update(trainer.seed, step), board=board)
+                return collector.positions, metrics
+
+            assert run(left, streamed) == run(right, mapped)
+            assert exact_equal(left.model.state_dict(), right.model.state_dict())
+            assert exact_equal(left.optimizer.state_dict(), right.optimizer.state_dict())
+            for a, b in zip(left.model.parameters(), right.model.parameters()):
+                assert exact_equal(a.grad, b.grad)
+    sink = RecordingEventSink()
+    decisions = iter([None, "PAUSED"])
+    root, paused = cpu(plan, resolver, sink, lambda: next(decisions))
+    assert paused["state"] == "PAUSED"
+    _, completed = cpu(plan, resolver, sink)
+    saved = torch.load(root / "checkpoints/S4.pt", weights_only=True)
+    assert completed["state"] == "COMPLETED"
+    assert exact_equal(left.model.state_dict(), saved["model_state_dict"])
+    assert exact_equal(left.optimizer.state_dict(), saved["optimizer_state_dict"])
+    assert saved["sampler"] == [left.seed, 5]
+
+
+def test_offline_profile_rejects_live_or_unsafe_output(tmp_path):
+    from gocube_golden.orchestrator_v2.offline_profile import profile
+
+    runs = tmp_path / "runs"
+    root = runs / "torus9/active/sample"
+    atomic_write_json(root / "runtime/state.json", {"state": "RUNNING"})
+    for output, error in [(root / "profile", "outside runs"), (tmp_path / "out", "completed run")]:
+        with pytest.raises(ValueError, match=error):
+            profile({"run": str(root), "output": str(output)}, ArtifactResolver(runs), check=True)
+        assert not output.exists()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="pinned CUDA transport")
+def test_offline_packed_transfer_retains_live_views():
+    from gocube_golden.orchestrator_v2.offline_profile import PackedTransfer
+
+    transfer = PackedTransfer()
+    retained = []
+    for count in (128, 3, 1, 31, 3):
+        game = {
+            "observation": torch.arange(count * 5 * 81).float().view(count, 5, 81),
+            "pi": torch.arange(count * 82).float().view(count, 82),
+            "z": torch.arange(count * 3).float().view(count, 3),
+            "ownership": torch.arange(count * 81).view(count, 81),
+            "score": torch.arange(count).float(),
+        }
+        packed = transfer([(game, i) for i in reversed(range(count))], torch.device("cuda"))
+        retained.append((game, packed))
+    for game, packed in retained:
+        for name, value in game.items():
+            assert packed[name].dtype == value.dtype
+            assert torch.equal(packed[name].cpu(), value.flip(0))
+
+
+def test_offline_validation_size_is_independent(fixture):
+    from gocube_golden.orchestrator_v2.scratch_training import ScratchTrainer
+    from gocube_golden.orchestrator_v2.scratch_benchmark import synthetic_window
+
+    raw, resolver, _ = fixture
+    cfg = compiled(raw, resolver)["offline_scratch"]
+    trainer = ScratchTrainer(cfg, "cpu")
+    window = synthetic_window()
+    marks = []
+    with pytest.raises(ValueError, match="validation batch size"):
+        trainer.score_split(window, "validation", lambda *args: None, validation_batch_size=0)
+    trainer.score_split(window, "validation", lambda *args: marks.append(args), validation_batch_size=7)
+    assert marks == [("validation", 896, 1024)]
+    assert trainer.batch_size == 2 and trainer.update == 0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="training CUDA graph")
+def test_offline_graphs_follow_live_adam(tmp_path):
+    from gocube_golden.b64_speedup_comparison import state_hash
+    from gocube_golden.orchestrator_v2.replay_sources import prepare_offline
+    from gocube_golden.orchestrator_v2.scratch_training import ScratchTrainer
+    from gocube_golden.orchestrator_v2.training_graphs import TrainingGraphs
+
+    torch.set_num_threads(1)
+    resolver = ArtifactResolver(tmp_path)
+    plan = compiled(mixed_fixture(tmp_path), resolver)
+    cfg = plan["offline_scratch"]
+    panels, _ = prepare_offline(plan, resolver, None, None)
+    eager, replay = (ScratchTrainer(cfg, "cuda") for _ in range(2))
+    replay.training_graphs = TrainingGraphs()
+    with _test_authority():
+        for step in range(1, 7):
+            board, window, val, _ = list(panels.values())[step % 2]
+            games = window.for_update(eager.seed, step)
+            assert eager.step(games, board=board) == replay.step(games, board=board)
+            for state in (lambda t: t.model.state_dict(), lambda t: t.optimizer.state_dict(),
+                          lambda t: [p.grad for p in t.model.parameters()]):
+                assert state_hash(state(eager)) == state_hash(state(replay))
+            assert eager.score_split(val, "validation", print, board=board) == replay.score_split(
+                val, "validation", print, board=board)
+    assert replay.training_graphs.replays >= 6
+    assert sum(not v for _, v in replay.training_graphs.entries) == 2
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="asynchronous validation")
+def test_validation_slices_preserve_order_and_tail():
+    from gocube_golden.orchestrator_v2.validation_batches import batches, ValidationTransfer
+
+    transfer = ValidationTransfer(torch.device("cuda"), 7)
+    games = []
+    for n in (1, 8, 0, 19, 3):
+        base = torch.arange(n) + 100 * len(games)
+        games.append({"score": base.float(), "z": base[:, None].expand(n, 3).float(),
+                      "pi": base.float()[:, None], "ownership": base[:, None],
+                      "observation": base[:, None, None].float()})
+    retained = [transfer(pieces, n) for pieces, n in batches(games, 7)]
+    assert [len(b["score"]) for b in retained] == [7, 7, 7, 7, 3]
+    for k in games[0]:
+        expected = torch.cat([g[k] for g in games])
+        got = torch.cat([batch[k] for batch in retained]).cpu()
+        assert got.dtype == expected.dtype
+        assert torch.equal(got, expected)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="V5 graph resume")
+def test_v5_cuda_auto_resume_and_nonfinite(tmp_path):
+    from gocube_golden.b64_speedup_comparison import state_hash
+    from gocube_golden.orchestrator_v2.replay_sources import prepare_offline
+    from gocube_golden.orchestrator_v2.scratch_training import ScratchTrainer, Checkpoints
+    from gocube_golden.torus9_five_channel_training import OrdinaryReplayWindow
+
+    torch.set_num_threads(1)
+    resolver = ArtifactResolver(tmp_path)
+    plan = compiled(mixed_fixture(tmp_path, six=True), resolver)
+    cfg = dict(plan["offline_scratch"], parameter_mode="full_finetune", sampling="uniform")
+    panels, _ = prepare_offline(plan, resolver, None, None)
+    board, window, val, _ = next(iter(panels.values()))
+    full = OrdinaryReplayWindow.from_games([val[0]] * 129)
+    eager, fast = (ScratchTrainer(cfg, "cuda") for _ in range(2))
+    fast.enable_fast_paths(cfg, 4999)
+    assert fast.training_graphs is None
+    fast.enable_fast_paths(cfg, 5001)
+    root = tmp_path / "isolated"
+    (root / "checkpoints").mkdir(parents=True)
+    (root / "runtime").mkdir()
+    atomic_write_json(root / "manifest.json", {"checkpoint_hashes": {}})
+    atomic_write_json(root / "split.json", {})
+    store = Checkpoints(root, cfg, {"fixture": True})
+
+    with _test_authority():
+        for step in range(1, 5):
+            games = window.for_update(eager.seed, step)
+            assert eager.step(games, board=board) == fast.step(games, board=board)
+            assert state_hash(eager.model.state_dict()) == state_hash(fast.model.state_dict())
+            assert state_hash(eager.optimizer.state_dict()) == state_hash(fast.optimizer.state_dict())
+            assert fast.score_split(full, "validation", print, board=board) == eager.score_split(
+                full, "validation", print, board=board)
+            if step == 2:
+                assert fast.training_graphs.replays == 4
+                store.save(fast, {})
+                checkpoint = torch.load(root / store.last["path"], map_location="cpu", weights_only=True)
+                fast.restore(checkpoint, {"fixture": True})
+                assert fast.training_graphs is None
+                fast.enable_fast_paths(cfg, 5000)
+        assert fast.training_graphs.replays == 4
+        bad = dict(games[0], score=torch.full_like(games[0]["score"], float("nan")))
+        before = state_hash(fast.optimizer.state_dict())
+        with pytest.raises(FloatingPointError, match="Nonfinite ordinary loss"):
+            fast.step(OrdinaryReplayWindow.from_games([bad]), board=board)
+        assert fast.update == 4 and state_hash(fast.optimizer.state_dict()) == before

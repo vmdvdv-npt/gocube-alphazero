@@ -79,7 +79,34 @@ class ScratchTrainer(OrdinaryTrainer):
                                        "exp_avg_sq": torch.zeros_like(p)}
         self.validate_clocks()
 
+    # Diagnostic transport is deliberately opt-in and never serialized.
+    diagnostic_transfer = None
+    training_graphs = None
+    slice_validation = False
+
+    def enable_fast_paths(self, cfg, remaining):
+        if not next(self.model.parameters()).is_cuda:
+            return
+        self.slice_validation = self.batch_size >= 64
+        # Full-size V5 only. Multiple forward passes in a balanced-komi step
+        # could overwrite saved activations before the single backward.
+        if (self.finetune and cfg.get("sampling") == "uniform" and remaining >= 5000
+                and self.batch_size == 128 and not torch.is_anomaly_enabled()):
+            from .training_graphs import TrainingGraphs
+            self.training_graphs = TrainingGraphs()
+
+    def losses(self, batch, *, evaluation_metrics=False, model=None):
+        if self.training_graphs is not None and model is not None and len(batch["score"]) == self.batch_size:
+            return self.training_graphs.losses(model, batch, super().losses, validation=evaluation_metrics)
+        return super().losses(batch, evaluation_metrics=evaluation_metrics, model=model)
+
+    def _stack_rows(self, indices):
+        if self.diagnostic_transfer is not None:
+            return self.diagnostic_transfer(indices, next(self.model.parameters()).device)
+        return super()._stack_rows(indices)
+
     def restore(self, raw, identity):
+        self.training_graphs = None
         meta = raw["metadata"]
         if (meta.get("offline_parameter_mode", "full") != self.parameter_mode
                 or identity != meta["identity"] or self.model.architecture_config != meta["architecture_config"]
@@ -104,30 +131,34 @@ class ScratchTrainer(OrdinaryTrainer):
         return raw["progress"]
 
     @torch.no_grad()
-    def score_split(self, window, phase, mark, *, board=None, thermal=None):
+    def score_split(self, window, phase, mark, *, board=None, thermal=None, validation_batch_size=None):
+        size = self.batch_size if validation_batch_size is None else validation_batch_size
+        if type(size) is not int or size <= 0:
+            raise ValueError("invalid validation batch size")
         model = self.board_model(board)
         self.check_replay_view(model, window)
         model.eval()
         sums = {}
-        pending = []
+        from .validation_batches import batches, ValidationTransfer
+        device = next(self.model.parameters()).device
+        transfer = (ValidationTransfer(device, min(size, window.positions))
+                    if self.slice_validation and device.type == "cuda" else None)
         done = 0
-        for game in window:
-            for row in range(len(game["score"])):
-                pending.append((game, row))
-                if len(pending) < self.batch_size and done + len(pending) < window.positions:
-                    continue
-                if thermal is not None:
-                    thermal.check()
-                batch = {k: torch.stack([g[k][i] for g, i in pending]).to(next(self.model.parameters()).device)
-                         for k in ("observation", "pi", "z", "ownership", "score")}
-                losses, metrics = self.losses(batch, evaluation_metrics=True, model=model)
-                values = {**losses, **metrics}
-                for k, value in values.items():
-                    sums[k] = sums.get(k, 0.) + value.double() * len(pending)
-                done += len(pending)
-                pending.clear()
-                if done % (128 * self.batch_size) == 0:
-                    mark(phase, done, window.positions)
+        for pieces, count in batches(window, size):
+            if thermal is not None:
+                thermal.check()
+            if transfer is None:
+                batch = self._stack_rows([(game, row) for game, start, stop in pieces
+                                          for row in range(start, stop)])
+            else:
+                batch = transfer(pieces, count)
+            losses, metrics = self.losses(batch, evaluation_metrics=True, model=model)
+            values = {**losses, **metrics}
+            for k, value in values.items():
+                sums[k] = sums.get(k, 0.) + value.double() * count
+            done += count
+            if done % (128 * size) == 0:
+                mark(phase, done, window.positions)
         if done != window.positions or not done:
             raise ValueError("incomplete evaluation split")
         means = {k: float(v / done) for k, v in sums.items()}
@@ -411,7 +442,9 @@ def _train(plan, resolver, root, *, device, mark, control, sink, completed_arena
         if store.last != plan.get("reference") and store.last["checkpoint_id"] != checkpoint_label(trainer.update, store.previous_step):
             raise ValueError("scratch cursor step mismatch")
         del raw
+        trainer.enable_fast_paths(cfg, budget - trainer.update)
     else:
+        trainer.enable_fast_paths(cfg, budget)
         progress = {"scheduler": {"stage": 0, "start": schedule.get("warmup", 0), "baseline": None, "stale": 0},
                     "validation": [], "best": None, "gpu_seconds": 0., "finished": None}
         if initial:
