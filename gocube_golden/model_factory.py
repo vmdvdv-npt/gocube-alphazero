@@ -87,8 +87,21 @@ def model_from_metadata(meta, *, expected_board=None):
                           architecture_id=architecture)
     else:
         raise ValueError("Unknown five-channel architecture")
+    bind_checkpoint_search(model, meta)
     validate_metadata(model, meta)
     return model
+
+
+def bind_checkpoint_search(model, meta):
+    """Bind a newly constructed NBT5 before strict config and hash validation."""
+    if model.architecture_id != KATAGO_NBT_ARCHITECTURE_ID:
+        return
+    config = meta.get("architecture_config")
+    multi = config.get("multi_value") if isinstance(config, Mapping) else None
+    mode = multi.get("search") if isinstance(multi, Mapping) else None
+    if mode not in (MultiValueGraphNet.search_mode, type(model).search_mode):
+        raise ValueError("Incompatible checkpoint search mode")
+    model.search_mode = mode
 
 
 def validate_metadata(model, meta):
@@ -171,6 +184,8 @@ def _copy_to_board(source, board, *, inference_only=False):
     else:
         target = new_model(hidden=source.hidden, blocks=source.blocks_count, board=board,
                            architecture_id=architecture)
+    if architecture == KATAGO_NBT_ARCHITECTURE_ID:
+        target.search_mode = source.search_mode
     parameters = dict(source.named_parameters())
     if parameters.keys() != dict(target.named_parameters()).keys():
         raise ValueError("Incompatible parameter names for board transfer")

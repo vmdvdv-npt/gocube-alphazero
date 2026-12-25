@@ -1786,7 +1786,7 @@ offline_scratch.required_new_simulations (например 400). Это поло
 Dataset fingerprint меняется, а отчёт содержит фактическое количество
 допущенных позиций. Loss разных фильтров не сравнивать напрямую.
 
-<!-- reviewed-interface-sha256: 9bac6c507b315919940d4049f00b912196dd43e38a2dce146a8a3094395f204d -->
+<!-- reviewed-interface-sha256: a572d2676d37a1eee1be48c8e8f13a6af258c92971fd18d683a851f2c91db40b -->
 
 ## Архивный режим replay_budget
 
@@ -2289,6 +2289,14 @@ optimizer updates. Adam and all trainable parameters are shared.
 The architecture preserves the five nested bottleneck transformer blocks
 of KataGo with two transformer blocks each, a circular input convolution,
 periodic torus RoPE and the standard five V5 training targets.
+New NBT5 initializations use `multi_value.search = area-tail-all-komi-v1`.
+Search and the Brier metric integrate the predicted area distribution at
+the actual komi, including 1.5. Direct WDL cross-entropy remains a separate
+training loss. The search mode is part of the model hash. Loading, resuming
+or fine-tuning a previous NBT5 checkpoint retains its recorded search mode
+(`primary-at-1.5-else-area-tail-v1`). Brier follows that actor as well.
+Use a fresh initialization to train with the new mode. V5 is unchanged.
+
 One checkpoint supports 9/13/16/19. For training from scratch omit
 `initial_checkpoint` and `parameter_mode`. Full fine-tuning uses the same
 architecture checkpoint (not V5) with `full_finetune` and verified replay.

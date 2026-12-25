@@ -27,6 +27,7 @@ from .provenance import capture_code_identity, file_sha256, sha256_fingerprint
 from .process_supervision import atomic_write_json
 from .selfplay_engine import (BatchSuspended, CooperativeSelfPlayResult, SharedMemorySpec,
     SelfPlayEngineConfig, run_cooperative_selfplay)
+from .katago_nbt import KataGoNBT5Torus
 from .torus9_m137_5ch import MultiValueGraphNet, Torus9M137FiveChannelGraphNet, build_five_channel_observation
 from .torus9_new_komi_guard import assert_new_komi_training_model
 from .torus9_pcr import PlayoutCapRandomization, resolve_search_mode
@@ -653,7 +654,12 @@ class AdaptationTrainer:
             losses.update(measured('loss.multi_value', lambda: multi_value.distribution_losses(
                 area_logits, multi_value.area_margin(batch['ownership']), obs[:, 2, 0],
                 area_mask=batch.get('area_mask'), label_mask=batch.get('label_mask'))))
-        metrics = {'brier': measured('metric.brier', lambda: ((value.softmax(1) - batch['z']) ** 2).sum(1).mean()),
+        # Brier measures the actual NBT5 search distribution. The direct WDL
+        # loss remains supervised independently and the trunk runs only once.
+        prediction = value
+        if isinstance(model, KataGoNBT5Torus) and not model.use_direct_wdl:
+            prediction = model.area_search_logits(obs, area_logits.detach())
+        metrics = {'brier': measured('metric.brier', lambda: ((prediction.softmax(1) - batch['z']) ** 2).sum(1).mean()),
                    'score_mae_points': measured('metric.score_mae_points', lambda: ((score - batch['score']).abs() * model.board.score_scale).mean()),
                    'policy_entropy': measured('metric.policy_entropy', lambda: -(policy.softmax(1) * policy.log_softmax(1)).sum(1).mean())}
         if evaluation_metrics:

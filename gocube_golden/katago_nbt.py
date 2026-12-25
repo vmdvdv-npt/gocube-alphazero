@@ -180,6 +180,8 @@ class KataGoNBT5Torus(MultiValueGraphNet):
     never stored in a checkpoint. All trainable state works at every size.
     """
 
+    search_mode = "area-tail-all-komi-v1"
+
     def __init__(self, *, hidden: int, blocks: int, board: BoardSpec, inference_only: bool = False):
         if (hidden, blocks) != (_NBT_TRUNK, _NBT_BLOCKS):
             raise ValueError("KataGoNBT5Torus requires hidden=192 and blocks=5")

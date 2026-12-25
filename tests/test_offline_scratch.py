@@ -1441,3 +1441,30 @@ def test_restnet_mixed_sources_pause_resume(tmp_path):
         assert p.shape == (1, n*n+1) and v.shape == (1, 3)
         assert torch.isfinite(p).all() and torch.isfinite(v).all()
     assert not list((root / "replay").glob("*.pt"))
+
+
+def test_legacy_nbt_scratch_initial_and_restore_preserve_search(tmp_path):
+    from gocube_golden.model_factory import model_metadata
+    from gocube_golden.orchestrator_v2.scratch_training import ScratchTrainer
+    from gocube_golden.torus9_m137_5ch import KATAGO_NBT_ARCHITECTURE_ID
+
+    raw = mixed_fixture(tmp_path)
+    raw["offline_scratch"].update(architecture_id=KATAGO_NBT_ARCHITECTURE_ID, blocks=5, hidden=192)
+    cfg = compiled(raw, ArtifactResolver(tmp_path))["offline_scratch"]
+    original = ScratchTrainer(cfg, "cpu")
+    original.model.search_mode = "primary-at-1.5-else-area-tail-v1"
+    meta = dict(model_metadata(original.model), optimizer_step=0, identity={},
+                initialization_seed=cfg["initialization_seed"], learning_rate=original.learning_rate)
+    path = tmp_path / "legacy.pt"
+    payload = dict(metadata=meta, model_state_dict=original.model.state_dict())
+    torch.save(payload, path)
+    assert ScratchTrainer(cfg, "cpu", initial=path).model.use_direct_wdl
+
+    import random
+    trainer = ScratchTrainer(cfg, "cpu")
+    assert not trainer.model.use_direct_wdl
+    payload.update(optimizer_state_dict=original.optimizer.state_dict(), sampler=[trainer.seed, 1],
+                   python_rng=random.getstate(), torch_rng=torch.get_rng_state(), cuda_rng=None, progress={})
+    trainer.restore(payload, {})
+    assert trainer.model.use_direct_wdl
+    assert model_hash(trainer.model) == meta["model_hash"]
