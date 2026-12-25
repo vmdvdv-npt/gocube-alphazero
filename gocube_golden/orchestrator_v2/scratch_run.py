@@ -7,7 +7,7 @@ import fcntl
 from ..process_supervision import atomic_write_json, read_json
 from ..provenance import sha256_fingerprint
 from ..run_storage import ensure_lineage_layout
-from ..torus9_m137_5ch import MLV_ARCHITECTURE_IDS
+from ..torus9_m137_5ch import MLV_ARCHITECTURE_ID, MLV_ARCHITECTURE_IDS
 from .execution_permit import require_engine_execution
 from .immutable_runtime import resolve_execution_commit
 from .operator_job import _arena_step

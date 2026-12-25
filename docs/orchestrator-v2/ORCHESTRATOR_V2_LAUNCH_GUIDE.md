@@ -1786,7 +1786,7 @@ offline_scratch.required_new_simulations (например 400). Это поло
 Dataset fingerprint меняется, а отчёт содержит фактическое количество
 допущенных позиций. Loss разных фильтров не сравнивать напрямую.
 
-<!-- reviewed-interface-sha256: 5ac7c311ec1bb6723cb0a7e50def8b725afbcd7efa2aa49ec15ec52dee6b2ffd -->
+<!-- reviewed-interface-sha256: 9bac6c507b315919940d4049f00b912196dd43e38a2dce146a8a3094395f204d -->
 
 ## Архивный режим replay_budget
 
@@ -2254,7 +2254,9 @@ LR используется среднее значение validation с зад
 Для этого режима `--dataset-audit` проверяет данные и показывает число игр
 и позиций по источникам и разбиениям. При несовместимости проверка останавливается.
 
-### ResTNet RRTRRT: mixed-size offline training from scratch
+### ResTNet RRTRRT (архивная модель)
+
+Сохранена для воспроизведения прежних экспериментов. Для новых запусков используйте NBT5 или V5.
 
 Set `offline_scratch.architecture_id` to
 `GoldenResTNet-RRTRRT-Torus-5CH-MLV-v1`, `blocks: 6`, `hidden: 256`.
@@ -2267,13 +2269,39 @@ Use `replay_sources` and `sampling: "uniform"`; source weights determine
 the proportions of single-board, single-komi batches. Omit
 `initial_checkpoint` and `parameter_mode` to initialize fresh weights and Adam.
 Use a finite `max_steps`, `linear_knots`, and validation/checkpoint intervals.
-The normal pause/resume preserves the model, optimizer, RNG and ordered source
-schedule. V5-only fine-tuning/continuation and frozen collection modes are
+Rebuilding a board view after resume can advance the CPU Torch RNG.
+V5-only fine-tuning/continuation and frozen collection modes are
 not authorized for this new architecture by this change. Supported Arena
 evaluation includes 9, 13, 16 and 19 boards using the same model checkpoint
 and compatible V5 targets, including matches against V5. Do not infer
 playing strength from synthetic benchmark measurements or validation loss.
 Omit `offline_scratch.arena` for training-only jobs.
+
+### KataGo NBT5 Torus: universal model
+
+For mixed-size `offline_scratch` set
+`architecture_id: "KataGoNBT5-Torus-5CH-MLV"`, `blocks: 5`, `hidden: 192`.
+Use `replay_sources` as in `configs/operator/v5-offline-9-16.json`,
+with verified references to source shards. With `sampling: "uniform"`
+each batch has a single board size and komi; dataset weights allocate
+optimizer updates. Adam and all trainable parameters are shared.
+
+The architecture preserves the five nested bottleneck transformer blocks
+of KataGo with two transformer blocks each, a circular input convolution,
+periodic torus RoPE and the standard five V5 training targets.
+One checkpoint supports 9/13/16/19. For training from scratch omit
+`initial_checkpoint` and `parameter_mode`. Full fine-tuning uses the same
+architecture checkpoint (not V5) with `full_finetune` and verified replay.
+The `komi_only` scratch fine-tuning contract remains V5-specific.
+Standard pause/resume preserves Adam, step, RNG and replay schedule.
+Do not overwrite V5 checkpoints. For training only omit `offline_scratch.arena`.
+
+Further collection uses the standard `generate_only` with a registered
+NBT5 checkpoint; evaluation uses the native 5CH Golden-2 Arena, including
+matches against V5 on multiple sizes. First run `job ... --check` before
+requesting an actual launch. Select conservative GPU batch sizes, especially
+on 19x19: VRAM demand differs from V5, and synthetic throughput is not
+evidence of playing strength.
 
 ### Офлайн-адаптация входа коми V5
 

@@ -42,7 +42,7 @@ from gocube_golden.torus9 import (
 )
 from gocube_golden.torus9_m137_5ch import (
     BOARD_ARCHITECTURE_ID, M137_FIVE_CHANNEL_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_IDS, SIZE_ARCHITECTURE_ID,
-    KOMI_ARCHITECTURE_IDS, MLV_ARCHITECTURE_IDS,
+    KOMI_ARCHITECTURE_IDS, MLV_ARCHITECTURE_ID, MLV_ARCHITECTURE_IDS,
     build_m137_five_channel_observation, build_five_channel_observation,
     RULES_ARCHITECTURE_ID, rule_search_logits,
 )

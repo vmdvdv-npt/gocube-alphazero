@@ -1319,6 +1319,97 @@ def test_v5_cuda_auto_resume_and_nonfinite(tmp_path):
         assert fast.update == 4 and state_hash(fast.optimizer.state_dict()) == before
 
 
+def test_katago_nbt_mixed_sources_pause_resume(tmp_path):
+    from gocube_golden.torus9_m137_5ch import KATAGO_NBT_ARCHITECTURE_ID
+    from gocube_golden.model_factory import load_model, inference_board_model
+    from gocube_golden.board_spec import BoardSpec
+
+    torch.set_num_threads(1)
+    raw = mixed_fixture(tmp_path)
+    cfg = raw["offline_scratch"]
+    cfg.update(architecture_id=KATAGO_NBT_ARCHITECTURE_ID, blocks=5, hidden=192,
+               schedule={"linear_knots": [{"step": 0, "lr": .001}, {"step": 4, "lr": .0001}]})
+    for source in raw["replay_sources"]["datasets"]:
+        source["weight"] = 1
+    resolver = ArtifactResolver(tmp_path)
+    plan = compiled(raw, resolver)
+    sink = RecordingEventSink()
+    decisions = iter([None, "PAUSED"])
+    import random
+    torch.manual_seed(1234)
+    random.seed(1234)
+    root, paused = cpu(plan, resolver, sink, lambda: next(decisions))
+    assert paused["step"] == 1 and paused["state"] == "PAUSED"
+    _, report = cpu(plan, resolver, sink)
+    assert report["state"] == "COMPLETED" and report["source_updates"] == {"history": 2, "dao16": 2}
+    assert read_json(root / "manifest.json")["parent_checkpoint"] is None
+    saved = torch.load(root / "checkpoints/S4.pt", weights_only=True)
+    assert all(state["step"] == 4 for state in saved["optimizer_state_dict"]["state"].values())
+    assert saved["sampler"] == [cfg["training_seed"], 5]
+    assert saved["metadata"]["architecture_id"] == KATAGO_NBT_ARCHITECTURE_ID
+    assert saved["metadata"]["learning_rate"] == .0001
+    model = load_model(saved)
+    for n in (9, 13, 16, 19):
+        view = inference_board_model(model, BoardSpec(n, n, 5.5))
+        obs = torch.zeros(1, 5, n*n)
+        obs[:, 2] = obs[:, 4] = 1.
+        with torch.no_grad():
+            policy, wdl = view(obs)
+        assert policy.shape == (1, n*n+1) and wdl.shape == (1, 3)
+        assert torch.isfinite(policy).all() and torch.isfinite(wdl).all()
+    assert not list((root / "replay").glob("*.pt"))
+
+    # The interrupted path must be exactly equivalent to an uninterrupted run.
+    import copy
+    uninterrupted = copy.deepcopy(raw)
+    uninterrupted["run_id"] = "katago-uninterrupted"
+    torch.manual_seed(1234)
+    random.seed(1234)
+    direct_root, direct_report = cpu(compiled(uninterrupted, resolver), resolver, RecordingEventSink())
+    assert direct_report["state"] == "COMPLETED"
+    direct = torch.load(direct_root / "checkpoints/S4.pt", weights_only=True)
+    assert saved["metadata"]["model_hash"] == direct["metadata"]["model_hash"]
+    assert saved["sampler"] == direct["sampler"]
+    for name, value in saved["model_state_dict"].items():
+        assert torch.equal(value, direct["model_state_dict"][name])
+    for i, source_state in saved["optimizer_state_dict"]["state"].items():
+        for key, value in source_state.items():
+            assert torch.equal(value, direct["optimizer_state_dict"]["state"][i][key])
+    assert torch.equal(saved["torch_rng"], direct["torch_rng"])
+    assert saved["python_rng"] == direct["python_rng"]
+
+    winner = "S4"
+    online = {"schema": operator_job.SCHEMA, "profile": "historical-v1",
+              "run_id": "katago-online-check", "parent": "smoke/" + winner,
+              "self_play": {"board_mix": {"13": 1, "19": 1}}}
+    assert production_entrypoint.launch_operator_job(online, runs_root=tmp_path, check_only=True)["state"] == "VALIDATED"
+
+    frozen = read_json(Path("configs/operator/sequence-example.json"))["sequence"][1]["job"]
+    frozen.update(run_id="katago-frozen-check", parent="smoke/S4")
+    frozen["self_play"].update(board_mix={"16": 1})
+    checked = production_entrypoint.launch_operator_job(frozen, runs_root=tmp_path, check_only=True)
+    assert checked["state"] == "VALIDATED"
+    assert checked["resolved"]["workflow"]["steps"][0]["action"] == "frozen_collection"
+    assert checked["resolved"]["workflow"]["steps"][0]["config"]["architecture_id"] == KATAGO_NBT_ARCHITECTURE_ID
+
+    arena = {"schema": operator_job.SCHEMA, "run_id": "katago-arena-check",
+             "arenas": [{"id": "pair", "candidate": "smoke/S4", "reference": "smoke/S2",
+                         "referee": "golden-2", "board_size": 19, "komi": 5.5,
+                         "games": 192, "mcts_simulations": 64, "master_seed": 18}]}
+    checked = production_entrypoint.launch_operator_job(arena, runs_root=tmp_path, check_only=True)
+    assert checked["state"] == "VALIDATED"
+
+
+def test_katago_nbt_rejects_wrong_width(tmp_path):
+    from gocube_golden.torus9_m137_5ch import KATAGO_NBT_ARCHITECTURE_ID
+
+    raw = mixed_fixture(tmp_path)
+    raw["offline_scratch"].update(architecture_id=KATAGO_NBT_ARCHITECTURE_ID,
+                                  blocks=5, hidden=128)
+    with pytest.raises(ValueError, match="requires 5 blocks, width 192"):
+        operator_job.parse_job(raw)
+
+
 def test_restnet_mixed_sources_pause_resume(tmp_path):
     from gocube_golden.torus9_m137_5ch import RESTNET_ARCHITECTURE_ID
     from gocube_golden.model_factory import load_model, inference_board_model

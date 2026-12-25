@@ -23,7 +23,7 @@ from ..provenance import file_sha256, sha256_fingerprint
 from ..torus9_pcr import resolve_search_mode
 from ..torus9_m137_5ch import (
     RULES_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_IDS,
-    SIZE_ARCHITECTURE_IDS, KOMI_ARCHITECTURE_IDS, MLV_ARCHITECTURE_ID, MLV_ARCHITECTURE_IDS,
+    SIZE_ARCHITECTURE_IDS, KOMI_ARCHITECTURE_IDS, MLV_ARCHITECTURE_ID, MLV_ARCHITECTURE_IDS, COLLECTION_MLV_ARCHITECTURE_IDS,
 )
 from ..board_spec import TORUS9, TORUS9_RULES
 from ..torus9_rules import MODES, contract as rule_contract
@@ -904,7 +904,7 @@ def _check_board_models(learner, sizes, komi=None):
             sample = torch.zeros(1, *board.observation_shape)
             sample[:, 2] = sample[:, 4] = 1
             expected = [(1, board.action_count), (1, 3), (1, board.point_count, 3), (1,)]
-            if model.architecture_id == MLV_ARCHITECTURE_ID:
+            if model.architecture_id in MLV_ARCHITECTURE_IDS:
                 heads = model.forward_training(sample)
                 expected.append((1, 2 * board.point_count + 1))
             else:
@@ -1146,11 +1146,11 @@ def _effective(base, training, arena, self_play=None, offline=None, *, parent_ge
         mix = BoardMix.parse(self_play["board_mix"], training["games_per_iteration"], training["updates_per_iteration"],
                              referee=local_referee, komi_mix=self_play.get("komi_mix"), mcts_mix=self_play.get("mcts_mix"),
                              komi_schedule=self_play.get("komi_schedule"), komi_round=self_play.get("komi_round", False))
-        if mix.komi_mix and cfg["compatibility"]["architecture_id"] != MLV_ARCHITECTURE_ID:
-            raise ValueError("komi_schedule requires V5" if mix.scheduled else "komi_mix requires V5")
+        if mix.komi_mix and cfg["compatibility"]["architecture_id"] not in MLV_ARCHITECTURE_IDS:
+            raise ValueError("komi_schedule requires an MLV model" if mix.scheduled else "komi_mix requires an MLV model")
         if "komi_mix" in base["self_play"] and not mix.komi_mix:
             raise ValueError("Specify komi_mix explicitly when continuing a mixed parent")
-        if cfg["compatibility"]["architecture_id"] == MLV_ARCHITECTURE_ID:
+        if cfg["compatibility"]["architecture_id"] in MLV_ARCHITECTURE_IDS:
             for size in self_play["board_mix"]:
                 multi_value.check_condition(int(size), board.komi)
         if "board_mix" in base["self_play"] and set(base["self_play"]["board_mix"]) != set(self_play["board_mix"]):
@@ -1235,7 +1235,7 @@ def _validate_arena_player(player, item):
     if player.effective_config.config.compatibility.get("architecture_id") in MLV_ARCHITECTURE_IDS:
         multi_value.check_condition(item.get("board_size", 9), item.get("komi", 1.5), inference_only=True)
         if item.get("referee") in MODES:
-            raise ValueError("V5 requires an area-scoring 5CH Arena")
+            raise ValueError("MLV requires an area-scoring 5CH Arena")
 
 
 def _arena_step(job, item, candidate, reference, previous, *, execution_commit):
@@ -1433,8 +1433,8 @@ def _compile_workflow(job, resolver, execution_commit):
                 else:
                     play.setdefault("search_backend", gns.BACKEND)
                     cfg = parent.effective_config.config
-                    if cfg.compatibility.get("architecture_id") != MLV_ARCHITECTURE_ID:
-                        raise ValueError("generate_only requires a registered V5 parent")
+                    if cfg.compatibility.get("architecture_id") not in COLLECTION_MLV_ARCHITECTURE_IDS:
+                        raise ValueError("generate_only requires a registered V5 or NBT5 parent")
                     for size in play["board_mix"]:
                         _require_five_channel_checkpoint(parent, "Frozen self-play", board_size=int(size))
                     for key in ("komi", "tree_reuse", "search_mode", "pcr"):
@@ -1447,6 +1447,8 @@ def _compile_workflow(job, resolver, execution_commit):
                 step = {"step_id": "collection", "action": "frozen_collection",
                         "config": {"run_id": job["run_id"], "parent": None if external else parent.ref.to_dict(),
                                    "lineage_topology": collection_topology(play["board_mix"]),
+                                   **({"architecture_id": cfg.compatibility["architecture_id"]}
+                                      if not external and cfg.compatibility["architecture_id"] != MLV_ARCHITECTURE_ID else {}),
                                    "iterations": job["training"]["iterations"], "self_play": play,
                                    "execution": job["execution"]}}
                 workflow = {"workflow_id": job["run_id"], "topology": "torus9", "steps": [step]}
@@ -1465,8 +1467,8 @@ def _compile_workflow(job, resolver, execution_commit):
                                          parent_generation=parent.ref.generation)
                 if "replay_sources" in job:
                     from .replay_sources import allocation, references
-                    if main_config["compatibility"]["architecture_id"] != MLV_ARCHITECTURE_ID:
-                        raise ValueError("replay_sources requires V5")
+                    if main_config["compatibility"]["architecture_id"] not in MLV_ARCHITECTURE_IDS:
+                        raise ValueError("replay_sources requires an MLV model")
                     spec = job["replay_sources"]
                     for source in spec["datasets"]:
                         list(references(resolver.runs_root, source))

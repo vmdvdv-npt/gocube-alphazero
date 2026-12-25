@@ -11,7 +11,7 @@ from .neural import model_hash
 from .torus9_m137_5ch import (
     RULES_ARCHITECTURE_ID, RULE_CHANNELS, BOARD_ARCHITECTURE_ID, M137_FIVE_CHANNEL_ARCHITECTURE_ID, M137_FIVE_CHANNEL_CHANNELS,
     SCRATCH_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_IDS, SIZE_ARCHITECTURE_ID,
-    MLV_ARCHITECTURE_ID, RESTNET_ARCHITECTURE_ID, MultiValueGraphNet,
+    MLV_ARCHITECTURE_ID, RESTNET_ARCHITECTURE_ID, KATAGO_NBT_ARCHITECTURE_ID, MultiValueGraphNet,
     KOMI_ARCHITECTURE_ID, KomiConditionedGraphNet, ScratchGraphNet, SizeConditionedGraphNet, Torus9M137FiveChannelGraphNet,
 )
 
@@ -20,6 +20,9 @@ def new_model(*, hidden: int, blocks: int, board: BoardSpec = TORUS9, architectu
     if architecture_id == RESTNET_ARCHITECTURE_ID:
         from .restnet import ResTNet
         return ResTNet(hidden=hidden, blocks=blocks, board=board)
+    if architecture_id == KATAGO_NBT_ARCHITECTURE_ID:
+        from .katago_nbt import KataGoNBT5Torus
+        return KataGoNBT5Torus(hidden=hidden, blocks=blocks, board=board)
     if architecture_id == MLV_ARCHITECTURE_ID:
         return MultiValueGraphNet(hidden=hidden, blocks=blocks, board=board)
     if architecture_id == KOMI_ARCHITECTURE_ID:
@@ -162,6 +165,9 @@ def _copy_to_board(source, board, *, inference_only=False):
     elif inference_only and architecture == RESTNET_ARCHITECTURE_ID:
         from .restnet import ResTNet
         target = ResTNet(hidden=source.hidden, blocks=source.blocks_count, board=board, inference_only=True)
+    elif inference_only and architecture == KATAGO_NBT_ARCHITECTURE_ID:
+        from .katago_nbt import KataGoNBT5Torus
+        target = KataGoNBT5Torus(hidden=source.hidden, blocks=source.blocks_count, board=board, inference_only=True)
     else:
         target = new_model(hidden=source.hidden, blocks=source.blocks_count, board=board,
                            architecture_id=architecture)
@@ -187,7 +193,14 @@ def shared_board_model(source, board: BoardSpec):
         raise ValueError("Expected a five-channel Torus9 scratch model")
     if board == source.board:
         return source
-    target = transfer_model(source, board)
+    # A new geometry view copies all learned state. Its temporary random
+    # initialization must not advance the learner RNG (e.g. after resume).
+    # Preserve the established V5 contract and isolate only NBT5.
+    if source.architecture_id == KATAGO_NBT_ARCHITECTURE_ID:
+        with torch.random.fork_rng(devices=[]):
+            target = transfer_model(source, board)
+    else:
+        target = transfer_model(source, board)
     parameters = dict(source.named_parameters())
     target.load_state_dict({**target.state_dict(), **parameters, **_shared_statistics(source)}, strict=True, assign=True)
     if any(p is not parameters[name] for name, p in target.named_parameters()):

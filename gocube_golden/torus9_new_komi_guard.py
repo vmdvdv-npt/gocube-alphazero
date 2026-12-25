@@ -16,6 +16,7 @@ from .neural_observation_policy import (
 from .torus9_m137_5ch import (
     M137_FIVE_CHANNEL_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_IDS, BOARD_ARCHITECTURE_ID,
     M137_FIVE_CHANNEL_CHANNELS, RULES_ARCHITECTURE_ID, RULE_CHANNELS,
+    KATAGO_NBT_ARCHITECTURE_ID,
 )
 
 
@@ -74,6 +75,11 @@ def assert_new_komi_training_model(model: Any) -> dict[str, object]:
         raise ValueError("Torus9 training model has no architecture_config mapping")
     projection = getattr(model, "input_projection", None)
     in_features = getattr(projection, "in_features", None)
+    if config.get("architecture_id") == KATAGO_NBT_ARCHITECTURE_ID:
+        from torch.nn import Conv2d
+        if not isinstance(projection, Conv2d) or projection.padding_mode != "circular":
+            raise ValueError("KataGo NBT5 requires the circular input convolution")
+        in_features = projection.in_channels
     if in_features is None:
         raise ValueError("Torus9 training model has no input projection width")
     channels = config.get("observation_channels", M137_FIVE_CHANNEL_CHANNELS)

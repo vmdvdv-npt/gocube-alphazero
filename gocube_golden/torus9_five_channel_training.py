@@ -617,7 +617,7 @@ def board_mix(config, generation=None):
                          komi_mix=config.self_play.get("komi_mix"), mcts_mix=config.self_play.get("mcts_mix"),
                          komi_schedule=config.self_play.get("komi_schedule"), completed=completed,
                          komi_round=config.self_play.get("komi_round", False))
-    if mix.komi_mix and (config.compatibility.get("architecture_id") != MLV_ARCHITECTURE_ID
+    if mix.komi_mix and (config.compatibility.get("architecture_id") not in MLV_ARCHITECTURE_IDS
                          or referee is None or (not mix.scheduled and config.execution["workers"] < len(mix.komi_mix))):
         if mix.scheduled:
             raise ValueError("komi_schedule requires V5 and Golden-2")
