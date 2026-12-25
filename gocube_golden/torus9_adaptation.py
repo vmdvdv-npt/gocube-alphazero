@@ -27,6 +27,7 @@ from .provenance import capture_code_identity, file_sha256, sha256_fingerprint
 from .process_supervision import atomic_write_json
 from .selfplay_engine import (BatchSuspended, CooperativeSelfPlayResult, SharedMemorySpec,
     SelfPlayEngineConfig, run_cooperative_selfplay)
+from .katago_nbt import KataGoNBT5Torus
 from .torus9_m137_5ch import MultiValueGraphNet, Torus9M137FiveChannelGraphNet, build_five_channel_observation
 from .torus9_new_komi_guard import assert_new_komi_training_model
 from .torus9_pcr import PlayoutCapRandomization, resolve_search_mode
@@ -579,6 +580,8 @@ def shared(name):
 
 
 class AdaptationTrainer:
+    FIXED_BATCH_SIZE = 64
+
     def __init__(self, bootstrap: Path, *, device='cpu', seed=2026092701):
         if file_sha256(bootstrap) != BOOTSTRAP_SHA:
             raise ValueError('Canonical bootstrap SHA mismatch')
@@ -622,7 +625,7 @@ class AdaptationTrainer:
 
     def batch(self, games, update):
         rng = random.Random(self.seed + update)
-        chosen = [games[rng.randrange(len(games))] for _ in range(64)]
+        chosen = [games[rng.randrange(len(games))] for _ in range(AdaptationTrainer.FIXED_BATCH_SIZE)]
         indices = []
         for i, g in enumerate(chosen):
             n = len(g['score'])
@@ -653,7 +656,14 @@ class AdaptationTrainer:
             losses.update(measured('loss.multi_value', lambda: multi_value.distribution_losses(
                 area_logits, multi_value.area_margin(batch['ownership']), obs[:, 2, 0],
                 area_mask=batch.get('area_mask'), label_mask=batch.get('label_mask'))))
-        metrics = {'brier': measured('metric.brier', lambda: ((value.softmax(1) - batch['z']) ** 2).sum(1).mean()),
+
+        def brier_metrics():
+            if isinstance(model, KataGoNBT5Torus):
+                rows = model.brier_rows(obs, value, area_logits, batch['z'])
+                return {name: row.mean() for name, row in rows.items()}
+            return {'brier': ((value.softmax(1) - batch['z']) ** 2).sum(1).mean()}
+
+        metrics = {**measured('metric.brier', brier_metrics),
                    'score_mae_points': measured('metric.score_mae_points', lambda: ((score - batch['score']).abs() * model.board.score_scale).mean()),
                    'policy_entropy': measured('metric.policy_entropy', lambda: -(policy.softmax(1) * policy.log_softmax(1)).sum(1).mean())}
         if evaluation_metrics:

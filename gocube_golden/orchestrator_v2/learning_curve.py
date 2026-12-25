@@ -21,6 +21,7 @@ import time
 import torch
 import torch.nn.functional as F
 
+from ..katago_nbt import KataGoNBT5Torus
 from ..notifications import create_telegram_dispatcher, operator_event
 from ..process_supervision import atomic_write_json
 from ..provenance import file_sha256, sha256_fingerprint
@@ -230,7 +231,14 @@ def evaluation_state(trainer):
 
 
 def row_metrics(trainer, batch):
-    policy, value, ownership, score = trainer.model.forward_auxiliary(batch['observation'])
+    model = trainer.model
+    obs = batch['observation']
+    if isinstance(model, KataGoNBT5Torus):
+        policy, value, ownership, score, area = model.forward_training(obs)
+        brier = model.brier_rows(obs, value, area, batch['z'])
+    else:
+        policy, value, ownership, score = model.forward_auxiliary(obs)
+        brier = {'brier': (value.softmax(1) - batch['z']).square().sum(1)}
     log_policy = policy.log_softmax(1)
     pi = batch['pi']
     entropy = -(torch.where(pi > 0, pi * pi.clamp_min(torch.finfo(pi.dtype).tiny).log(), 0)).sum(1)
@@ -239,7 +247,7 @@ def row_metrics(trainer, batch):
                'wdl_ce': -(batch['z'] * value.log_softmax(1)).sum(1),
                'ownership': F.cross_entropy(ownership.reshape(-1, 3), batch['ownership'].reshape(-1), reduction='none').reshape(len(pi), -1).mean(1),
                'score_mse': (score - batch['score']).square().reshape(len(pi), -1).mean(1),
-               'brier': (value.softmax(1) - batch['z']).square().sum(1),
+               **brier,
                'score_mae_points': ((score - batch['score']).abs() * 81.5).reshape(len(pi), -1).mean(1)}
     metrics['policy_kl'] = metrics['policy_ce'] - entropy
     metrics['total_loss'] = sum(metrics[k] for k in ('policy_ce', 'wdl_ce', 'ownership', 'score_mse'))

@@ -62,3 +62,49 @@ For the supported operator path and replay safeguards see the
 [Orchestrator V2 launch guide](orchestrator-v2/ORCHESTRATOR_V2_LAUNCH_GUIDE.md).
 No playing-strength or learning-curve claim follows from shape, parity,
 native search integration or the timing benchmark.
+
+## Win probability
+
+For new NBT5 models, search uses the integer area distribution at every
+supported komi (`area-tail-all-komi-v1`). If M is own minus opposing area
+before komi, Black wins for M > komi and White wins for M > −komi.
+A draw has zero mass at half-integer komi. The reported Brier score uses
+the actor's WDL probabilities. For each evaluated size and komi the
+`by_condition` table in offline validation and test results also reports
+`brier_wdl` from the direct head and `brier_area` from the area distribution.
+Each score averages the sum of squared probability errors across win,
+draw and loss per position (range 0 to 2, lower is better). For new NBT5
+actors `brier` equals `brier_area`. For legacy actors at 1.5 it equals
+`brier_wdl`. The direct WDL head still receives its own
+cross-entropy loss. No loss weights changed.
+
+Checkpoint hashes include the search mode. Older NBT5 actors retain their
+recorded direct WDL at 1.5 and area tails elsewhere, including after board
+transfer, resume and fine-tuning. V5 and archival ResTNet retain their own
+behavior. The new rule alone does not establish better calibration or Elo.
+
+## Synthetic transfer experiment
+
+Run `PYTHONPATH=. python tests/nbt5_transfer_probe.py` on CPU. The experiment
+starts with three fresh initializations (17, 29, 41). For each initialization,
+two independent copies train only the policy objective on 9×9 or 13×13
+(64 Adam steps, batch 8, learning rate 0.0003, komi 1.5). The label is the
+only immediate capture. A second opponent stone has two liberties. The
+rules engine verifies the capture. Evaluation holds out the four diagonal
+decoy offsets (±4, ±4) and uses the same 32 cases on each board, balanced
+across colors and directions. Each case also has a translated copy with
+the capturing move across the seam.
+
+Correct top-ranked legal moves, including PASS among the choices, on CPU
+with PyTorch 2.4.1. Each cell counts the same 32 cases across three seeds.
+
+| Training board | 9×9 | 13×13 | 16×16 | 19×19 |
+|---|---:|---:|---:|---:|
+| Untrained | 4/96 | 4/96 | 4/96 | 4/96 |
+| 9×9 | 76/96 | 73/96 | 73/96 | 72/96 |
+| 13×13 | 74/96 | 75/96 | 75/96 | 73/96 |
+
+Seam copies gave identical counts for each seed and size and are excluded
+from the denominators. The probe shows transfer of this local tactic.
+The cases are correlated, the boards sparse and komi fixed. This does
+not measure long-range reading, full-game strength or value calibration.

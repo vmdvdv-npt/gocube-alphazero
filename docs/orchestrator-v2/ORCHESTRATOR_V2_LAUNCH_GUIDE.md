@@ -1786,7 +1786,7 @@ offline_scratch.required_new_simulations (например 400). Это поло
 Dataset fingerprint меняется, а отчёт содержит фактическое количество
 допущенных позиций. Loss разных фильтров не сравнивать напрямую.
 
-<!-- reviewed-interface-sha256: 9bac6c507b315919940d4049f00b912196dd43e38a2dce146a8a3094395f204d -->
+<!-- reviewed-interface-sha256: d47c7a8fd8b81c8721f18d1a1bf155f5f5da658d85c80b48779bbe1632a753aa -->
 
 ## Архивный режим replay_budget
 
@@ -2289,6 +2289,32 @@ optimizer updates. Adam and all trainable parameters are shared.
 The architecture preserves the five nested bottleneck transformer blocks
 of KataGo with two transformer blocks each, a circular input convolution,
 periodic torus RoPE and the standard five V5 training targets.
+New NBT5 initializations use `multi_value.search = area-tail-all-komi-v1`.
+Search and the Brier metric integrate the predicted area distribution at
+the actual komi, including 1.5. Direct WDL cross-entropy remains a separate
+training loss. The search mode is part of the model hash. Loading, resuming
+or fine-tuning a previous NBT5 checkpoint retains its recorded search mode
+(`primary-at-1.5-else-area-tail-v1`). Brier follows that actor as well.
+Use a fresh initialization to train with the new mode. V5 is unchanged.
+
+NBT5 reports three Brier scores. Lower is better for each score.
+`brier_wdl` uses the direct WDL head, `brier_area` uses the area distribution
+at the actual komi and `brier` uses the probabilities supplied to search.
+All three compare the same positions and outcomes. They are diagnostics
+and do not affect total loss, the LR schedule or checkpoint selection.
+
+In offline training read `metrics/validation.json` at each step with
+validation and `report.json` under `test` for the winning checkpoint.
+The `by_condition` object groups observed pairs such as `16@5.5` and includes
+`positions`. Sources sharing a pair are pooled by evaluated position count.
+The overall means still use the configured source weights. Individual sources
+remain available under `by_source`.
+
+Online iteration summaries use `validation_by_condition` for self-play
+and `replay_sources.validation_by_condition` for independent replay.
+Online `positions` counts validation draws, including repeats.
+Only evaluated combinations appear. No missing pair is assigned a zero score.
+
 One checkpoint supports 9/13/16/19. For training from scratch omit
 `initial_checkpoint` and `parameter_mode`. Full fine-tuning uses the same
 architecture checkpoint (not V5) with `full_finetune` and verified replay.

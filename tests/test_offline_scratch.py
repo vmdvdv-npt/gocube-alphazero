@@ -1342,6 +1342,18 @@ def test_katago_nbt_mixed_sources_pause_resume(tmp_path):
     assert paused["step"] == 1 and paused["state"] == "PAUSED"
     _, report = cpu(plan, resolver, sink)
     assert report["state"] == "COMPLETED" and report["source_updates"] == {"history": 2, "dao16": 2}
+    history = json.loads((root / "metrics/validation.json").read_text())
+    assert history == report["validation"]
+    for split in [*history, report["test"]]:
+        assert set(split["by_condition"]) == {"9@1.5", "16@6.5"}
+        for key, source in (("9@1.5", "history"), ("16@6.5", "dao16")):
+            row = split["by_condition"][key]
+            assert row["positions"] > 0
+            assert row["brier"] == row["brier_area"]
+            for metric in ("brier", "brier_area", "brier_wdl"):
+                assert row[metric] == pytest.approx(split["by_source"][source][metric])
+        assert split["total"] == pytest.approx(sum(
+            split[k] for k in ("policy", "wdl", "score", "ownership", "area_nll", "mlv_nll")))
     assert read_json(root / "manifest.json")["parent_checkpoint"] is None
     saved = torch.load(root / "checkpoints/S4.pt", weights_only=True)
     assert all(state["step"] == 4 for state in saved["optimizer_state_dict"]["state"].values())
@@ -1441,3 +1453,30 @@ def test_restnet_mixed_sources_pause_resume(tmp_path):
         assert p.shape == (1, n*n+1) and v.shape == (1, 3)
         assert torch.isfinite(p).all() and torch.isfinite(v).all()
     assert not list((root / "replay").glob("*.pt"))
+
+
+def test_legacy_nbt_scratch_initial_and_restore_preserve_search(tmp_path):
+    from gocube_golden.model_factory import model_metadata
+    from gocube_golden.orchestrator_v2.scratch_training import ScratchTrainer
+    from gocube_golden.torus9_m137_5ch import KATAGO_NBT_ARCHITECTURE_ID
+
+    raw = mixed_fixture(tmp_path)
+    raw["offline_scratch"].update(architecture_id=KATAGO_NBT_ARCHITECTURE_ID, blocks=5, hidden=192)
+    cfg = compiled(raw, ArtifactResolver(tmp_path))["offline_scratch"]
+    original = ScratchTrainer(cfg, "cpu")
+    original.model.search_mode = "primary-at-1.5-else-area-tail-v1"
+    meta = dict(model_metadata(original.model), optimizer_step=0, identity={},
+                initialization_seed=cfg["initialization_seed"], learning_rate=original.learning_rate)
+    path = tmp_path / "legacy.pt"
+    payload = dict(metadata=meta, model_state_dict=original.model.state_dict())
+    torch.save(payload, path)
+    assert ScratchTrainer(cfg, "cpu", initial=path).model.use_direct_wdl
+
+    import random
+    trainer = ScratchTrainer(cfg, "cpu")
+    assert not trainer.model.use_direct_wdl
+    payload.update(optimizer_state_dict=original.optimizer.state_dict(), sampler=[trainer.seed, 1],
+                   python_rng=random.getstate(), torch_rng=torch.get_rng_state(), cuda_rng=None, progress={})
+    trainer.restore(payload, {})
+    assert trainer.model.use_direct_wdl
+    assert model_hash(trainer.model) == meta["model_hash"]
