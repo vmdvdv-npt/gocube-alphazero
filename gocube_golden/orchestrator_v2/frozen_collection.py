@@ -14,7 +14,7 @@ from ..torus9_pcr import resolve_search_mode
 from ..model_factory import shared_board_model, load_model
 from ..notifications import create_telegram_dispatcher, operator_event
 from ..process_supervision import atomic_write_json
-from ..torus9_m137_5ch import MLV_ARCHITECTURE_ID
+from ..torus9_m137_5ch import MLV_ARCHITECTURE_ID, MLV_ARCHITECTURE_IDS
 from ..torus9_adaptation import game_targets, save_torch, selfplay, validate_game
 from .board_mix import BoardMix, collection_topology, generate_shard, run_wave
 from .contracts import CheckpointRef, EffectiveConfig
@@ -49,8 +49,13 @@ def collect(plan, *, resolver, resume, supervised=False, heartbeat=None, boundar
     if any((base / run_id).exists() for base in runs.glob(f"*/{run_storage.ARCHIVE}")):
         raise ValueError("Cannot resume or replace an archived lineage")
 
+    # New architectures are explicitly pinned by operator compilation.
+    # Legacy V5 and external Daoqi plans retain their historical identity.
+    architecture = plan.get("architecture_id", MLV_ARCHITECTURE_ID)
+    if architecture not in MLV_ARCHITECTURE_IDS or (external and architecture != MLV_ARCHITECTURE_ID):
+        raise ValueError("Invalid frozen collection architecture")
     effective = EffectiveConfig(
-        topology=topology, compatibility={"architecture_id": MLV_ARCHITECTURE_ID, "input_channels": 5},
+        topology=topology, compatibility={"architecture_id": architecture, "input_channels": 5},
         self_play=plan["self_play"], execution=plan["execution"],
         training={"iterations": plan["iterations"], "optimizer_steps_per_iteration": 0},
         replay={"policy": "frozen-selfplay"},
@@ -168,8 +173,8 @@ def _run(plan, source, provenance, output, sink, catalog, commit, heartbeat, bou
     else:
         raw = torch.load(source, map_location="cpu", weights_only=True)
         original = load_model(raw, device=plan["execution"]["device"]).eval().requires_grad_(False)
-        if original.architecture_id != MLV_ARCHITECTURE_ID:
-            raise ValueError("This collection mode requires a V5 source")
+        if original.architecture_id != plan.get("architecture_id", MLV_ARCHITECTURE_ID):
+            raise ValueError("Frozen collection architecture differs from the bound checkpoint")
 
     settings = plan["self_play"]
     caps = resolve_search_mode(settings)

@@ -479,7 +479,7 @@ def _train(plan, resolver, root, *, device, mark, control, sink, completed_arena
     notify(sink, root, "TRAINING_STARTED", "start", mode=("Offline continuation (Adam/RNG restored)" if continuation else
                  "Offline V5 komi_only" if trainer.parameter_mode == "komi_only" else
                  "Offline V5 full fine-tuning" if trainer.finetune else "Offline training from scratch"),
-           architecture=f"{cfg['blocks']} × {cfg['hidden']} • " + ("V5 5CH" if spec else "Torus9 5CH"),
+           architecture=f"{cfg['blocks']} × {cfg['hidden']} • " + (cfg["architecture_id"] if spec else "Torus9 5CH"),
            dataset=", ".join(weights) if spec else f"M{cfg['dataset']['first']}–M{cfg['dataset']['last']}",
            games=dataset["games"], positions=dataset["positions"], batch_size=cfg["batch_size"],
            initial_lr=(step_rate(schedule, offset + 1, budget, 0) if continuation and "linear_knots" in schedule

@@ -13,7 +13,8 @@ from ..state import rules_fingerprint_for
 from ..topology import TORUS_9X9
 from ..torus9_rules import MODES
 from ..torus9_adaptation import FINGERPRINT
-from ..torus9_m137_5ch import MLV_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_IDS
+from ..torus9_m137_5ch import (MLV_ARCHITECTURE_ID, MLV_ARCHITECTURE_IDS, KATAGO_NBT_ARCHITECTURE_ID,
+                               SCRATCH_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_IDS)
 from ..torus9_five_channel_training import SCHEMA as ORDINARY
 from .operator_job import (ARENA_DEFAULTS, _arena_runs, _integer, _name, _object,
                            _require_five_channel_checkpoint, _selector, resolve_checkpoint)
@@ -105,11 +106,15 @@ def normalize(raw):
     for key in ("initialization_seed", "training_seed"):
         if _integer(cfg.get(key), key, 0) >= 2**63:
             raise ValueError("seed exceeds signed 64-bit range")
+    if cfg.get("architecture_id") == KATAGO_NBT_ARCHITECTURE_ID and (
+            (cfg["blocks"], cfg["hidden"]) != (5, 192) or "replay_sources" not in raw):
+        raise ValueError("KataGo NBT5 requires 5 blocks, width 192 and offline replay_sources")
     if "parameter_mode" in cfg and (
             cfg["parameter_mode"] not in ("komi_only", "full_finetune")
             or "initial_checkpoint" not in cfg or "replay_sources" not in raw
-            or cfg.get("architecture_id") != MLV_ARCHITECTURE_ID):
-        raise ValueError("offline parameter_mode requires komi_only or full_finetune with V5, initial_checkpoint and replay_sources")
+            or cfg.get("architecture_id") not in MLV_ARCHITECTURE_IDS
+            or (cfg["parameter_mode"] == "komi_only" and cfg.get("architecture_id") != MLV_ARCHITECTURE_ID)):
+        raise ValueError("offline parameter_mode requires full_finetune with MLV or komi_only with V5, initial_checkpoint and replay_sources")
     if "initial_checkpoint" in cfg:
         _selector(cfg["initial_checkpoint"], "initial_checkpoint")
     if "exclude_empty_board_pass_pass" in cfg and (
@@ -155,8 +160,8 @@ def normalize(raw):
         raise ValueError("split fractions must sum to 1")
     if "replay_sources" in raw:
         from .replay_sources import normalize as normalize_sources
-        if cfg.get("architecture_id") != MLV_ARCHITECTURE_ID or "dataset" in cfg:
-            raise ValueError("Offline replay_sources replaces dataset and requires V5")
+        if cfg.get("architecture_id") not in MLV_ARCHITECTURE_IDS or "dataset" in cfg:
+            raise ValueError("Offline replay_sources replaces dataset and requires an MLV model")
         raw = dict(raw, replay_sources=normalize_sources(raw["replay_sources"], cfg.get("max_steps"), offline=True))
         if cfg["sampling"] == "balanced_komi":
             weights = {}
@@ -182,16 +187,16 @@ def normalize(raw):
     if "arena" in cfg:
         allowed = {"reference", "games", "mcts_simulations", "master_seed",
                    "referee", "tree_reuse", "every_steps", "board_size"}
-        if cfg.get("architecture_id") == MLV_ARCHITECTURE_ID:
+        if cfg.get("architecture_id") in MLV_ARCHITECTURE_IDS:
             allowed.add("komi")
         item = _object(cfg["arena"], allowed, "arena")
         every = item.pop("every_steps", None)
         arena, = _arena_runs([dict(item, id="final", candidate="scratch/best")], defaults=ARENA_DEFAULTS)
         del arena["candidate"], arena["id"]
-        if cfg.get("architecture_id") == MLV_ARCHITECTURE_ID:
+        if cfg.get("architecture_id") in MLV_ARCHITECTURE_IDS:
             check_condition(arena.get("board_size", 9), arena.get("komi", 1.5), inference_only=True)
             if arena["referee"] in MODES:
-                raise ValueError("V5 requires an area-scoring 5CH Arena")
+                raise ValueError("MLV requires an area-scoring 5CH Arena")
         if arena["games"] < PRODUCTION_MIN_GAMES:
             raise ValueError(f"scratch production Arena requires >= {PRODUCTION_MIN_GAMES} games")
         if every is not None:
