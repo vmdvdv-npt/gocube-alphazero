@@ -1786,7 +1786,7 @@ offline_scratch.required_new_simulations (например 400). Это поло
 Dataset fingerprint меняется, а отчёт содержит фактическое количество
 допущенных позиций. Loss разных фильтров не сравнивать напрямую.
 
-<!-- reviewed-interface-sha256: baec2cef5ed49056c6efc37d5323fa7e3a5f138a47eefd65d271d1c941fd3a72 -->
+<!-- reviewed-interface-sha256: 5ac7c311ec1bb6723cb0a7e50def8b725afbcd7efa2aa49ec15ec52dee6b2ffd -->
 
 ## Архивный режим replay_budget
 
@@ -2253,6 +2253,27 @@ LR используется среднее значение validation с зад
 сохраняются шаг, веса и Adam, а выбор источника продолжается с того же места.
 Для этого режима `--dataset-audit` проверяет данные и показывает число игр
 и позиций по источникам и разбиениям. При несовместимости проверка останавливается.
+
+### ResTNet RRTRRT: mixed-size offline training from scratch
+
+Set `offline_scratch.architecture_id` to
+`GoldenResTNet-RRTRRT-Torus-5CH-MLV-v1`, `blocks: 6`, `hidden: 256`.
+The model uses four circular-convolution residual blocks and two global
+relative-bias transformer blocks (RRTRRT), four attention heads and V5
+five-channel observations, size and komi conditioning, and all V5 targets.
+It shares weights and running normalization state across board sizes.
+
+Use `replay_sources` and `sampling: "uniform"`; source weights determine
+the proportions of single-board, single-komi batches. Omit
+`initial_checkpoint` and `parameter_mode` to initialize fresh weights and Adam.
+Use a finite `max_steps`, `linear_knots`, and validation/checkpoint intervals.
+The normal pause/resume preserves the model, optimizer, RNG and ordered source
+schedule. V5-only fine-tuning/continuation and frozen collection modes are
+not authorized for this new architecture by this change. Supported Arena
+evaluation includes 9, 13, 16 and 19 boards using the same model checkpoint
+and compatible V5 targets, including matches against V5. Do not infer
+playing strength from synthetic benchmark measurements or validation loss.
+Omit `offline_scratch.arena` for training-only jobs.
 
 ### Офлайн-адаптация входа коми V5
 

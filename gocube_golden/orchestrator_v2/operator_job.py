@@ -23,7 +23,7 @@ from ..provenance import file_sha256, sha256_fingerprint
 from ..torus9_pcr import resolve_search_mode
 from ..torus9_m137_5ch import (
     RULES_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_IDS,
-    SIZE_ARCHITECTURE_IDS, KOMI_ARCHITECTURE_IDS, MLV_ARCHITECTURE_ID,
+    SIZE_ARCHITECTURE_IDS, KOMI_ARCHITECTURE_IDS, MLV_ARCHITECTURE_ID, MLV_ARCHITECTURE_IDS,
 )
 from ..board_spec import TORUS9, TORUS9_RULES
 from ..torus9_rules import MODES, contract as rule_contract
@@ -1232,7 +1232,7 @@ def _arena_profile(arena, *, rules=None):
 
 
 def _validate_arena_player(player, item):
-    if player.effective_config.config.compatibility.get("architecture_id") == MLV_ARCHITECTURE_ID:
+    if player.effective_config.config.compatibility.get("architecture_id") in MLV_ARCHITECTURE_IDS:
         multi_value.check_condition(item.get("board_size", 9), item.get("komi", 1.5), inference_only=True)
         if item.get("referee") in MODES:
             raise ValueError("V5 requires an area-scoring 5CH Arena")

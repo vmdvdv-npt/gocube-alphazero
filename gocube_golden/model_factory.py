@@ -11,12 +11,15 @@ from .neural import model_hash
 from .torus9_m137_5ch import (
     RULES_ARCHITECTURE_ID, RULE_CHANNELS, BOARD_ARCHITECTURE_ID, M137_FIVE_CHANNEL_ARCHITECTURE_ID, M137_FIVE_CHANNEL_CHANNELS,
     SCRATCH_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_IDS, SIZE_ARCHITECTURE_ID,
-    MLV_ARCHITECTURE_ID, MultiValueGraphNet,
+    MLV_ARCHITECTURE_ID, RESTNET_ARCHITECTURE_ID, MultiValueGraphNet,
     KOMI_ARCHITECTURE_ID, KomiConditionedGraphNet, ScratchGraphNet, SizeConditionedGraphNet, Torus9M137FiveChannelGraphNet,
 )
 
 
 def new_model(*, hidden: int, blocks: int, board: BoardSpec = TORUS9, architecture_id: str | None = None):
+    if architecture_id == RESTNET_ARCHITECTURE_ID:
+        from .restnet import ResTNet
+        return ResTNet(hidden=hidden, blocks=blocks, board=board)
     if architecture_id == MLV_ARCHITECTURE_ID:
         return MultiValueGraphNet(hidden=hidden, blocks=blocks, board=board)
     if architecture_id == KOMI_ARCHITECTURE_ID:
@@ -156,6 +159,9 @@ def _copy_to_board(source, board, *, inference_only=False):
     if inference_only and architecture == MLV_ARCHITECTURE_ID:
         target = MultiValueGraphNet(hidden=source.hidden, blocks=source.blocks_count,
                                     board=board, inference_only=True)
+    elif inference_only and architecture == RESTNET_ARCHITECTURE_ID:
+        from .restnet import ResTNet
+        target = ResTNet(hidden=source.hidden, blocks=source.blocks_count, board=board, inference_only=True)
     else:
         target = new_model(hidden=source.hidden, blocks=source.blocks_count, board=board,
                            architecture_id=architecture)
@@ -163,8 +169,16 @@ def _copy_to_board(source, board, *, inference_only=False):
     if parameters.keys() != dict(target.named_parameters()).keys():
         raise ValueError("Incompatible parameter names for board transfer")
     # Keep only the target's persistent buffers. Derived geometry stays local.
-    target.load_state_dict({**target.state_dict(), **parameters}, strict=True)
+    learned_buffers = _shared_statistics(source)
+    target.load_state_dict({**target.state_dict(), **parameters, **learned_buffers}, strict=True)
     return target.to(next(source.parameters()).device)
+
+
+def _shared_statistics(source):
+    # BatchNorm running statistics are learned state, not board geometry.
+    return {name: buf for name, buf in source.named_buffers()
+            if source.architecture_id == RESTNET_ARCHITECTURE_ID
+            and name.endswith((".running_mean", ".running_var", ".num_batches_tracked"))}
 
 
 def shared_board_model(source, board: BoardSpec):
@@ -175,7 +189,7 @@ def shared_board_model(source, board: BoardSpec):
         return source
     target = transfer_model(source, board)
     parameters = dict(source.named_parameters())
-    target.load_state_dict({**target.state_dict(), **parameters}, strict=True, assign=True)
+    target.load_state_dict({**target.state_dict(), **parameters, **_shared_statistics(source)}, strict=True, assign=True)
     if any(p is not parameters[name] for name, p in target.named_parameters()):
         raise RuntimeError("Board view lost shared parameters")
     return target
