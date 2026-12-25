@@ -69,7 +69,13 @@ For new NBT5 models, search uses the integer area distribution at every
 supported komi (`area-tail-all-komi-v1`). If M is own minus opposing area
 before komi, Black wins for M > komi and White wins for M > −komi.
 A draw has zero mass at half-integer komi. The reported Brier score uses
-the actor's WDL probabilities. The direct WDL head still receives its own
+the actor's WDL probabilities. For each evaluated size and komi the
+`by_condition` table in offline validation and test results also reports
+`brier_wdl` from the direct head and `brier_area` from the area distribution.
+Each score averages the sum of squared probability errors across win,
+draw and loss per position (range 0 to 2, lower is better). For new NBT5
+actors `brier` equals `brier_area`. For legacy actors at 1.5 it equals
+`brier_wdl`. The direct WDL head still receives its own
 cross-entropy loss. No loss weights changed.
 
 Checkpoint hashes include the search mode. Older NBT5 actors retain their

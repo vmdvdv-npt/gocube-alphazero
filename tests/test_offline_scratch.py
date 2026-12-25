@@ -1342,6 +1342,18 @@ def test_katago_nbt_mixed_sources_pause_resume(tmp_path):
     assert paused["step"] == 1 and paused["state"] == "PAUSED"
     _, report = cpu(plan, resolver, sink)
     assert report["state"] == "COMPLETED" and report["source_updates"] == {"history": 2, "dao16": 2}
+    history = json.loads((root / "metrics/validation.json").read_text())
+    assert history == report["validation"]
+    for split in [*history, report["test"]]:
+        assert set(split["by_condition"]) == {"9@1.5", "16@6.5"}
+        for key, source in (("9@1.5", "history"), ("16@6.5", "dao16")):
+            row = split["by_condition"][key]
+            assert row["positions"] > 0
+            assert row["brier"] == row["brier_area"]
+            for metric in ("brier", "brier_area", "brier_wdl"):
+                assert row[metric] == pytest.approx(split["by_source"][source][metric])
+        assert split["total"] == pytest.approx(sum(
+            split[k] for k in ("policy", "wdl", "score", "ownership", "area_nll", "mlv_nll")))
     assert read_json(root / "manifest.json")["parent_checkpoint"] is None
     saved = torch.load(root / "checkpoints/S4.pt", weights_only=True)
     assert all(state["step"] == 4 for state in saved["optimizer_state_dict"]["state"].values())

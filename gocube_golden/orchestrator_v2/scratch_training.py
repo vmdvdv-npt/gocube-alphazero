@@ -16,7 +16,7 @@ from ..ordinary_adam import OrdinaryAdam
 from ..process_supervision import atomic_write_json, read_json
 from ..provenance import file_sha256, sha256_fingerprint
 from ..torus9_adaptation import save_torch
-from ..torus9_five_channel_training import OrdinaryTrainer
+from ..torus9_five_channel_training import OrdinaryTrainer, brier_by_condition
 from ..model_factory import bind_checkpoint_search, model_metadata, new_model, restore_model
 from ..board_spec import TORUS9
 from .execution_permit import require_engine_execution
@@ -399,6 +399,10 @@ def _train(plan, resolver, root, *, device, mark, control, sink, completed_arena
         total = sum(weights.values())
         means = {key: sum(weights[name] * row[key] for name, row in scores.items()) / total
                  for key in next(iter(scores.values()))}
+        if "brier_wdl" in means:
+            means["by_condition"] = brier_by_condition(
+                (panel[0], scores[name], panel[index].positions) for name, panel in panels.items()
+            )
         return {**means, "by_source": scores}
 
     limits = {}

@@ -139,8 +139,11 @@ def test_search_and_brier_use_actual_area_threshold_for_both_colors(n):
         trainer = SimpleNamespace(model=actor)
         losses, metrics = AdaptationTrainer.losses(trainer, batch, evaluation_metrics=True)
         brier = (expected - batch['z']).square().sum(1)
-        torch.testing.assert_close(metrics['brier'], brier.mean())
-        torch.testing.assert_close(row_metrics(trainer, batch)['brier'], brier)
+        direct_brier = (direct.softmax(1) - batch['z']).square().sum(1)
+        rows = row_metrics(trainer, batch)
+        for key, target in (('brier', brier), ('brier_area', brier), ('brier_wdl', direct_brier)):
+            torch.testing.assert_close(metrics[key], target.mean())
+            torch.testing.assert_close(rows[key], target)
         torch.testing.assert_close(losses['wdl'], -(batch['z'] * direct.log_softmax(1)).sum(1).mean())
 
 
@@ -160,10 +163,34 @@ def test_search_version_roundtrip_and_legacy_board_transfer():
     for transfer in (inference_board_model, shared_board_model):
         x = _obs(13)
         board = BoardSpec(13, 13, 1.5)
-        assert transfer(legacy, board)(x)[1].softmax(1)[0, 0] == 1
+        old = transfer(legacy, board)
+        assert old(x)[1].softmax(1)[0, 0] == 1
+        _, direct, _, _, area = old.forward_training(x)
+        errors = old.brier_rows(x, direct, area, torch.tensor([[1., 0., 0.], [0., 0., 1.]]))
+        assert torch.equal(errors['brier'], errors['brier_wdl'])
+        assert not torch.equal(errors['brier'], errors['brier_area'])
         assert transfer(current, board)(x)[1].softmax(1)[0, 0] < .5
         board = BoardSpec(13, 13, 2.5)
         torch.testing.assert_close(transfer(legacy, board)(x)[1], transfer(current, board)(x)[1])
     legacy_meta["architecture_config"]["multi_value"]["search"] = "unrecognized"
     with pytest.raises(ValueError, match="Incompatible checkpoint"):
         load_model(dict(raw, metadata=legacy_meta))
+
+
+def test_brier_groups_pool_positions_without_mixing_size_or_komi():
+    from gocube_golden.torus9_five_channel_training import brier_by_condition
+
+    def scores(wdl, area):
+        return dict(brier_wdl=wdl, brier_area=area, brier=area)
+
+    rows = brier_by_condition([
+        (BoardSpec(16, 16, 2.5), scores(1., 0.), 1),
+        (BoardSpec(16, 16, 5.5), scores(.2, .4), 2),
+        (BoardSpec(19, 19, 2.5), scores(.3, .8), 1),
+        (BoardSpec(16, 16, 2.5), scores(0., 1.), 3),
+    ])
+    assert rows == {
+        "16@2.5": dict(positions=4, **scores(.25, .75)),
+        "16@5.5": dict(positions=2, **scores(.2, .4)),
+        "19@2.5": dict(positions=1, **scores(.3, .8)),
+    }

@@ -1786,7 +1786,7 @@ offline_scratch.required_new_simulations (например 400). Это поло
 Dataset fingerprint меняется, а отчёт содержит фактическое количество
 допущенных позиций. Loss разных фильтров не сравнивать напрямую.
 
-<!-- reviewed-interface-sha256: a572d2676d37a1eee1be48c8e8f13a6af258c92971fd18d683a851f2c91db40b -->
+<!-- reviewed-interface-sha256: d47c7a8fd8b81c8721f18d1a1bf155f5f5da658d85c80b48779bbe1632a753aa -->
 
 ## Архивный режим replay_budget
 
@@ -2296,6 +2296,24 @@ training loss. The search mode is part of the model hash. Loading, resuming
 or fine-tuning a previous NBT5 checkpoint retains its recorded search mode
 (`primary-at-1.5-else-area-tail-v1`). Brier follows that actor as well.
 Use a fresh initialization to train with the new mode. V5 is unchanged.
+
+NBT5 reports three Brier scores. Lower is better for each score.
+`brier_wdl` uses the direct WDL head, `brier_area` uses the area distribution
+at the actual komi and `brier` uses the probabilities supplied to search.
+All three compare the same positions and outcomes. They are diagnostics
+and do not affect total loss, the LR schedule or checkpoint selection.
+
+In offline training read `metrics/validation.json` at each step with
+validation and `report.json` under `test` for the winning checkpoint.
+The `by_condition` object groups observed pairs such as `16@5.5` and includes
+`positions`. Sources sharing a pair are pooled by evaluated position count.
+The overall means still use the configured source weights. Individual sources
+remain available under `by_source`.
+
+Online iteration summaries use `validation_by_condition` for self-play
+and `replay_sources.validation_by_condition` for independent replay.
+Online `positions` counts validation draws, including repeats.
+Only evaluated combinations appear. No missing pair is assigned a zero score.
 
 One checkpoint supports 9/13/16/19. For training from scratch omit
 `initial_checkpoint` and `parameter_mode`. Full fine-tuning uses the same
