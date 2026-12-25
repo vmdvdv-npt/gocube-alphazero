@@ -13,7 +13,7 @@ from ..state import rules_fingerprint_for
 from ..topology import TORUS_9X9
 from ..torus9_rules import MODES
 from ..torus9_adaptation import FINGERPRINT
-from ..torus9_m137_5ch import (MLV_ARCHITECTURE_ID, MLV_ARCHITECTURE_IDS, KATAGO_NBT_ARCHITECTURE_ID,
+from ..torus9_m137_5ch import (MLV_ARCHITECTURE_ID, MLV_ARCHITECTURE_IDS, RESTNET_ARCHITECTURE_ID, KATAGO_NBT_ARCHITECTURE_ID,
                                SCRATCH_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_IDS)
 from ..torus9_five_channel_training import SCHEMA as ORDINARY
 from .operator_job import (ARENA_DEFAULTS, _arena_runs, _integer, _name, _object,
@@ -106,6 +106,11 @@ def normalize(raw):
     for key in ("initialization_seed", "training_seed"):
         if _integer(cfg.get(key), key, 0) >= 2**63:
             raise ValueError("seed exceeds signed 64-bit range")
+    if cfg.get("architecture_id") == RESTNET_ARCHITECTURE_ID and (
+            (cfg["blocks"], cfg["hidden"]) != (6, 256) or "replay_sources" not in raw
+            or "parameter_mode" in cfg or cfg.get("sampling", "uniform") != "uniform"
+            or "initial_checkpoint" in cfg or "continue_from" in cfg or "continue_sha256" in cfg):
+        raise ValueError("ResTNet RRTRRT requires 6 blocks, width 256, uniform offline replay_sources and fresh initialization")
     if cfg.get("architecture_id") == KATAGO_NBT_ARCHITECTURE_ID and (
             (cfg["blocks"], cfg["hidden"]) != (5, 192) or "replay_sources" not in raw):
         raise ValueError("KataGo NBT5 requires 5 blocks, width 192 and offline replay_sources")

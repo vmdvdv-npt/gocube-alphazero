@@ -1408,3 +1408,36 @@ def test_katago_nbt_rejects_wrong_width(tmp_path):
                                   blocks=5, hidden=128)
     with pytest.raises(ValueError, match="requires 5 blocks, width 192"):
         operator_job.parse_job(raw)
+
+
+def test_restnet_mixed_sources_pause_resume(tmp_path):
+    from gocube_golden.torus9_m137_5ch import RESTNET_ARCHITECTURE_ID
+    from gocube_golden.model_factory import load_model, inference_board_model
+    from gocube_golden.board_spec import BoardSpec
+    torch.set_num_threads(1)
+    raw = mixed_fixture(tmp_path)
+    raw["offline_scratch"].update(architecture_id=RESTNET_ARCHITECTURE_ID,
+                                  blocks=6, hidden=256)
+    raw["replay_sources"]["datasets"][0]["weight"] = 1
+    raw["replay_sources"]["datasets"][1]["weight"] = 1
+    resolver = ArtifactResolver(tmp_path)
+    plan = compiled(raw, resolver)
+    sink = RecordingEventSink()
+    decisions = iter([None, "PAUSED"])
+    root, paused = cpu(plan, resolver, sink, lambda: next(decisions))
+    assert paused["step"] == 1 and paused["state"] == "PAUSED"
+    _, report = cpu(plan, resolver, sink)
+    assert report["state"] == "COMPLETED" and report["source_updates"] == {"history": 2, "dao16": 2}
+    assert read_json(root / "manifest.json")["parent_checkpoint"] is None
+    saved = torch.load(root / "checkpoints/S4.pt", weights_only=True)
+    assert all(state["step"] == 4 for state in saved["optimizer_state_dict"]["state"].values())
+    model = load_model(saved)
+    for n in (9, 13, 16, 19):
+        view = inference_board_model(model, BoardSpec(n, n, 5.5))
+        obs = torch.zeros(1, 5, n*n)
+        obs[:, 2] = obs[:, 4] = 1.
+        with torch.no_grad():
+            p, v = view(obs)
+        assert p.shape == (1, n*n+1) and v.shape == (1, 3)
+        assert torch.isfinite(p).all() and torch.isfinite(v).all()
+    assert not list((root / "replay").glob("*.pt"))
