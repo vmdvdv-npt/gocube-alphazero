@@ -7,7 +7,7 @@ import fcntl
 from ..process_supervision import atomic_write_json, read_json
 from ..provenance import sha256_fingerprint
 from ..run_storage import ensure_lineage_layout
-from ..torus9_m137_5ch import MLV_ARCHITECTURE_ID
+from ..torus9_m137_5ch import MLV_ARCHITECTURE_ID, MLV_ARCHITECTURE_IDS
 from .execution_permit import require_engine_execution
 from .immutable_runtime import resolve_execution_commit
 from .operator_job import _arena_step
@@ -27,7 +27,7 @@ def lineage(plan, resolver, commit):
     expected = {"topology": "torus9", "lineage_id": name, "status": "ACTIVE",
                 "parent_checkpoint": None, "git_commit": commit, "mode": "offline_scratch",
                 "config_fingerprint": sha256_fingerprint(plan)}
-    if plan["offline_scratch"].get("architecture_id") == MLV_ARCHITECTURE_ID:
+    if plan["offline_scratch"].get("architecture_id") in MLV_ARCHITECTURE_IDS:
         expected["parent_checkpoint"] = plan.get("initial")
     if "continuation" in plan:
         previous = read_json(root / "manifest.json")

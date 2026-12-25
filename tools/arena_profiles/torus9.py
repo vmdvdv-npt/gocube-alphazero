@@ -42,7 +42,7 @@ from gocube_golden.torus9 import (
 )
 from gocube_golden.torus9_m137_5ch import (
     BOARD_ARCHITECTURE_ID, M137_FIVE_CHANNEL_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_IDS, SIZE_ARCHITECTURE_ID,
-    KOMI_ARCHITECTURE_IDS, MLV_ARCHITECTURE_ID,
+    KOMI_ARCHITECTURE_IDS, MLV_ARCHITECTURE_ID, MLV_ARCHITECTURE_IDS,
     build_m137_five_channel_observation, build_five_channel_observation,
     RULES_ARCHITECTURE_ID, rule_search_logits,
 )
@@ -425,7 +425,7 @@ class Torus9ArenaProfile:
         architecture = metadata.get("architecture_config")
         if not isinstance(architecture, Mapping):
             raise ValueError("Torus9 checkpoint architecture metadata is malformed")
-        if metadata.get("architecture_id") == MLV_ARCHITECTURE_ID:
+        if metadata.get("architecture_id") in MLV_ARCHITECTURE_IDS:
             from gocube_golden.multi_value import check_condition
             check_condition(self.topology.width, self.komi, inference_only=True)
             if self.referee in rule_play.MODES:
@@ -798,7 +798,7 @@ class Torus9ArenaProfile:
         return model(batch)
 
     def _inference_options(self, model):
-        if (getattr(model, "architecture_id", None) == MLV_ARCHITECTURE_ID
+        if (getattr(model, "architecture_id", None) in MLV_ARCHITECTURE_IDS
                 and model.board.komi != self.komi):
             raise ValueError("V5 Arena model komi mismatch")
         return dict(observation_shape=self.observation_shape, policy_size=self.policy_size,

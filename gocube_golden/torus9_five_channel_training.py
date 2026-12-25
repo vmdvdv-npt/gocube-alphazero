@@ -27,7 +27,7 @@ from .model_factory import load_model, model_metadata, shared_board_model, trans
 from .orchestrator_v2.board_mix import BOARDS, BoardMix, generate_shard, run_wave
 from .torus9_m137_5ch import (
     ScratchGraphNet, RULES_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_IDS, SIZE_ARCHITECTURE_IDS,
-    KOMI_ARCHITECTURE_IDS, MLV_ARCHITECTURE_ID,
+    KOMI_ARCHITECTURE_IDS, MLV_ARCHITECTURE_ID, MLV_ARCHITECTURE_IDS,
 )
 
 from .training_profile import span, measured, sampled, transfer
@@ -302,7 +302,7 @@ class OrdinaryTrainer(AdaptationTrainer):
     def board_model(self, board):
         if board is None or board == self.model.board:
             return self.model
-        if ((board.komi != self.model.board.komi and self.model.architecture_id != MLV_ARCHITECTURE_ID)
+        if ((board.komi != self.model.board.komi and self.model.architecture_id not in MLV_ARCHITECTURE_IDS)
                 or board.input_channels != 5
                 or board.width != board.height or str(board.width) not in BOARDS):
             raise ValueError("Unsupported mixed board")
@@ -315,7 +315,7 @@ class OrdinaryTrainer(AdaptationTrainer):
 
     @staticmethod
     def check_replay_view(model, games):
-        if model.architecture_id != MLV_ARCHITECTURE_ID:
+        if model.architecture_id not in MLV_ARCHITECTURE_IDS:
             return
         # The historical fingerprint proves 1.5 even for rows predating
         # explicit komi. Never relabel a window by selecting another view.
@@ -617,7 +617,7 @@ def board_mix(config, generation=None):
                          komi_mix=config.self_play.get("komi_mix"), mcts_mix=config.self_play.get("mcts_mix"),
                          komi_schedule=config.self_play.get("komi_schedule"), completed=completed,
                          komi_round=config.self_play.get("komi_round", False))
-    if mix.komi_mix and (config.compatibility.get("architecture_id") != MLV_ARCHITECTURE_ID
+    if mix.komi_mix and (config.compatibility.get("architecture_id") not in MLV_ARCHITECTURE_IDS
                          or referee is None or (not mix.scheduled and config.execution["workers"] < len(mix.komi_mix))):
         if mix.scheduled:
             raise ValueError("komi_schedule requires V5 and Golden-2")
@@ -711,7 +711,7 @@ def validate_config(config):
             or config.topology != board.name or config.self_play.get('komi') != board.komi
             or tuple(config.compatibility.get('observation_shape', board.observation_shape)) != board.observation_shape):
         raise ValueError('Ordinary training requires a matching topology, komi and observation')
-    if config.compatibility.get('architecture_id') == MLV_ARCHITECTURE_ID:
+    if config.compatibility.get('architecture_id') in MLV_ARCHITECTURE_IDS:
         multi_value.check_condition(board.width, board.komi)
         multi_value.check_condition(config.arena.get('board_size', 9), config.arena.get('komi', board.komi))
     if board.is_torus9_5ch and board != TORUS9 and (
@@ -869,7 +869,7 @@ def publish_selfplay_shard(path, result, model, cfg, caps, *, expected, generati
         game = game_targets(record, board=board)
         if game is None:
             continue
-        if model.architecture_id == MLV_ARCHITECTURE_ID:
+        if model.architecture_id in MLV_ARCHITECTURE_IDS:
             game['komi'] = board.komi
         game.update(search)
         game['split'] = 'validation' if game['game_id'] in heldout_ids else 'train'
@@ -892,7 +892,7 @@ def publish_selfplay_shard(path, result, model, cfg, caps, *, expected, generati
     if len(result.records) != number:
         raise ValueError('Incomplete self-play batch')
     save_torch(path, {'contract': contract, 'actor_hash': model_hash(model),
-        **({'komi': board.komi} if model.architecture_id == MLV_ARCHITECTURE_ID else {}),
+        **({'komi': board.komi} if model.architecture_id in MLV_ARCHITECTURE_IDS else {}),
         'games': games, 'raw_games_sha': file_sha256(raw_path), 'generation': generation,
         'selfplay_simulations': None if caps else expected.get('mcts_simulations', cfg.self_play['mcts_simulations']),
         **({'search_mode': 'pcr', 'pcr': dict(cfg.self_play['pcr'])} if caps else {})})
@@ -1347,7 +1347,7 @@ def run_generation(resolved):
         panels = {}
         if sources:
             from .orchestrator_v2 import replay_sources
-            if trainer.model.architecture_id != MLV_ARCHITECTURE_ID or offline or budget:
+            if trainer.model.architecture_id not in MLV_ARCHITECTURE_IDS or offline or budget:
                 raise ValueError("Independent replay requires online V5")
             panels = replay_sources.load_sources(sources, root.parents[2], games, validation,
                                                  cache=root / "runtime/replay-index", mark=mark)
