@@ -1,0 +1,35 @@
+--- a/cpp/command/analysis.cpp
++++ b/cpp/command/analysis.cpp
+@@ -22,0 +23 @@
++  int64_t requestedNewChildVisits;
+@@ -254,0 +256,3 @@
++    ret["gocubeRequestedNewChildVisits"] = request->requestedNewChildVisits;
++    ret["gocubeNewChildVisits"] = std::max<int64_t>(
++      0, search->getRootVisits() - std::max<int64_t>(1, request->inheritedRootVisits));
+@@ -319,0 +324,7 @@
++        // Change only the search limits; the promoted subtree stays owned by this slot.
++        // An unexpanded root consumes one visit before any child receives a visit.
++        const int64_t inheritedBeforeSearch = bot->getSearch()->getRootVisits();
++        request->params.maxVisits = std::max<int64_t>(1, inheritedBeforeSearch) + request->requestedNewChildVisits;
++        request->params.maxPlayouts = request->params.maxVisits - inheritedBeforeSearch;
++        bot->setParamsNoClearing(request->params);
++
+@@ -441 +452 @@
+-          input["gocubeTreeReuseProtocol"] = 1;
++          input["gocubeTreeReuseProtocol"] = 2;
+@@ -517,2 +528,2 @@
+-      // This separately built executable supports fixed, single-game sessions only.
+-      static const std::set<string> allowedFields = {"id","moves","initialPlayer","boardXSize","boardYSize","rules","komi","maxVisits","analyzeTurns","gocubeReuseSlot"};
++      // Separate protocol: one session per game, an explicit new child-visit budget per turn.
++      static const std::set<string> allowedFields = {"id","moves","initialPlayer","boardXSize","boardYSize","rules","komi","maxVisits","analyzeTurns","gocubeReuseSlot","gocubeNewChildVisits"};
+@@ -526,0 +538,6 @@
++      if(!input.contains("gocubeNewChildVisits") || !input["gocubeNewChildVisits"].is_number_integer()
++         || input["gocubeNewChildVisits"].get<int64_t>() < 2
++         || input["gocubeNewChildVisits"].get<int64_t>() > 4096) {
++        reportErrorForId(rbase.id,"gocubeNewChildVisits","new child-visit budget out of range [2,4096]");
++        continue;
++      }
+@@ -528,0 +546 @@
++      rbase.requestedNewChildVisits = input["gocubeNewChildVisits"].get<int64_t>();
+@@ -1067,0 +1086 @@
++          newRequest->requestedNewChildVisits = rbase.requestedNewChildVisits;

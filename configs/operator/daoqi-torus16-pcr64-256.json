@@ -1,0 +1,33 @@
+{
+  "schema": "gocube-operator-job-v1",
+  "run_id": "torus16-daoqi-pcr64-256-all-replay-example",
+  "self_play": {
+    "generate_only": true,
+    "external_player": {
+      "engine": "daoqi",
+      "installation": "/opt/external/daoqi",
+      "visits": 256,
+      "capacity": 64,
+      "analysis_workers": 64,
+      "precision": "fp32",
+      "tree_reuse_protocol": 2
+    },
+    "board_mix": {"16": 1},
+    "komi_cycle": [5.5, 4.5, 3.5],
+    "root_noise": true,
+    "tree_reuse": true,
+    "search_mode": "pcr",
+    "pcr": {"cheap_simulations": 64, "full_simulations": 256, "full_probability": 0.25},
+    "referee": "golden-2",
+    "master_seed": 2026122901
+  },
+  "training": {
+    "iterations": null,
+    "games_per_iteration": 64,
+    "mcts_simulations": 256
+  },
+  "execution": {
+    "workers": 16,
+    "device": "cuda"
+  }
+}

@@ -166,13 +166,16 @@ class _Torus9CooperativeGame:
         record.validate(board=self.context.board)
         return record
 
-    def _start_search(self) -> None:
-        search_seed = derive_seed(self.game_seed, len(self.trace) + 1, "search")
+    def _select_search_cap(self) -> None:
         caps = getattr(self.context.contract, 'pcr', None)
         self._search_mode = caps.mode(self.game_seed, len(self.trace) + 1) if caps else 'fixed'
         self._search_simulations = (
             caps.full_simulations if self._search_mode == 'full' else caps.cheap_simulations
         ) if caps else self.context.contract.simulations
+
+    def _start_search(self) -> None:
+        search_seed = derive_seed(self.game_seed, len(self.trace) + 1, "search")
+        self._select_search_cap()
         self._root_noise = _t9.Torus9RootNoiseEvaluator(
             None,
             self.state,
@@ -214,6 +217,10 @@ class _Torus9CooperativeGame:
                         return GameFinished(self._finish())
                     if self.context.search_backend == "daoqi-analysis":
                         self._nn_evaluations += 1
+                        if getattr(self.context.contract, "pcr", None) is not None:
+                            self._select_search_cap()
+                            return InferenceNeed((self.context.daoqi_slots[self.game_id], tuple(self.trace),
+                                                  self._search_simulations))
                         return InferenceNeed((self.context.daoqi_slots[self.game_id], tuple(self.trace))
                                              if self.context.daoqi_slots is not None else tuple(self.trace))
                     self._start_search()
@@ -295,6 +302,9 @@ class _Torus9CooperativeGame:
                 evaluation, self._external_root_visits = evaluation
             actions = _t9.prepare_legal_actions(self.state).actions
             total = sum(evaluation)
+            if (getattr(self.context.contract, "pcr", None) is not None and
+                    total - max(0, self._external_root_visits - 1) != self._search_simulations):
+                raise InferenceTransportError("Daoqi PCR result did not use the requested new child visits")
             self._session = _t9.SearchResult(actions[0], actions, evaluation,
                                              tuple(n / total for n in evaluation),
                                              self._search_simulations, 1)

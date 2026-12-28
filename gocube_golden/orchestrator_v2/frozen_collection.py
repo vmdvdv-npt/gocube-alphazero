@@ -178,6 +178,7 @@ def _run(plan, source, provenance, output, sink, catalog, commit, heartbeat, bou
 
     settings = plan["self_play"]
     caps = resolve_search_mode(settings)
+    external_pcr = bool(external and caps)
     if "collection_queue" in settings:
         from .collection_queue import finish_pending_quota, run_queue
         finish_pending_quota(output, sink, commit, _identity, catalog.payload["generations"])
@@ -192,6 +193,9 @@ def _run(plan, source, provenance, output, sink, catalog, commit, heartbeat, bou
         metadata = {**provenance, "batch_komi": komi, "board_size": board.width}
         if mix.mcts_mix:
             metadata["mcts_simulations"] = simulations
+        if external_pcr:
+            metadata.update(search_mode="pcr", pcr=dict(settings["pcr"]), replay_positions="all",
+                            budget_semantics="new-child-visits-plus-inherited")
         info = dict(generate_only=True, model=original.name if external else source.name,
                     board_size=board.width, root_noise=True, dirichlet_epsilon=0.25,
                     temperature_until_ply=8, games=number, simulations=simulations,
@@ -287,9 +291,24 @@ def _run(plan, source, provenance, output, sink, catalog, commit, heartbeat, bou
             if r.technical_termination or not r.formal_result:
                 continue
             g = game_targets(r, board=board, **({"actual_search_budget": True}
-                            if external and settings.get("tree_reuse") else {}))
+                            if external and settings.get("tree_reuse") else {}),
+                             **({"include_cheap": True} if external_pcr else {}))
             if not g:
+                if external_pcr:
+                    raise RuntimeError("Formal Daoqi PCR game has no learner positions")
                 continue
+            if external_pcr:
+                requested = torch.tensor([pos.search_simulations for pos in r.positions], dtype=torch.long)
+                # Recheck against the canonical per-game/move RNG rather than
+                # trusting inference or the saved metadata to label a budget.
+                expected = [caps.full_simulations if caps.mode(r.game_seed, ply) == "full"
+                            else caps.cheap_simulations for ply in range(1, len(r.final_action_trace) + 1)]
+                if (requested.tolist() != expected or not torch.equal(requested, g["new_simulations"])
+                        or len(g["z"]) != len(r.final_action_trace)):
+                    raise RuntimeError("Daoqi PCR targets did not preserve all requested new child visits")
+                g["requested_new_simulations"] = requested
+                d.update(positions_by_new_simulations={str(cap): expected.count(cap)
+                         for cap in (caps.cheap_simulations, caps.full_simulations)})
             g.update(komi=komi, **search)
             validate_game(g, board=board, contract=board.target_fingerprint(referee))
             if g["observation"].shape[1:] != board.observation_shape:
@@ -298,9 +317,16 @@ def _run(plan, source, provenance, output, sink, catalog, commit, heartbeat, bou
         detail = dict(batch=batch_id, games=len(rows), positions=sum(len(x[0]["z"]) for x in rows),
                       simulations=budget or (caps.full_simulations if caps else settings["mcts_simulations"]), records=diagnostics)
         if external and settings.get("tree_reuse"):
-            detail.update(tree_reuse=True, budget_semantics="fixed-total-root-visits",
+            detail.update(tree_reuse=True, budget_semantics=("new-child-visits-plus-inherited"
+                          if external_pcr else "fixed-total-root-visits"),
                           reused_root_positions=sum(d["reused_root_positions"] for d in diagnostics),
                           inherited_child_visits=sum(d["inherited_child_visits"] for d in diagnostics))
+        if external_pcr:
+            detail.update(search_mode="pcr", pcr=dict(settings["pcr"]), replay_positions="all",
+                          positions_by_new_simulations={
+                              str(cap): sum(d.get("positions_by_new_simulations", {}).get(str(cap), 0)
+                                            for d in diagnostics)
+                              for cap in (caps.cheap_simulations, caps.full_simulations)})
         print(json.dumps(detail), flush=True)
         if len(result.records) != number or len(rows) < max(1, (number * 3 + 3) // 4):
             raise RuntimeError(f"Quality gate failed for {batch_id}")

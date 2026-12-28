@@ -1809,7 +1809,7 @@ offline_scratch.required_new_simulations (например 400). Это поло
 Dataset fingerprint меняется, а отчёт содержит фактическое количество
 допущенных позиций. Loss разных фильтров не сравнивать напрямую.
 
-<!-- reviewed-interface-sha256: d65f74299086bf435c7c89943d106263de9c662a784da4d66cb83668050848d0 -->
+<!-- reviewed-interface-sha256: d2d256211f6ca9d942e15d0354e5f6b7ed66f6ad691575f0914c1da1a78a97bc -->
 
 ## Архивный режим replay_budget
 
@@ -2149,7 +2149,7 @@ GPU. После серии отдельно проверьте и запусти
 [Сбор Daoqi](../../configs/operator/daoqi-collection-v2.json) использует
 `self_play.external_player` вместо `parent`. Укажите абсолютный путь к проверенной
 CUDA-установке. Число `visits` равно `training.mcts_simulations`, минимум 2.
-Действует фиксированный бюджет без PCR. По умолчанию Analysis очищает дерево.
+По умолчанию действует фиксированный бюджет без PCR, Analysis очищает дерево.
 Для opt-in `self_play.tree_reuse: true` сбор использует отдельный session binary,
 собранный `.venv/bin/python tools/daoqi/build-tree-reuse.py /absolute/external/daoqi`.
 Он сохраняет оригинальный бинарник, веса и upstream checkout. Обязательны одна
@@ -2178,6 +2178,41 @@ WDL, ownership, score и фактическое коми. Цели резуль�
 Шум Дирихле в корне поиска Daoqi имеет вес 0.25 и суммарную
 концентрацию 10.83. Визиты сохраняются
 из фактического поиска. Обе опции доступны только для сбора с Daoqi.
+
+### Отдельный opt-in Daoqi PCR с деревом на Torus16
+
+\`configs/operator/daoqi-torus16-pcr64-256.json\` задаёт штатный бесконечный
+\`generate_only\` с одним игровым контекстом на слот: 64 новые дочерние
+симуляции на ход, в среднем в 25% ходов 256. Выбор детерминирован по seed
+партии и номеру хода, без учёта унаследованного дерева. Укажите текущий
+абсолютный путь к установке, новый \`run_id\` и требуемый начальный коми.
+\`training.mcts_simulations\` и \`external_player.visits\` — полная ступень
+PCR, а не лимит итоговых визитов. \`tree_reuse: true\` и
+\`external_player.tree_reuse_protocol: 2\` обязательны. Разрешены только
+Torus16, Golden-2 и один коми на партию/группу. Вместо подмены weights,
+исходного CUDA-бинарника или v1 соберите отдельный бинарник:
+
+\`\`\`bash
+.venv/bin/python tools/daoqi/build-tree-reuse.py --protocol 2 /absolute/external/daoqi
+.venv/bin/python -m gocube_golden.orchestrator_v2.production_entrypoint job FILE --runs-root ROOT --check
+\`\`\`
+
+Protocol 2 использует \`build/cuda-reuse-pcr/katago\`, проверяет SHA обоих
+патчей и исходного бинарника. Поднятие нового корня отдельно от числа
+детских визитов. После перевода корня доказанные 64/256 **новых дочерних**
+визитов и унаследованные визиты складываются для фактической policy.
+Неуспешная проверка лимита считается ошибкой поиска, а не прежним fallback.
+Сохраняются **все** позиции: запрошенные, фактические новые и унаследованные
+визиты отдельно, вместе с исходным game ID, trace, komi и Golden-2 targets.
+
+Шарды регистрируются в существующем каталоге \`runs/torus16/active/<run_id>\`
+и доступны обычному V5 replay loader как \`target: golden-2\`. Ранее собранные
+партии не меняются. \`--pause\` / \`--stop\` по-прежнему дают завершить
+текущую внешнюю группу, не начинают следующую; \`--resume\` сохраняет pin,
+идентификатор lineage и коми от следующего неопубликованного поколения.
+Не используйте протокол 2 в Arena. До нового прогона нужен небольшой
+изолированный CUDA smoke с подтверждением обоих бюджетов и переноса
+дерева; проверка \`--check\` одна не запускает GPU-поиск.
 
 [Сравнение с Daoqi](../../configs/operator/daoqi-arena-v2.json) задаёт
 `arenas[].external_player` вместо `reference`. Наша сторона использует GNS,

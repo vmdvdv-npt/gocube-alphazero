@@ -22,6 +22,7 @@ INTERFACE_PATHS = (
     "gocube_golden/run_lifecycle.py",
     "tools/arena_daoqi.py",
     "tools/daoqi/analysis-tree-reuse.patch",
+    "tools/daoqi/analysis-tree-reuse-pcr.patch",
     "tools/daoqi/build-tree-reuse.py",
     "tools/arena_profiles/daoqi_report.py",
     "gocube_golden/orchestrator_v2/frozen_collection.py",
