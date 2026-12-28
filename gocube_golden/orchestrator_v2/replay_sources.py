@@ -249,10 +249,22 @@ def _trajectory(game):
     return hashlib.sha256(game["observation"].contiguous().numpy().tobytes()).hexdigest()
 
 
-def _index(reader, path, sha, board, contract, cache):
+HISTORICAL_DEDUP_MAX_ROWS = 3
+HISTORICAL_DEDUP_POLICY = "first-in-pinned-order-v1"
+
+
+def check_historical_dedup_sources(spec):
+    if (spec.get("online", 0) != 0 or not spec.get("datasets")
+            or any(s["target"] != "historical" or s["board_size"] != 9 or s["komi"] != 1.5
+                   for s in spec["datasets"])):
+        raise ValueError("Duplicate trajectory filtering requires historical offline Torus9 sources")
+
+
+def _index(reader, path, sha, board, contract, cache, *, technical_ids=False):
     # A generation child can reuse verified offsets without decoding every tensor.
     # The first actual access in each worker still verifies the shard SHA.
-    token = sha256_fingerprint(["v5-index-v1", sha, contract])
+    token = sha256_fingerprint(["v5-index-v1-technical-ids" if technical_ids else "v5-index-v1",
+                               sha, contract])
     if cache is not None:
         index = cache / (token.split(":")[1] + ".json")
         if index.is_file():
@@ -273,6 +285,10 @@ def _index(reader, path, sha, board, contract, cache):
     rows = []
     for offset, game in enumerate(raw["games"]):
         if game.get("technical_termination") or game.get("technical"):
+            # Never train on technical records. In the opt-in historical filter
+            # also retain any known ID for the independent duplicate-ID gate.
+            if technical_ids and "game_id" in game:
+                rows.append([offset, game["game_id"], 0, None, None])
             continue
         validate_game(game, board=board, contract=contract)
         if actor and game["actor_hash"] != actor:
@@ -338,18 +354,31 @@ def _empty_board_pass_pass(reader, path, sha, offset, length):
 
 
 def load_sources(spec, runs, online, validation, *, cache=None, split=None, mark=None,
-                 empty_pass_pass_audit=None, mapped_bytes=0, required_new_simulations=None):
+                 empty_pass_pass_audit=None, mapped_bytes=0, required_new_simulations=None,
+                 historical_dedup_audit=None):
     ids, trajectories = set(), set()
     reader = ShardReader(mapped_bytes=mapped_bytes)
     if empty_pass_pass_audit is not None and (split is None or online or validation):
         raise ValueError("Empty-board pass-pass filtering requires independent offline replay")
 
-    def admit(key, komi, digest, *, excluded=False):
-        if not isinstance(key, str) or not key or key in ids or (not excluded and (komi, digest) in trajectories):
+    if historical_dedup_audit is not None:
+        if split is None or online or validation:
+            raise ValueError("Duplicate trajectory filtering requires independent offline replay")
+        check_historical_dedup_sources(spec)
+
+    def admit(key, komi, digest, *, excluded=False, length=None):
+        # Game IDs are unique independently of whether the input is admitted.
+        if not isinstance(key, str) or not key or key in ids:
             raise ValueError("Duplicate replay game or train/validation overlap")
         ids.add(key)
         if not excluded:
+            if (komi, digest) in trajectories:
+                if (historical_dedup_audit is not None and length is not None
+                        and 0 < length <= HISTORICAL_DEDUP_MAX_ROWS):
+                    return False
+                raise ValueError("Duplicate replay game or train/validation overlap")
             trajectories.add((komi, digest))
+        return not excluded
 
     for window in (online, validation):
         for game in window:
@@ -362,14 +391,28 @@ def load_sources(spec, runs, online, validation, *, cache=None, split=None, mark
         rows = []
         if empty_pass_pass_audit is not None:
             audit = empty_pass_pass_audit.setdefault(source["id"], {"games": 0, "positions": 0})
+        if historical_dedup_audit is not None:
+            dedup = historical_dedup_audit.setdefault(source["id"], {"games": 0, "positions": 0})
         for path, sha in references(runs, source):
-            for offset, key, length, label, digest in _index(reader, path, sha, board, contract, cache):
+            index = _index(reader, path, sha, board, contract, cache,
+                           technical_ids=True) if historical_dedup_audit is not None else _index(
+                               reader, path, sha, board, contract, cache)
+            for offset, key, length, label, digest in index:
+                if historical_dedup_audit is not None:
+                    if digest is None:
+                        admit(key, board.komi, digest, excluded=True)
+                        continue
+                    if label not in (None, "train", "validation", "test"):
+                        raise ValueError("Unknown replay split")
                 excluded = (empty_pass_pass_audit is not None
                             and _empty_board_pass_pass(reader, path, sha, offset, length))
-                admit(key, board.komi, digest, excluded=excluded)
+                admitted = admit(key, board.komi, digest, excluded=excluded, length=length)
                 if excluded:
                     audit["games"] += 1
                     audit["positions"] += length
+                elif not admitted:
+                    dedup["games"] += 1
+                    dedup["positions"] += length
                 else:
                     rows.append(((path, sha, offset, key, length), label))
             done += 1
@@ -400,11 +443,12 @@ def prepare_offline(plan, resolver, root, mark, *, reuse=True):
     spec = plan["replay_sources"]
     split = plan["offline_scratch"]["split"]
     excluded = {} if plan["offline_scratch"].get("exclude_empty_board_pass_pass", False) else None
+    historical_dedup = {} if plan["offline_scratch"].get("exclude_duplicate_historical_trajectories", False) else None
     budget_filter = plan["offline_scratch"].get("required_new_simulations")
     panels = load_sources(spec, resolver.runs_root, (), (), split=split, mark=mark,
                           cache=root / "runtime/replay-index" if root else None,
                           empty_pass_pass_audit=excluded, mapped_bytes=mapping_budget() if reuse else 0,
-                          required_new_simulations=budget_filter)
+                          required_new_simulations=budget_filter, historical_dedup_audit=historical_dedup)
     names = ("train", "validation", "test")
     groups = {name: {} for name in names}
     counts = {}
@@ -422,6 +466,16 @@ def prepare_offline(plan, resolver, root, mark, *, reuse=True):
     }}
     dataset_sha = sha256_fingerprint(spec if excluded is None else
                                      [spec, {"exclude_empty_board_pass_pass": True}])
+    if historical_dedup is not None:
+        selection = {"exclude_duplicate_historical_trajectories": True,
+                     "selection": HISTORICAL_DEDUP_POLICY, "max_observation_rows": HISTORICAL_DEDUP_MAX_ROWS}
+        dataset_sha = sha256_fingerprint([dataset_sha, selection])
+        eligibility["historical_trajectory_eligibility"] = {
+            **selection, "reason": "duplicate_sparse_observation_trajectory",
+            "by_source": historical_dedup,
+            **{f"excluded_{key}": sum(s[key] for s in historical_dedup.values())
+               for key in ("games", "positions")},
+        }
     if budget_filter is not None:
         selection = {"required_new_simulations": budget_filter}
         dataset_sha = sha256_fingerprint([dataset_sha, selection])
