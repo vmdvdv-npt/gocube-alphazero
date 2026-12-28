@@ -1809,7 +1809,24 @@ offline_scratch.required_new_simulations (например 400). Это поло
 Dataset fingerprint меняется, а отчёт содержит фактическое количество
 допущенных позиций. Loss разных фильтров не сравнивать напрямую.
 
-<!-- reviewed-interface-sha256: d65f74299086bf435c7c89943d106263de9c662a784da4d66cb83668050848d0 -->
+### Узкая фильтрация коротких historical PCR trajectory
+
+Для независимого offline replay_sources только из historical Torus9
+(9x9, komi 1.5) опциональное поле
+`offline_scratch.exclude_duplicate_historical_trajectories: true`
+разрешает повтор observation trajectory длиной не более трёх сохранённых
+строк PCR при разных game_id. В закреплённом порядке источников, шардов и
+строк оставляется первая запись; последующие исключаются до разбиения.
+Длинные совпадения, повтор ID (включая ID ранее исключённых записей),
+невалидные тензоры и несовместимый контракт/actor по-прежнему отклоняются.
+Технические записи не допускаются. Явные split labels сохранённых записей
+не меняются, копии не попадают одновременно в train/validation/test.
+В dataset.json и итоговом report.dataset проверяйте
+historical_trajectory_eligibility (счётчики по источникам и общий итог).
+Политика входит в dataset fingerprint; исходные шарды не переписываются.
+По умолчанию любые совпадения trajectory запрещены как раньше.
+
+<!-- reviewed-interface-sha256: cceeb3fb9558c8eb4809fbd0fd0f5731c4356a38040cb0fa9b602abdad8eeb27 -->
 
 ## Архивный режим replay_budget
 

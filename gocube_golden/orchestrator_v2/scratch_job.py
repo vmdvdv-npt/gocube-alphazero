@@ -97,7 +97,8 @@ def normalize(raw):
         "continue_sha256", "continue_from", "architecture_id", "blocks", "hidden", "initialization_seed", "initial_checkpoint", "training_seed",
         "dataset", "split", "batch_size", "adam", "preserve_adam", "schedule", "sampling", "gradient_clip",
         "max_steps", "max_passes", "validate_every", "save_every", "arena", "parameter_mode",
-        "gpu_temperature_limit_c", "exclude_empty_board_pass_pass", "required_new_simulations",
+        "gpu_temperature_limit_c", "exclude_empty_board_pass_pass", "exclude_duplicate_historical_trajectories",
+        "required_new_simulations",
     }, "offline_scratch")
     if cfg.get("architecture_id", SCRATCH_ARCHITECTURE_ID) not in SCRATCH_ARCHITECTURE_IDS:
         raise ValueError("Unsupported offline_scratch.architecture_id")
@@ -130,6 +131,9 @@ def normalize(raw):
     if "exclude_empty_board_pass_pass" in cfg and (
             type(cfg["exclude_empty_board_pass_pass"]) is not bool or "replay_sources" not in raw):
         raise ValueError("exclude_empty_board_pass_pass requires a boolean and offline replay_sources")
+    if "exclude_duplicate_historical_trajectories" in cfg and (
+            type(cfg["exclude_duplicate_historical_trajectories"]) is not bool or "replay_sources" not in raw):
+        raise ValueError("exclude_duplicate_historical_trajectories requires a boolean and offline replay_sources")
     if "required_new_simulations" in cfg:
         _integer(cfg["required_new_simulations"], "required_new_simulations")
         if ("replay_sources" not in raw or cfg.get("sampling", "uniform") != "uniform"
@@ -173,6 +177,9 @@ def normalize(raw):
         if cfg.get("architecture_id") not in MLV_ARCHITECTURE_IDS or "dataset" in cfg:
             raise ValueError("Offline replay_sources replaces dataset and requires an MLV model")
         raw = dict(raw, replay_sources=normalize_sources(raw["replay_sources"], cfg.get("max_steps"), offline=True))
+        if cfg.get("exclude_duplicate_historical_trajectories"):
+            from .replay_sources import check_historical_dedup_sources
+            check_historical_dedup_sources(raw["replay_sources"])
         if cfg["sampling"] == "balanced_komi":
             weights = {}
             for src in raw["replay_sources"]["datasets"]:
