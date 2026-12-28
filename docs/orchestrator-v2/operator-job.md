@@ -419,6 +419,7 @@ self-play settings. See the launch guide for the full configuration and paths.
 | blocks, hidden | Положительные целые. Глубина и ширина графовой сети 5CH. |
 | initialization_seed, training_seed | Независимые целые от 0 до 2⁶³−1. Инициализация на CPU, свежий Adam с нулевыми часами. |
 | initial_checkpoint | Опционально `lineage/S0` для той же архитектуры и initialization_seed. Закрепляется SHA, читаются только веса для инициализации. Вторая копия S0 не создаётся. |
+| preserve_adam | Optional boolean, only with parameter_mode full_finetune and trained initial_checkpoint of the same MLV architecture (V5 or NBT5). Inherits both Adam moments and per-parameter clocks. Adam betas, eps and weight decay must match the parent; LR is newly scheduled. Without this opt-in the previous fresh-Adam behavior remains. |
 | dataset | first, last включительно и массив sources. Каждая запись задаёт lineage, first и last внутри диапазона. Выбирайте исходных владельцев партий. |
 | split | seed ≥0, положительные доли train, validation, test с суммой 1. Минимум три уникальные партии. |
 | sampling, batch_size, gradient_clip | uniform с возвращением по train-позициям, положительные размер batch и порог нормы градиента. |

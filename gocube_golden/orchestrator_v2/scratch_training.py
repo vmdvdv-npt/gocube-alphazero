@@ -36,12 +36,74 @@ def notify(sink, root, kind, key, **payload):
         logging.exception("Could not publish scratch training event")
 
 
+def validate_named_adam(raw, model, optimizer):
+    """Validate a scratch checkpoint's Adam groups, moments and absolute clocks.
+
+    Source checkpoints before this feature have zero origins, except that the
+    explicitly frozen parameters of legacy komi-only fine-tuning never stepped.
+    A transferred stage instead records the parent clocks as its origins.
+    """
+    from ..torus9_five_channel_training import trainable
+    from ..torus9_m137_5ch import MLV_ARCHITECTURE_ID
+    meta = raw["metadata"]
+    update, lr = meta.get("optimizer_step"), meta.get("learning_rate")
+    if (type(update) is not int or update < 0 or type(lr) not in (int, float)
+            or not math.isfinite(lr) or lr <= 0):
+        raise ValueError("Invalid source Adam step or learning rate")
+    parameters = dict(model.named_parameters())
+    names = list(parameters)
+    mode = meta.get("offline_parameter_mode", "full")
+    explicit = "adam_clock_origin" in meta
+    origins = meta.get("adam_clock_origin", dict.fromkeys(names, 0))
+    if (mode not in ("full", "komi_only")
+            or (mode == "komi_only" and (explicit or model.architecture_id != MLV_ARCHITECTURE_ID))
+            or not isinstance(origins, dict) or set(origins) != set(names)
+            or any(type(v) is not int or v < 0 for v in origins.values())):
+        raise ValueError("Invalid source Adam clock origins or parameter mode")
+    if explicit and not any(origins.values()):
+        raise ValueError("Inherited Adam origin is empty")
+    expected = {n: origins[n] + (update if trainable(n, mode) else 0) for n in names}
+    saved = raw.get("optimizer_state_dict")
+    if not isinstance(saved, dict) or set(saved) != {"param_groups", "state"}:
+        raise ValueError("Invalid source Adam state dictionary")
+    groups, states = saved["param_groups"], saved["state"]
+    current = optimizer.state_dict()["param_groups"]
+    if (not isinstance(groups, list) or not isinstance(states, dict)
+            or len(groups) != len(names) or set(states) != set(range(len(names)))):
+        raise ValueError("Named Adam group order mismatch")
+    for i, (name, group, wanted) in enumerate(zip(names, groups, current)):
+        if (not isinstance(group, dict) or group.get("name") != name
+                or group.get("params") != [i] or group.get("lr") != lr
+                or {k: v for k, v in group.items() if k != "lr"} !=
+                   {k: v for k, v in wanted.items() if k != "lr"}):
+            raise ValueError("Adam group order or hyperparameters differ from source: " + name)
+        state = states[i]
+        if not isinstance(state, dict) or set(state) != {"step", "exp_avg", "exp_avg_sq"}:
+            raise ValueError("Invalid source Adam state: " + name)
+        clock = state["step"]
+        if (not isinstance(clock, torch.Tensor) or clock.ndim != 0
+                or clock.device.type != "cpu" or not clock.is_floating_point()
+                or float(clock) != expected[name]):
+            raise ValueError("Adam clock mismatch: " + name)
+        for key in ("exp_avg", "exp_avg_sq"):
+            value = state[key]
+            if (not isinstance(value, torch.Tensor) or value.shape != parameters[name].shape
+                    or value.dtype != parameters[name].dtype or value.device.type != "cpu"
+                    or value.layout != torch.strided or not torch.isfinite(value).all()
+                    or (key == "exp_avg_sq" and (value < 0).any())):
+                raise ValueError("Invalid source Adam moment " + key + ": " + name)
+            if expected[name] == 0 and torch.count_nonzero(value):
+                raise ValueError("Zero-clock Adam parameters must have zero moments: " + name)
+    return expected
+
+
 class ScratchTrainer(OrdinaryTrainer):
     """Keep the ordinary sampler, model-specific losses, gradient and Adam clock checks."""
 
     def __init__(self, cfg, device, *, initial=None, board=TORUS9):
         self.parameter_mode = "komi_only" if cfg.get("parameter_mode") == "komi_only" else "full"
         self.finetune = cfg.get("parameter_mode") == "full_finetune"
+        self.preserve_adam = cfg.get("preserve_adam", False)
         self.schedule = cfg["schedule"]
         self.batch_size = cfg["batch_size"]
         self.gradient_clip = cfg["gradient_clip"]
@@ -56,6 +118,7 @@ class ScratchTrainer(OrdinaryTrainer):
         if initial is not None:
             raw = torch.load(initial, map_location="cpu", weights_only=True)
             meta = raw["metadata"]
+            self.initial_metadata = meta
             bind_checkpoint_search(self.model, meta)
             adapting = self.parameter_mode == "komi_only" or self.finetune
             if ((meta["optimizer_step"] <= 0 if adapting else meta["optimizer_step"] != 0)
@@ -74,6 +137,15 @@ class ScratchTrainer(OrdinaryTrainer):
             lr=self.learning_rate, betas=(adam["beta1"], adam["beta2"]),
             eps=adam["eps"], weight_decay=adam["weight_decay"])
         self.apply_parameter_mode()
+        if self.preserve_adam and initial is not None:
+            self.clock_origin = validate_named_adam(raw, self.model, self.optimizer)
+            if not any(self.clock_origin.values()):
+                raise ValueError("Preserving Adam requires a trained initial checkpoint")
+            self.optimizer.load_state_dict(raw["optimizer_state_dict"])
+            for group in self.optimizer.param_groups:
+                group["lr"] = self.learning_rate
+            self.validate_clocks()
+            return
         # OrdinaryTrainer verifies every clock before the first update.
         for p in self.model.parameters():
             self.optimizer.state[p] = {"step": torch.tensor(0.), "exp_avg": torch.zeros_like(p),
@@ -106,7 +178,7 @@ class ScratchTrainer(OrdinaryTrainer):
             return self.diagnostic_transfer(indices, next(self.model.parameters()).device)
         return super()._stack_rows(indices)
 
-    def restore(self, raw, identity):
+    def restore(self, raw, identity, *, expected_origin=None):
         self.training_graphs = None
         meta = raw["metadata"]
         previous_mode = getattr(self.model, "search_mode", None)
@@ -118,6 +190,14 @@ class ScratchTrainer(OrdinaryTrainer):
                 or raw["sampler"] != [self.seed, meta["optimizer_step"] + 1]):
             raise ValueError("scratch checkpoint identity mismatch")
         restore_model(self.model, raw)
+        if self.preserve_adam:
+            if ("adam_clock_origin" not in meta
+                    or (expected_origin is not None and meta["adam_clock_origin"] != expected_origin)):
+                raise ValueError("Scratch Adam clock origin differs from pinned source")
+            validate_named_adam(raw, self.model, self.optimizer)
+            self.clock_origin = dict(meta["adam_clock_origin"])
+        elif "adam_clock_origin" in meta:
+            raise ValueError("Scratch checkpoint requires preserve_adam")
         self.optimizer.load_state_dict(raw["optimizer_state_dict"])
         self.update = meta["optimizer_step"]
         self.learning_rate = meta["learning_rate"]
@@ -210,8 +290,9 @@ def checkpoint_label(step, previous_step=0):
 class Checkpoints:
     """Publish verified immutable graph nodes before advancing the resume cursor."""
 
-    def __init__(self, root, cfg, identity):
+    def __init__(self, root, cfg, identity, *, expected_origin=None):
         self.root, self.cfg, self.identity = root, cfg, identity
+        self.expected_origin = expected_origin
         self.previous_step = read_json(root / "manifest.json").get("continuation", {}).get("previous_step", 0)
         self.pending = root / "runtime/pending.json"
         self.staged = root / "runtime/checkpoint.tmp"
@@ -255,7 +336,7 @@ class Checkpoints:
             raise ValueError("wrong scratch checkpoint owner")
         # Exercise the real resume path before exposing this node.
         checked = ScratchTrainer(self.cfg, "cpu")
-        checked.restore(raw, self.identity)
+        checked.restore(raw, self.identity, expected_origin=self.expected_origin)
         immutable_json(path.with_suffix(".metadata.json"), {**meta, "artifact_sha256": ref.sha256})
         config = EffectiveConfig(topology="torus9", compatibility=meta["architecture_config"],
                                  training=self.cfg, replay=self.identity,
@@ -290,6 +371,10 @@ class Checkpoints:
                 "optimizer_step": step, "learning_rate": trainer.learning_rate}
         if trainer.parameter_mode == "komi_only":
             meta["offline_parameter_mode"] = trainer.parameter_mode
+        if trainer.preserve_adam:
+            if trainer.clock_origin != self.expected_origin:
+                raise ValueError("Scratch Adam clock origin differs from pinned source")
+            meta["adam_clock_origin"] = dict(trainer.clock_origin)
         save_torch(self.staged, {"metadata": meta, "model_state_dict": model.state_dict(),
                    "optimizer_state_dict": trainer.optimizer.state_dict(), "progress": progress,
                    "sampler": [trainer.seed, step + 1], "python_rng": random.getstate(),
@@ -430,7 +515,10 @@ def _train(plan, resolver, root, *, device, mark, control, sink, completed_arena
         if manifest.get(k) not in (None, v):
             raise ValueError(f"scratch {k} changed")
     atomic_write_json(root / "manifest.json", {**manifest, **identity}, strict=True)
-    store = Checkpoints(root, cfg, identity)
+    origin = plan.get("adam_clock_origin")
+    if bool(origin) != cfg.get("preserve_adam", False):
+        raise ValueError("Missing compiled Adam handoff origin")
+    store = Checkpoints(root, cfg, identity, expected_origin=origin)
     schedule = cfg["schedule"]
     random.seed(cfg["training_seed"])
     torch.manual_seed(cfg["training_seed"])
@@ -438,16 +526,18 @@ def _train(plan, resolver, root, *, device, mark, control, sink, completed_arena
     if thermal is not None:
         thermal.check()
     trainer = ScratchTrainer(cfg, device, initial=initial)
+    if origin is not None and trainer.clock_origin != origin:
+        raise ValueError("Initial Adam clock origin differs from pinned source")
     if store.last:
         raw = torch.load(resolver.checkpoint(store.last).path, map_location="cpu", weights_only=True)
         if continuation and store.last == plan["reference"]:
-            original = trainer.restore(raw, continuation["identity"])
+            original = trainer.restore(raw, continuation["identity"], expected_origin=origin)
             if original["best"] != continuation["best"] or trainer.update != offset:
                 raise ValueError("inconsistent continuation baseline")
             progress = {"scheduler": dict(original["scheduler"], stage=0),
                         "validation": [], "best": original["best"], "gpu_seconds": 0., "finished": None}
         else:
-            progress = trainer.restore(raw, identity)
+            progress = trainer.restore(raw, identity, expected_origin=origin)
         if store.last != plan.get("reference") and store.last["checkpoint_id"] != checkpoint_label(trainer.update, store.previous_step):
             raise ValueError("scratch cursor step mismatch")
         del raw
@@ -487,6 +577,7 @@ def _train(plan, resolver, root, *, device, mark, control, sink, completed_arena
              f"referee {arena['referee']}") if arena else "OFF"
     notify(sink, root, "TRAINING_STARTED", "start", mode=("Offline continuation (Adam/RNG restored)" if continuation else
                  "Offline V5 komi_only" if trainer.parameter_mode == "komi_only" else
+                 "Offline full fine-tuning (Adam moments/clocks inherited)" if trainer.preserve_adam else
                  "Offline V5 full fine-tuning" if trainer.finetune else "Offline training from scratch"),
            architecture=f"{cfg['blocks']} × {cfg['hidden']} • " + (cfg["architecture_id"] if spec else "Torus9 5CH"),
            dataset=", ".join(weights) if spec else f"M{cfg['dataset']['first']}–M{cfg['dataset']['last']}",
@@ -585,7 +676,8 @@ def _train(plan, resolver, root, *, device, mark, control, sink, completed_arena
             read_json(root / f"metadata/checkpoints/{label}.json")["checkpoint"])
     path = resolver.checkpoint(node).path
     winner_identity = continuation["identity"] if continuation and node == plan["reference"] else identity
-    trainer.restore(torch.load(path, map_location="cpu", weights_only=True), winner_identity)
+    trainer.restore(torch.load(path, map_location="cpu", weights_only=True), winner_identity,
+                    expected_origin=origin)
     if trainer.update != best["step"]:
         raise ValueError("validation winner step mismatch")
     test = score("test")
