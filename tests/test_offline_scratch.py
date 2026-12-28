@@ -1342,6 +1342,18 @@ def test_katago_nbt_mixed_sources_pause_resume(tmp_path):
     assert paused["step"] == 1 and paused["state"] == "PAUSED"
     _, report = cpu(plan, resolver, sink)
     assert report["state"] == "COMPLETED" and report["source_updates"] == {"history": 2, "dao16": 2}
+    history = json.loads((root / "metrics/validation.json").read_text())
+    assert history == report["validation"]
+    for split in [*history, report["test"]]:
+        assert set(split["by_condition"]) == {"9@1.5", "16@6.5"}
+        for key, source in (("9@1.5", "history"), ("16@6.5", "dao16")):
+            row = split["by_condition"][key]
+            assert row["positions"] > 0
+            assert row["brier"] == row["brier_area"]
+            for metric in ("brier", "brier_area", "brier_wdl"):
+                assert row[metric] == pytest.approx(split["by_source"][source][metric])
+        assert split["total"] == pytest.approx(sum(
+            split[k] for k in ("policy", "wdl", "score", "ownership", "area_nll", "mlv_nll")))
     assert read_json(root / "manifest.json")["parent_checkpoint"] is None
     saved = torch.load(root / "checkpoints/S4.pt", weights_only=True)
     assert all(state["step"] == 4 for state in saved["optimizer_state_dict"]["state"].values())
@@ -1410,8 +1422,8 @@ def test_katago_nbt_rejects_wrong_width(tmp_path):
         operator_job.parse_job(raw)
 
 
-@pytest.mark.parametrize("nbt", [False, True])
-def test_offline_adam_handoff_new_data_and_resume(tmp_path, nbt):
+@pytest.mark.parametrize("architecture", ["v5", "nbt", "nbt-legacy"])
+def test_offline_adam_handoff_new_data_and_resume(tmp_path, architecture, monkeypatch):
     from copy import deepcopy
     from gocube_golden.orchestrator_v2.scratch_training import ScratchTrainer
     from gocube_golden.torus9_m137_5ch import KATAGO_NBT_ARCHITECTURE_ID
@@ -1419,13 +1431,18 @@ def test_offline_adam_handoff_new_data_and_resume(tmp_path, nbt):
     torch.set_num_threads(1)
     raw = mixed_fixture(tmp_path)
     cfg = raw["offline_scratch"]
-    if nbt:
+    if architecture != "v5":
         cfg.update(architecture_id=KATAGO_NBT_ARCHITECTURE_ID, blocks=5, hidden=192)
     future = deepcopy(raw["replay_sources"]["datasets"][1:])
     raw["replay_sources"]["datasets"] = raw["replay_sources"]["datasets"][:1]
     resolver = ArtifactResolver(tmp_path)
     sink = RecordingEventSink()
-    original, _ = cpu(compiled(raw, resolver), resolver, sink)
+    with monkeypatch.context() as patch:
+        if architecture == "nbt-legacy":
+            from gocube_golden.katago_nbt import KataGoNBT5Torus
+            from gocube_golden.torus9_m137_5ch import MultiValueGraphNet
+            patch.setattr(KataGoNBT5Torus, "search_mode", MultiValueGraphNet.search_mode)
+        original, _ = cpu(compiled(raw, resolver), resolver, sink)
     parent_file = original / "checkpoints/S4.pt"
     parent_hash = file_sha256(parent_file)
     parent = torch.load(parent_file, weights_only=True)
@@ -1441,6 +1458,7 @@ def test_offline_adam_handoff_new_data_and_resume(tmp_path, nbt):
     assert set(origin.values()) == {4}
     trainer = ScratchTrainer(plan["offline_scratch"], "cpu", initial=parent_file)
     assert trainer.update == 0 and trainer.clock_origin == origin
+    assert trainer.model.architecture_config == parent["metadata"]["architecture_config"]
     assert all(p.requires_grad for p in trainer.model.parameters())
     assert all(torch.equal(p, parent["model_state_dict"][k])
                for k, p in trainer.model.state_dict().items())
@@ -1467,6 +1485,7 @@ def test_offline_adam_handoff_new_data_and_resume(tmp_path, nbt):
     assert result["dataset"]["dataset_fingerprint"] != read_json(original / "dataset.json")["dataset_fingerprint"]
     final = torch.load(root / "checkpoints/S4.pt", weights_only=True)
     assert final["metadata"]["adam_clock_origin"] == origin
+    assert final["metadata"]["architecture_config"] == parent["metadata"]["architecture_config"]
     assert all(state["step"] == 8 for state in final["optimizer_state_dict"]["state"].values())
     assert file_sha256(parent_file) == parent_hash
 
@@ -1528,3 +1547,63 @@ def test_offline_adam_handoff_from_frozen_v5(tmp_path):
     for group in saved["optimizer_state_dict"]["param_groups"]:
         assert saved["optimizer_state_dict"]["state"][group["params"][0]]["step"] == (
             8 if group["name"] == "komi_input.weight" else 4)
+
+
+def test_restnet_mixed_sources_pause_resume(tmp_path):
+    from gocube_golden.torus9_m137_5ch import RESTNET_ARCHITECTURE_ID
+    from gocube_golden.model_factory import load_model, inference_board_model
+    from gocube_golden.board_spec import BoardSpec
+    torch.set_num_threads(1)
+    raw = mixed_fixture(tmp_path)
+    raw["offline_scratch"].update(architecture_id=RESTNET_ARCHITECTURE_ID,
+                                  blocks=6, hidden=256)
+    raw["replay_sources"]["datasets"][0]["weight"] = 1
+    raw["replay_sources"]["datasets"][1]["weight"] = 1
+    resolver = ArtifactResolver(tmp_path)
+    plan = compiled(raw, resolver)
+    sink = RecordingEventSink()
+    decisions = iter([None, "PAUSED"])
+    root, paused = cpu(plan, resolver, sink, lambda: next(decisions))
+    assert paused["step"] == 1 and paused["state"] == "PAUSED"
+    _, report = cpu(plan, resolver, sink)
+    assert report["state"] == "COMPLETED" and report["source_updates"] == {"history": 2, "dao16": 2}
+    assert read_json(root / "manifest.json")["parent_checkpoint"] is None
+    saved = torch.load(root / "checkpoints/S4.pt", weights_only=True)
+    assert all(state["step"] == 4 for state in saved["optimizer_state_dict"]["state"].values())
+    model = load_model(saved)
+    for n in (9, 13, 16, 19):
+        view = inference_board_model(model, BoardSpec(n, n, 5.5))
+        obs = torch.zeros(1, 5, n*n)
+        obs[:, 2] = obs[:, 4] = 1.
+        with torch.no_grad():
+            p, v = view(obs)
+        assert p.shape == (1, n*n+1) and v.shape == (1, 3)
+        assert torch.isfinite(p).all() and torch.isfinite(v).all()
+    assert not list((root / "replay").glob("*.pt"))
+
+
+def test_legacy_nbt_scratch_initial_and_restore_preserve_search(tmp_path):
+    from gocube_golden.model_factory import model_metadata
+    from gocube_golden.orchestrator_v2.scratch_training import ScratchTrainer
+    from gocube_golden.torus9_m137_5ch import KATAGO_NBT_ARCHITECTURE_ID
+
+    raw = mixed_fixture(tmp_path)
+    raw["offline_scratch"].update(architecture_id=KATAGO_NBT_ARCHITECTURE_ID, blocks=5, hidden=192)
+    cfg = compiled(raw, ArtifactResolver(tmp_path))["offline_scratch"]
+    original = ScratchTrainer(cfg, "cpu")
+    original.model.search_mode = "primary-at-1.5-else-area-tail-v1"
+    meta = dict(model_metadata(original.model), optimizer_step=0, identity={},
+                initialization_seed=cfg["initialization_seed"], learning_rate=original.learning_rate)
+    path = tmp_path / "legacy.pt"
+    payload = dict(metadata=meta, model_state_dict=original.model.state_dict())
+    torch.save(payload, path)
+    assert ScratchTrainer(cfg, "cpu", initial=path).model.use_direct_wdl
+
+    import random
+    trainer = ScratchTrainer(cfg, "cpu")
+    assert not trainer.model.use_direct_wdl
+    payload.update(optimizer_state_dict=original.optimizer.state_dict(), sampler=[trainer.seed, 1],
+                   python_rng=random.getstate(), torch_rng=torch.get_rng_state(), cuda_rng=None, progress={})
+    trainer.restore(payload, {})
+    assert trainer.model.use_direct_wdl
+    assert model_hash(trainer.model) == meta["model_hash"]

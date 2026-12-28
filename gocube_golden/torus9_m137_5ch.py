@@ -112,8 +112,10 @@ BOARD_ARCHITECTURE_ID = "GoldenGraphNetV2-Torus-5CH"
 SIZE_ARCHITECTURE_ID = "GoldenGraphNetV3-Torus-5CH"
 KOMI_ARCHITECTURE_ID = "GoldenGraphNetV4-Torus-5CH"
 MLV_ARCHITECTURE_ID = "GoldenGraphNetV5-Torus-5CH-MLV"
+RESTNET_ARCHITECTURE_ID = "GoldenResTNet-RRTRRT-Torus-5CH-MLV-v1"
 KATAGO_NBT_ARCHITECTURE_ID = "KataGoNBT5-Torus-5CH-MLV"
-MLV_ARCHITECTURE_IDS = (MLV_ARCHITECTURE_ID, KATAGO_NBT_ARCHITECTURE_ID)
+COLLECTION_MLV_ARCHITECTURE_IDS = (MLV_ARCHITECTURE_ID, KATAGO_NBT_ARCHITECTURE_ID)
+MLV_ARCHITECTURE_IDS = (*COLLECTION_MLV_ARCHITECTURE_IDS, RESTNET_ARCHITECTURE_ID)
 KOMI_ARCHITECTURE_IDS = (KOMI_ARCHITECTURE_ID, *MLV_ARCHITECTURE_IDS)
 SIZE_ARCHITECTURE_IDS = (SIZE_ARCHITECTURE_ID, *KOMI_ARCHITECTURE_IDS)
 SCRATCH_ARCHITECTURE_IDS = (SCRATCH_ARCHITECTURE_ID, *SIZE_ARCHITECTURE_IDS)
@@ -219,6 +221,8 @@ class KomiConditionedGraphNet(SizeConditionedGraphNet):
 class MultiValueGraphNet(KomiConditionedGraphNet):
     """V5 adds a single shared, integer area head to the V4 trunk."""
 
+    search_mode = "primary-at-1.5-else-area-tail-v1"
+
     def __init__(self, *, hidden: int, blocks: int, board: BoardSpec, inference_only=False):
         multi_value.check_condition(board.width, board.komi, inference_only=inference_only)
         if board.width != board.height:
@@ -246,7 +250,7 @@ class MultiValueGraphNet(KomiConditionedGraphNet):
             "coordinates": ["margin/sqrt(points)", "odd(margin)-0.5"],
             "channels": multi_value.AREA_CHANNELS, "komi": list(multi_value.KOMI),
             "loss": "area-nll+mean-threshold-nll-v1",
-            "search": "primary-at-1.5-else-area-tail-v1",
+            "search": self.search_mode,
         }
         return cfg
 
@@ -266,14 +270,20 @@ class MultiValueGraphNet(KomiConditionedGraphNet):
         """Search interface used by the evaluator, self-play broker and Arena."""
         nodes = self.encode(observation)
         policy, value = self.policy_value_from_nodes(nodes)
-        if self.board.komi == TORUS9.komi:
+        if self.use_direct_wdl:
             return policy, value
-        # Only the historical condition has direct WDL supervision offline.
-        # Convert the score tails to logits for the common WDL transport.
+        return policy, self.area_search_logits(observation, self.area_from_nodes(nodes))
+
+    @property
+    def use_direct_wdl(self):
+        return self.search_mode == MultiValueGraphNet.search_mode and self.board.komi == TORUS9.komi
+
+    def area_search_logits(self, observation, area_logits):
+        """Convert the factual komi threshold to logits for the common WDL transport."""
         color = observation[..., 2, 0].reshape(-1)
-        wdl = multi_value.score_wdl(self.area_from_nodes(nodes), color, self.board.komi)[:, 0]
+        wdl = multi_value.score_wdl(area_logits, color, self.board.komi)[:, 0]
         finite = torch.finfo(wdl.dtype)
-        return policy, wdl.clamp_min(finite.tiny).log().masked_fill(wdl == 0, finite.min)
+        return wdl.clamp_min(finite.tiny).log().masked_fill(wdl == 0, finite.min)
 
 
 def build_m137_five_channel_observation(
@@ -492,6 +502,7 @@ __all__ = [
     "KOMI_ARCHITECTURE_IDS",
     "MLV_ARCHITECTURE_ID",
     "MLV_ARCHITECTURE_IDS",
+    "RESTNET_ARCHITECTURE_ID",
     "KATAGO_NBT_ARCHITECTURE_ID",
     "MultiValueGraphNet",
     "KomiConditionedGraphNet",

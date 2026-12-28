@@ -1809,7 +1809,7 @@ offline_scratch.required_new_simulations (например 400). Это поло
 Dataset fingerprint меняется, а отчёт содержит фактическое количество
 допущенных позиций. Loss разных фильтров не сравнивать напрямую.
 
-<!-- reviewed-interface-sha256: c4e4f9082a1c6b2f82dee903b015d7d29670e19a7892921a3b568f89aeb96806 -->
+<!-- reviewed-interface-sha256: d65f74299086bf435c7c89943d106263de9c662a784da4d66cb83668050848d0 -->
 
 ## Архивный режим replay_budget
 
@@ -2277,6 +2277,29 @@ LR используется среднее значение validation с зад
 Для этого режима `--dataset-audit` проверяет данные и показывает число игр
 и позиций по источникам и разбиениям. При несовместимости проверка останавливается.
 
+### ResTNet RRTRRT (архивная модель)
+
+Сохранена для воспроизведения прежних экспериментов. Для новых запусков используйте NBT5 или V5.
+
+Set `offline_scratch.architecture_id` to
+`GoldenResTNet-RRTRRT-Torus-5CH-MLV-v1`, `blocks: 6`, `hidden: 256`.
+The model uses four circular-convolution residual blocks and two global
+relative-bias transformer blocks (RRTRRT), four attention heads and V5
+five-channel observations, size and komi conditioning, and all V5 targets.
+It shares weights and running normalization state across board sizes.
+
+Use `replay_sources` and `sampling: "uniform"`; source weights determine
+the proportions of single-board, single-komi batches. Omit
+`initial_checkpoint` and `parameter_mode` to initialize fresh weights and Adam.
+Use a finite `max_steps`, `linear_knots`, and validation/checkpoint intervals.
+Rebuilding a board view after resume can advance the CPU Torch RNG.
+V5-only fine-tuning/continuation and frozen collection modes are
+not authorized for this new architecture by this change. Supported Arena
+evaluation includes 9, 13, 16 and 19 boards using the same model checkpoint
+and compatible V5 targets, including matches against V5. Do not infer
+playing strength from synthetic benchmark measurements or validation loss.
+Omit `offline_scratch.arena` for training-only jobs.
+
 ### KataGo NBT5 Torus: universal model
 
 For mixed-size `offline_scratch` set
@@ -2289,6 +2312,32 @@ optimizer updates. Adam and all trainable parameters are shared.
 The architecture preserves the five nested bottleneck transformer blocks
 of KataGo with two transformer blocks each, a circular input convolution,
 periodic torus RoPE and the standard five V5 training targets.
+New NBT5 initializations use `multi_value.search = area-tail-all-komi-v1`.
+Search and the Brier metric integrate the predicted area distribution at
+the actual komi, including 1.5. Direct WDL cross-entropy remains a separate
+training loss. The search mode is part of the model hash. Loading, resuming
+or fine-tuning a previous NBT5 checkpoint retains its recorded search mode
+(`primary-at-1.5-else-area-tail-v1`). Brier follows that actor as well.
+Use a fresh initialization to train with the new mode. V5 is unchanged.
+
+NBT5 reports three Brier scores. Lower is better for each score.
+`brier_wdl` uses the direct WDL head, `brier_area` uses the area distribution
+at the actual komi and `brier` uses the probabilities supplied to search.
+All three compare the same positions and outcomes. They are diagnostics
+and do not affect total loss, the LR schedule or checkpoint selection.
+
+In offline training read `metrics/validation.json` at each step with
+validation and `report.json` under `test` for the winning checkpoint.
+The `by_condition` object groups observed pairs such as `16@5.5` and includes
+`positions`. Sources sharing a pair are pooled by evaluated position count.
+The overall means still use the configured source weights. Individual sources
+remain available under `by_source`.
+
+Online iteration summaries use `validation_by_condition` for self-play
+and `replay_sources.validation_by_condition` for independent replay.
+Online `positions` counts validation draws, including repeats.
+Only evaluated combinations appear. No missing pair is assigned a zero score.
+
 One checkpoint supports 9/13/16/19. For training from scratch omit
 `initial_checkpoint` and `parameter_mode`. Full fine-tuning uses the same
 architecture checkpoint (not V5) with `full_finetune` and verified replay.

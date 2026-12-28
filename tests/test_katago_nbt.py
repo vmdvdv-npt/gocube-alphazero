@@ -107,3 +107,90 @@ def test_different_board_batches_checkpoint_and_exact_next_update():
         assert torch.equal(a, b)
         for key in ("step", "exp_avg", "exp_avg_sq"):
             assert torch.equal(opt.state[a][key], restored_opt.state[b][key])
+
+
+@pytest.mark.parametrize("n", [9, 13, 16, 19])
+@torch.no_grad()
+def test_search_and_brier_use_actual_area_threshold_for_both_colors(n):
+    from types import SimpleNamespace
+    from gocube_golden.multi_value import KOMI
+    from gocube_golden.orchestrator_v2.learning_curve import row_metrics
+    from gocube_golden.torus9_adaptation import AdaptationTrainer
+
+    source = _model()
+    source.area_logit.weight.zero_()  # Uniform integer margin, analytic win probability.
+    source.value_head[-1].weight.zero_()
+    source.value_head[-1].bias.copy_(torch.tensor([30., 0., 0.]))
+    x = _obs(n)
+    points = n * n
+    batch = dict(observation=x, pi=torch.full((2, points + 1), 1 / (points + 1)),
+                 z=torch.tensor([[0., 0., 1.], [1., 0., 0.]]),
+                 ownership=torch.full((2, points), 2, dtype=torch.long),
+                 score=torch.zeros(2))
+    for komi in KOMI:
+        actor = inference_board_model(source, BoardSpec(n, n, komi))
+        black = (points - int(komi)) / (2 * points + 1)
+        expected = torch.tensor([[black, 0., 1 - black], [1 - black, 0., black]])
+        policy, logits = actor(x)
+        torch.testing.assert_close(logits.softmax(1), expected)
+        train_policy, direct, *_ = actor.forward_training(x)
+        torch.testing.assert_close(policy, train_policy)
+        assert torch.all(direct.softmax(1)[:, 0] == 1)
+        trainer = SimpleNamespace(model=actor)
+        losses, metrics = AdaptationTrainer.losses(trainer, batch, evaluation_metrics=True)
+        brier = (expected - batch['z']).square().sum(1)
+        direct_brier = (direct.softmax(1) - batch['z']).square().sum(1)
+        rows = row_metrics(trainer, batch)
+        for key, target in (('brier', brier), ('brier_area', brier), ('brier_wdl', direct_brier)):
+            torch.testing.assert_close(metrics[key], target.mean())
+            torch.testing.assert_close(rows[key], target)
+        torch.testing.assert_close(losses['wdl'], -(batch['z'] * direct.log_softmax(1)).sum(1).mean())
+
+
+@torch.no_grad()
+def test_search_version_roundtrip_and_legacy_board_transfer():
+    source = _model()
+    source.area_logit.weight.zero_()
+    source.value_head[-1].weight.zero_()
+    source.value_head[-1].bias.copy_(torch.tensor([30., 0., 0.]))
+    raw = {"metadata": model_metadata(source), "model_state_dict": source.state_dict()}
+    assert raw["metadata"]["architecture_config"]["multi_value"]["search"] == "area-tail-all-komi-v1"
+    current = load_model(raw)
+    source.search_mode = "primary-at-1.5-else-area-tail-v1"
+    legacy_meta = model_metadata(source)
+    assert legacy_meta["model_hash"] != raw["metadata"]["model_hash"]
+    legacy = load_model(dict(raw, metadata=legacy_meta))
+    for transfer in (inference_board_model, shared_board_model):
+        x = _obs(13)
+        board = BoardSpec(13, 13, 1.5)
+        old = transfer(legacy, board)
+        assert old(x)[1].softmax(1)[0, 0] == 1
+        _, direct, _, _, area = old.forward_training(x)
+        errors = old.brier_rows(x, direct, area, torch.tensor([[1., 0., 0.], [0., 0., 1.]]))
+        assert torch.equal(errors['brier'], errors['brier_wdl'])
+        assert not torch.equal(errors['brier'], errors['brier_area'])
+        assert transfer(current, board)(x)[1].softmax(1)[0, 0] < .5
+        board = BoardSpec(13, 13, 2.5)
+        torch.testing.assert_close(transfer(legacy, board)(x)[1], transfer(current, board)(x)[1])
+    legacy_meta["architecture_config"]["multi_value"]["search"] = "unrecognized"
+    with pytest.raises(ValueError, match="Incompatible checkpoint"):
+        load_model(dict(raw, metadata=legacy_meta))
+
+
+def test_brier_groups_pool_positions_without_mixing_size_or_komi():
+    from gocube_golden.torus9_five_channel_training import brier_by_condition
+
+    def scores(wdl, area):
+        return dict(brier_wdl=wdl, brier_area=area, brier=area)
+
+    rows = brier_by_condition([
+        (BoardSpec(16, 16, 2.5), scores(1., 0.), 1),
+        (BoardSpec(16, 16, 5.5), scores(.2, .4), 2),
+        (BoardSpec(19, 19, 2.5), scores(.3, .8), 1),
+        (BoardSpec(16, 16, 2.5), scores(0., 1.), 3),
+    ])
+    assert rows == {
+        "16@2.5": dict(positions=4, **scores(.25, .75)),
+        "16@5.5": dict(positions=2, **scores(.2, .4)),
+        "19@2.5": dict(positions=1, **scores(.3, .8)),
+    }

@@ -16,8 +16,8 @@ from ..ordinary_adam import OrdinaryAdam
 from ..process_supervision import atomic_write_json, read_json
 from ..provenance import file_sha256, sha256_fingerprint
 from ..torus9_adaptation import save_torch
-from ..torus9_five_channel_training import OrdinaryTrainer
-from ..model_factory import model_metadata, new_model, restore_model
+from ..torus9_five_channel_training import OrdinaryTrainer, brier_by_condition
+from ..model_factory import bind_checkpoint_search, model_metadata, new_model, restore_model
 from ..board_spec import TORUS9
 from .execution_permit import require_engine_execution
 from .pause import sync_directory
@@ -119,6 +119,7 @@ class ScratchTrainer(OrdinaryTrainer):
             raw = torch.load(initial, map_location="cpu", weights_only=True)
             meta = raw["metadata"]
             self.initial_metadata = meta
+            bind_checkpoint_search(self.model, meta)
             adapting = self.parameter_mode == "komi_only" or self.finetune
             if ((meta["optimizer_step"] <= 0 if adapting else meta["optimizer_step"] != 0)
                     or meta["architecture_config"] != self.model.architecture_config
@@ -180,6 +181,10 @@ class ScratchTrainer(OrdinaryTrainer):
     def restore(self, raw, identity, *, expected_origin=None):
         self.training_graphs = None
         meta = raw["metadata"]
+        previous_mode = getattr(self.model, "search_mode", None)
+        bind_checkpoint_search(self.model, meta)
+        if previous_mode != getattr(self.model, "search_mode", None):
+            self._views.clear()
         if (meta.get("offline_parameter_mode", "full") != self.parameter_mode
                 or identity != meta["identity"] or self.model.architecture_config != meta["architecture_config"]
                 or raw["sampler"] != [self.seed, meta["optimizer_step"] + 1]):
@@ -479,6 +484,10 @@ def _train(plan, resolver, root, *, device, mark, control, sink, completed_arena
         total = sum(weights.values())
         means = {key: sum(weights[name] * row[key] for name, row in scores.items()) / total
                  for key in next(iter(scores.values()))}
+        if "brier_wdl" in means:
+            means["by_condition"] = brier_by_condition(
+                (panel[0], scores[name], panel[index].positions) for name, panel in panels.items()
+            )
         return {**means, "by_source": scores}
 
     limits = {}

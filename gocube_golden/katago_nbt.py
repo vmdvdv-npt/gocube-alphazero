@@ -180,6 +180,8 @@ class KataGoNBT5Torus(MultiValueGraphNet):
     never stored in a checkpoint. All trainable state works at every size.
     """
 
+    search_mode = "area-tail-all-komi-v1"
+
     def __init__(self, *, hidden: int, blocks: int, board: BoardSpec, inference_only: bool = False):
         if (hidden, blocks) != (_NBT_TRUNK, _NBT_BLOCKS):
             raise ValueError("KataGoNBT5Torus requires hidden=192 and blocks=5")
@@ -217,6 +219,15 @@ class KataGoNBT5Torus(MultiValueGraphNet):
             "output": "GoCube-V5-head-contract",
         }
         return cfg
+
+    @torch.no_grad()
+    def brier_rows(self, observation, direct_logits, area_logits, target):
+        """Per-position diagnostics from the same forward pass as the supervised losses."""
+        area = self.area_search_logits(observation, area_logits)
+        direct_error = (direct_logits.softmax(1) - target).square().sum(1)
+        area_error = (area.softmax(1) - target).square().sum(1)
+        return {"brier_wdl": direct_error, "brier_area": area_error,
+                "brier": direct_error if self.use_direct_wdl else area_error}
 
     def project_input(self, observation: torch.Tensor) -> torch.Tensor:
         if observation.ndim == 2:

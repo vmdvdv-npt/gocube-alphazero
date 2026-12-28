@@ -56,6 +56,9 @@ def trainable(name, mode):
             or (mode == 'komi_and_heads' and name.partition('.')[0] in OUTPUT_HEADS))
 
 
+VALIDATION_BATCHES = 32
+
+
 class OrdinaryTrainer(AdaptationTrainer):
     # ScratchTrainer shares the step and clock checks.
     parameter_mode = 'full'
@@ -324,7 +327,7 @@ class OrdinaryTrainer(AdaptationTrainer):
                 or not window.explicit_komi.issubset({model.board.komi})):
             raise ValueError("Replay contract differs from V5 board or komi")
 
-    def evaluate(self, games, batches=32, *, board=None):
+    def evaluate(self, games, batches=VALIDATION_BATCHES, *, board=None):
         # Keep the original fixed validation sampler for comparability.
         with torch.no_grad():
             model = self.board_model(board)
@@ -647,6 +650,24 @@ def board_windows(games, mix):
     if not all(windows.values()) or sum(map(len, windows.values())) != len(games):
         raise ValueError("Missing or unknown board in replay split")
     return windows
+
+
+BRIER_METRICS = ("brier", "brier_wdl", "brier_area")
+
+
+def brier_by_condition(rows):
+    """Pool held-out means by position count, independently of training quotas."""
+    groups = {}
+    for board, scores, count in rows:
+        key = f"{board.width}@{board.komi}"
+        group = groups.setdefault(key, {"positions": 0, **dict.fromkeys(BRIER_METRICS, 0.)})
+        group["positions"] += count
+        for metric in BRIER_METRICS:
+            group[metric] += scores[metric] * count
+    for group in groups.values():
+        for metric in BRIER_METRICS:
+            group[metric] /= group["positions"]
+    return groups
 
 
 def evaluate_boards(trainer, games, mix):
@@ -1519,6 +1540,18 @@ def run_generation(resolved):
                 panel_metrics[name]["validation"] = scores
             performance["replay_sources"] = {"datasets": panel_metrics,
                                              "updates": replay_sources.quotas(sources, updates)}
+        if "brier_wdl" in result_validation:
+            # Online validation samples with replacement. Keep the independent
+            # replay panels separate from the self-play distribution.
+            draws = VALIDATION_BATCHES * AdaptationTrainer.FIXED_BATCH_SIZE
+            conditions = ([(mix.board(k), row, draws) for k, row in validation_boards.items()]
+                          if mix else [(trainer.model.board, result_validation, draws)])
+            performance["validation_by_condition"] = brier_by_condition(conditions)
+            if sources:
+                performance["replay_sources"]["validation_by_condition"] = brier_by_condition(
+                    (view, panel_metrics[name]["validation"], draws)
+                    for name, (view, _, _) in panels.items()
+                )
         performance.update(parameter_mode=trainer.parameter_mode, trainable_parameters=trainer.trainable_parameters)
         if search_plan and search_plan.mcts_mix:
             performance.update(mcts_mix=dict(search_plan.mcts_mix), games_by_mcts=search_plan.budgets)

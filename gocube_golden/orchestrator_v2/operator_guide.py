@@ -54,6 +54,7 @@ INTERFACE_PATHS = (
     "gocube_golden/torus9_m137_5ch.py",
     "gocube_golden/board_spec.py",
     "gocube_golden/model_factory.py",
+    "gocube_golden/restnet.py",
     "gocube_golden/katago_nbt.py",
     "gocube_golden/multi_value.py",
     "gocube_golden/topology.py",

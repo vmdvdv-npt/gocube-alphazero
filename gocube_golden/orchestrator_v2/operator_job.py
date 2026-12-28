@@ -23,7 +23,7 @@ from ..provenance import file_sha256, sha256_fingerprint
 from ..torus9_pcr import resolve_search_mode
 from ..torus9_m137_5ch import (
     RULES_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_ID, SCRATCH_ARCHITECTURE_IDS,
-    SIZE_ARCHITECTURE_IDS, KOMI_ARCHITECTURE_IDS, MLV_ARCHITECTURE_ID, MLV_ARCHITECTURE_IDS,
+    SIZE_ARCHITECTURE_IDS, KOMI_ARCHITECTURE_IDS, MLV_ARCHITECTURE_ID, MLV_ARCHITECTURE_IDS, COLLECTION_MLV_ARCHITECTURE_IDS,
 )
 from ..board_spec import TORUS9, TORUS9_RULES
 from ..torus9_rules import MODES, contract as rule_contract
@@ -1433,8 +1433,8 @@ def _compile_workflow(job, resolver, execution_commit):
                 else:
                     play.setdefault("search_backend", gns.BACKEND)
                     cfg = parent.effective_config.config
-                    if cfg.compatibility.get("architecture_id") not in MLV_ARCHITECTURE_IDS:
-                        raise ValueError("generate_only requires a registered MLV parent")
+                    if cfg.compatibility.get("architecture_id") not in COLLECTION_MLV_ARCHITECTURE_IDS:
+                        raise ValueError("generate_only requires a registered V5 or NBT5 parent")
                     for size in play["board_mix"]:
                         _require_five_channel_checkpoint(parent, "Frozen self-play", board_size=int(size))
                     for key in ("komi", "tree_reuse", "search_mode", "pcr"):
