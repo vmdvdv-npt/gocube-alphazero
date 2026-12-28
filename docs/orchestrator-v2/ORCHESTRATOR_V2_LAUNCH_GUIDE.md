@@ -1826,7 +1826,7 @@ historical_trajectory_eligibility (счётчики по источникам и
 Политика входит в dataset fingerprint; исходные шарды не переписываются.
 По умолчанию любые совпадения trajectory запрещены как раньше.
 
-<!-- reviewed-interface-sha256: cceeb3fb9558c8eb4809fbd0fd0f5731c4356a38040cb0fa9b602abdad8eeb27 -->
+<!-- reviewed-interface-sha256: 653728b71cd653246eeae1f66dc3535bf54bd6755a6d31679f9f644e38771aa4 -->
 
 ## Архивный режим replay_budget
 

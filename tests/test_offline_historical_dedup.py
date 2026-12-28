@@ -89,6 +89,7 @@ def test_historical_dedup_cli_counts_cross_source_and_preserves_first_split(tmp_
     ([("duplicate", 0, 2, None), ("duplicate", 1, 2, None)], "Duplicate replay game"),
     ([("long-original", 70, 4, None), ("long-copy", 70, 4, None)], "Duplicate replay game"),
     ([("corrupt-copy", 0, 2, "corrupt")], "nonfinite"),
+    ([("invalid-split-copy", 0, 2, "unknown")], "Unknown replay split"),
     ([("a-0", 0, 0, None)], "Duplicate replay game"),
 ])
 def test_historical_dedup_does_not_hide_ids_long_duplicates_invalid_or_technical(tmp_path, extra, error):

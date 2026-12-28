@@ -398,9 +398,12 @@ def load_sources(spec, runs, online, validation, *, cache=None, split=None, mark
                            technical_ids=True) if historical_dedup_audit is not None else _index(
                                reader, path, sha, board, contract, cache)
             for offset, key, length, label, digest in index:
-                if digest is None and historical_dedup_audit is not None:
-                    admit(key, board.komi, digest, excluded=True)
-                    continue
+                if historical_dedup_audit is not None:
+                    if digest is None:
+                        admit(key, board.komi, digest, excluded=True)
+                        continue
+                    if label not in (None, "train", "validation", "test"):
+                        raise ValueError("Unknown replay split")
                 excluded = (empty_pass_pass_audit is not None
                             and _empty_board_pass_pass(reader, path, sha, offset, length))
                 admitted = admit(key, board.komi, digest, excluded=excluded, length=length)
