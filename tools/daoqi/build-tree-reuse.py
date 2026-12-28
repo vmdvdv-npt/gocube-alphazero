@@ -22,9 +22,11 @@ def sha(path):
     return "sha256:" + h.hexdigest()
 
 
-def build(installation):
+def build(installation, *, protocol=1, eigen_test_output=None):
     source = installation / "KataGo"
-    old = installation / "build/cuda"
+    if protocol not in (1, 2) or (eigen_test_output is not None and protocol != 2):
+        raise ValueError("Unsupported Daoqi reuse build mode")
+    old = installation / ("build/eigen" if eigen_test_output is not None else "build/cuda")
     build_source = installation / "build/cuda-source"
     path = "cpp/command/analysis.cpp"
     pinned = subprocess.check_output(["git", "-C", str(source), "rev-parse", "HEAD"], text=True).strip()
@@ -34,7 +36,11 @@ def build(installation):
     if (build_source / path).read_bytes() != original:
         raise ValueError("unrecognized original analysis build source")
     patch = pathlib.Path(__file__).with_name("analysis-tree-reuse.patch")
-    output = installation / "build/cuda-reuse"
+    pcr_patch = patch.with_name("analysis-tree-reuse-pcr.patch")
+    default_output = "build/cuda-reuse" if protocol == 1 else "build/cuda-reuse-pcr"
+    output = pathlib.Path(eigen_test_output) if eigen_test_output is not None else installation / default_output
+    if eigen_test_output is not None and not output.resolve().is_relative_to(pathlib.Path("/tmp")):
+        raise ValueError("CPU diagnostic build must be isolated under /tmp")
     output.mkdir(parents=True, exist_ok=True)
     exe = output / "katago"
     manifest = output / "build.json"
@@ -43,6 +49,8 @@ def build(installation):
     identity = {"upstream": UPSTREAM, "patch_sha256": sha(patch),
                 "original_binary_sha256": sha(old / "katago"),
                 "flags_sha256": sha(flags_path), "link_sha256": sha(link_path)}
+    if protocol == 2:
+        identity.update(protocol=2, pcr_patch_sha256=sha(pcr_patch))
     if exe.exists():
         if not manifest.exists() or json.loads(manifest.read_text()) != {**identity, "executable_sha256": sha(exe)}:
             raise ValueError("existing reuse build does not match pinned sources; use a fresh installation")
@@ -53,6 +61,8 @@ def build(installation):
         archive = subprocess.check_output(["git", "-C", str(source), "archive", "HEAD", "cpp"])
         subprocess.run(["tar", "-x", "-C", str(tmp)], input=archive, check=True)
         subprocess.run(["patch", "-p1", "-i", str(patch)], cwd=tmp, check=True)
+        if protocol == 2:
+            subprocess.run(["patch", "-p1", "-i", str(pcr_patch)], cwd=tmp, check=True)
         flags = {}
         for line in flags_path.read_text().splitlines():
             if " = " in line:
@@ -80,5 +90,7 @@ def build(installation):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("installation", type=pathlib.Path)
+    parser.add_argument("--protocol", type=int, choices=(1, 2), default=1)
+    parser.add_argument("--eigen-test-output", type=pathlib.Path)
     args = parser.parse_args()
-    print(build(args.installation.resolve()))
+    print(build(args.installation.resolve(), protocol=args.protocol, eigen_test_output=args.eigen_test_output))

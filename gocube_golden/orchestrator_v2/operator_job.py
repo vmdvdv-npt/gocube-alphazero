@@ -229,6 +229,8 @@ def _arena_runs(value, *, defaults):
             if "reference" in item or not isinstance(external, Mapping):
                 raise ValueError("external_player requires an object and replaces reference")
             player = DaoqiOptions.from_dict(external)
+            if player.tree_reuse_protocol == 2:
+                raise ValueError("Daoqi PCR protocol 2 is frozen self-play only")
         else:
             if "startset" in item:
                 raise ValueError("startset overrides require external_player")
@@ -790,8 +792,19 @@ def _parse_job(value):
         options = self_play["external_player"]
         if (not self_play.get("generate_only") or parent is not None or not isinstance(options, Mapping)
                 or "board_size" in options or ("tree_reuse" in options and options["tree_reuse"] != self_play.get("tree_reuse", False))
-                or self_play.get("search_mode", "fixed") != "fixed" or "search_backend" in self_play):
-            raise ValueError("Daoqi replaces parent in fixed generate_only")
+                or "search_backend" in self_play):
+            raise ValueError("Daoqi replaces parent in generate_only")
+        caps = resolve_search_mode(self_play)
+        if caps is not None and (
+                options.get("tree_reuse_protocol") != 2 or not self_play.get("tree_reuse")
+                or set(self_play["board_mix"]) != {"16"} or "komi_mix" in self_play or "rules" in self_play
+                or self_play.get("referee", golden2.ID) != golden2.ID
+                or not 2 <= caps.cheap_simulations < caps.full_simulations <= 4096
+                or caps.full_simulations != training["mcts_simulations"]):
+            raise ValueError("Daoqi PCR requires explicit protocol 2, Torus16, Golden-2, tree reuse, "
+                             "no mixed komi, and training.mcts_simulations equal to the full cap [2,4096]")
+        if caps is None and options.get("tree_reuse_protocol", 1) != 1:
+            raise ValueError("Daoqi protocol 2 requires self_play.search_mode=pcr")
         visits = training["mcts_simulations"]
         if options.get("visits", visits) != visits:
             raise ValueError("Daoqi visits must equal mcts_simulations")
@@ -1420,7 +1433,11 @@ def _compile_workflow(job, resolver, execution_commit):
         else:
             external = job.get("self_play", {}).get("external_player")
             if external:
-                player = DaoqiPlayer.resolve(DaoqiOptions.from_dict(external))
+                options = DaoqiOptions.from_dict(external)
+                if options.tree_reuse_protocol == 2:
+                    from dataclasses import replace
+                    options = replace(options, board_size=16)
+                player = DaoqiPlayer.resolve(options)
             elif mixed_boards and job["parent"].endswith("/best-validation"):
                 from .scratch_job import validation_winner
                 parent = validation_winner(job["parent"].split("/")[0], resolver)

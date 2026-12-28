@@ -39,11 +39,12 @@ class DaoqiOptions:
     timeout_seconds: float = DEFAULT_TIMEOUT
     board_size: int = 9
     tree_reuse: bool = False
+    tree_reuse_protocol: int = 1
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, object]) -> DaoqiOptions:
         allowed = {"engine", "installation", "visits", "precision", "capacity",
-                   "analysis_workers", "timeout_seconds", "board_size", "tree_reuse"}
+                   "analysis_workers", "timeout_seconds", "board_size", "tree_reuse", "tree_reuse_protocol"}
         if set(raw) - allowed or raw.get("engine") != "daoqi":
             raise ValueError("external_player requires engine=daoqi and supported Daoqi options")
         location = raw.get("installation")
@@ -70,7 +71,10 @@ class DaoqiOptions:
         reuse = raw.get("tree_reuse", False)
         if type(reuse) is not bool:
             raise ValueError("Daoqi tree_reuse must be boolean")
-        return cls(Path(location).resolve(), visits, precision, capacity, workers, float(timeout), size, reuse)
+        protocol = raw.get("tree_reuse_protocol", 1)
+        if type(protocol) is not int or protocol not in (1, 2) or (protocol == 2 and not reuse):
+            raise ValueError("Daoqi PCR protocol 2 requires tree_reuse=true")
+        return cls(Path(location).resolve(), visits, precision, capacity, workers, float(timeout), size, reuse, protocol)
 
     @property
     def weights(self) -> Path:
@@ -78,7 +82,10 @@ class DaoqiOptions:
 
     @property
     def executable(self) -> Path:
-        return self.installation / ("build/cuda-reuse/katago" if self.tree_reuse else "build/cuda/katago")
+        if not self.tree_reuse:
+            return self.installation / "build/cuda/katago"
+        directory = "cuda-reuse-pcr" if self.tree_reuse_protocol == 2 else "cuda-reuse"
+        return self.installation / "build" / directory / "katago"
 
     @property
     def config(self) -> Path:
@@ -98,6 +105,7 @@ class DaoqiOptions:
     def to_dict(self) -> dict[str, object]:
         return {**({"board_size": self.board_size} if self.board_size != 9 else {}),
                 **({"tree_reuse": True} if self.tree_reuse else {}),
+                **({"tree_reuse_protocol": 2} if self.tree_reuse_protocol == 2 else {}),
                 "engine": "daoqi", "installation": str(self.installation),
                 "visits": self.visits, "precision": self.precision, "capacity": self.capacity,
                 "analysis_workers": self.analysis_workers, "timeout_seconds": self.timeout_seconds}
@@ -145,8 +153,15 @@ class DaoqiPlayer:
         if config_diff:
             raise ValueError("Daoqi Analysis config differs from the pinned source")
         if options.tree_reuse:
-            build = json.loads((options.executable.parent / "build.json").read_text())
+            build_path = options.executable.parent / "build.json"
+            if not build_path.is_file() or not options.executable.is_file():
+                raise ValueError(f"Daoqi reuse protocol {options.tree_reuse_protocol} is not built: {options.executable}")
+            build = json.loads(build_path.read_text())
             patch = Path(__file__).parent / "daoqi/analysis-tree-reuse.patch"
+            if options.tree_reuse_protocol == 2 and (
+                    build.get("protocol") != 2 or build.get("pcr_patch_sha256") !=
+                    file_sha256(patch.with_name("analysis-tree-reuse-pcr.patch"))):
+                raise ValueError("Daoqi PCR executable does not match reviewed protocol 2")
             if (build.get("upstream") != UPSTREAM
                     or build.get("patch_sha256") != file_sha256(patch)
                     or build.get("executable_sha256") != file_sha256(options.executable)
@@ -254,6 +269,22 @@ def visit_target(reply, query):
     return counts
 
 
+def pcr_visit_target(reply, query):
+    """Check exact additional child visits; the policy uses all child visits."""
+    inherited = reply.get("gocubeInheritedRootVisits") if isinstance(reply, dict) else None
+    requested = query["gocubeNewChildVisits"]
+    if (type(inherited) is not int or inherited < 0 or (not query["moves"] and inherited)
+            or type(reply.get("gocubeRequestedNewChildVisits")) is not int
+            or type(reply.get("gocubeNewChildVisits")) is not int
+            or reply["gocubeRequestedNewChildVisits"] != requested
+            or reply["gocubeNewChildVisits"] != requested):
+        raise DaoqiPlayerError("Daoqi PCR response has an invalid inherited root or new child-visit budget")
+    counts = visit_target(reply, {**query, "maxVisits": max(1, inherited) + requested})
+    if sum(counts) != requested + max(0, inherited - 1):
+        raise DaoqiPlayerError("Daoqi PCR child visits do not match new plus inherited visits")
+    return counts, inherited
+
+
 class DaoqiAnalysis:
     """Own one engine and multiplex one outstanding request per Arena lane."""
 
@@ -311,7 +342,7 @@ class DaoqiAnalysis:
             if not pending.done():
                 pending.set_exception(DaoqiPlayerError(self.failure))
 
-    async def _request(self, request_id: str, actions: Sequence[int | str], slot=None):
+    async def _request(self, request_id: str, actions: Sequence[int | str], slot=None, new_child_visits=None):
         if self.failure is not None:
             raise DaoqiPlayerError(self.failure)
         options = self.player.options
@@ -322,6 +353,12 @@ class DaoqiAnalysis:
             query["gocubeReuseSlot"] = slot
         elif slot is not None:
             raise DaoqiPlayerError("Unexpected Daoqi reuse slot")
+        if options.tree_reuse_protocol == 2:
+            if type(new_child_visits) is not int or not 2 <= new_child_visits <= 4096:
+                raise DaoqiPlayerError("Daoqi PCR requires a new child-visit budget in [2,4096]")
+            query["gocubeNewChildVisits"] = new_child_visits
+        elif new_child_visits is not None:
+            raise DaoqiPlayerError("New child visits require Daoqi PCR protocol 2")
         pending = self.loop.create_future()
         self.pending[request_id] = pending
         async def exchange() -> object:
@@ -331,6 +368,8 @@ class DaoqiAnalysis:
 
         try:
             reply = await asyncio.wait_for(exchange(), timeout=options.timeout_seconds)
+            if options.tree_reuse_protocol == 2:
+                return pcr_visit_target(reply, query)
             if options.tree_reuse:
                 counts = visit_target(reply, query)
                 inherited = reply.get("gocubeInheritedRootVisits")
@@ -352,8 +391,8 @@ class DaoqiAnalysis:
         finally:
             self.pending.pop(request_id, None)
 
-    def submit(self, request_id: str, actions: Sequence[int | str], *, slot=None):
-        return asyncio.run_coroutine_threadsafe(self._request(request_id, actions, slot), self.loop)
+    def submit(self, request_id: str, actions: Sequence[int | str], *, slot=None, new_child_visits=None):
+        return asyncio.run_coroutine_threadsafe(self._request(request_id, actions, slot, new_child_visits), self.loop)
 
     async def _close(self) -> None:
         if self.process is None:
