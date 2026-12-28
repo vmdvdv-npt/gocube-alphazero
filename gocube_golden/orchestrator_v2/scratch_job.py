@@ -95,7 +95,7 @@ def normalize(raw):
     _object(raw, {"schema", "run_id", "topology", "offline_scratch", "replay_sources"}, "scratch job")
     cfg = _object(raw["offline_scratch"], {
         "continue_sha256", "continue_from", "architecture_id", "blocks", "hidden", "initialization_seed", "initial_checkpoint", "training_seed",
-        "dataset", "split", "batch_size", "adam", "schedule", "sampling", "gradient_clip",
+        "dataset", "split", "batch_size", "adam", "preserve_adam", "schedule", "sampling", "gradient_clip",
         "max_steps", "max_passes", "validate_every", "save_every", "arena", "parameter_mode",
         "gpu_temperature_limit_c", "exclude_empty_board_pass_pass", "required_new_simulations",
     }, "offline_scratch")
@@ -115,6 +115,11 @@ def normalize(raw):
             or cfg.get("architecture_id") not in MLV_ARCHITECTURE_IDS
             or (cfg["parameter_mode"] == "komi_only" and cfg.get("architecture_id") != MLV_ARCHITECTURE_ID)):
         raise ValueError("offline parameter_mode requires full_finetune with MLV or komi_only with V5, initial_checkpoint and replay_sources")
+    if "preserve_adam" in cfg and (
+            type(cfg["preserve_adam"]) is not bool
+            or cfg.get("parameter_mode") != "full_finetune"
+            or "initial_checkpoint" not in cfg):
+        raise ValueError("preserve_adam requires boolean opt-in with full_finetune and initial_checkpoint")
     if "initial_checkpoint" in cfg:
         _selector(cfg["initial_checkpoint"], "initial_checkpoint")
     if "exclude_empty_board_pass_pass" in cfg and (
@@ -351,6 +356,17 @@ def compile_scratch(job, resolver):
         if meta["initialization_seed"] != cfg["initialization_seed"]:
             raise ValueError("initialization seed mismatch")
         plan["initial"] = node.ref.to_dict()
+        if cfg.get("preserve_adam"):
+            # Validate the registered, SHA-pinned parent with the exact runtime
+            # constructor on CPU. Pin the clock origin in the compiled plan, so
+            # a child checkpoint cannot invent optimizer history on resume.
+            from .scratch_training import ScratchTrainer
+            trainer = ScratchTrainer(cfg, "cpu", initial=node.path)
+            if (meta != {**trainer.initial_metadata, "artifact_sha256": node.ref.sha256}
+                    or meta.get("identity") != node.effective_config.config.to_dict()["replay"]):
+                raise ValueError("Pinned Adam source metadata differs from registered checkpoint")
+            plan["adam_clock_origin"] = dict(trainer.clock_origin)
+
     if "arena" in cfg:
         node = resolve_checkpoint(cfg["arena"]["reference"], resolver=resolver)
         _require_five_channel_checkpoint(node, "Arena reference", board_size=cfg["arena"].get("board_size", 9))

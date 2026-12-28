@@ -1408,3 +1408,123 @@ def test_katago_nbt_rejects_wrong_width(tmp_path):
                                   blocks=5, hidden=128)
     with pytest.raises(ValueError, match="requires 5 blocks, width 192"):
         operator_job.parse_job(raw)
+
+
+@pytest.mark.parametrize("nbt", [False, True])
+def test_offline_adam_handoff_new_data_and_resume(tmp_path, nbt):
+    from copy import deepcopy
+    from gocube_golden.orchestrator_v2.scratch_training import ScratchTrainer
+    from gocube_golden.torus9_m137_5ch import KATAGO_NBT_ARCHITECTURE_ID
+
+    torch.set_num_threads(1)
+    raw = mixed_fixture(tmp_path)
+    cfg = raw["offline_scratch"]
+    if nbt:
+        cfg.update(architecture_id=KATAGO_NBT_ARCHITECTURE_ID, blocks=5, hidden=192)
+    future = deepcopy(raw["replay_sources"]["datasets"][1:])
+    raw["replay_sources"]["datasets"] = raw["replay_sources"]["datasets"][:1]
+    resolver = ArtifactResolver(tmp_path)
+    sink = RecordingEventSink()
+    original, _ = cpu(compiled(raw, resolver), resolver, sink)
+    parent_file = original / "checkpoints/S4.pt"
+    parent_hash = file_sha256(parent_file)
+    parent = torch.load(parent_file, weights_only=True)
+
+    raw["run_id"] = "handoff"
+    raw["replay_sources"]["datasets"] = future
+    cfg.update(initial_checkpoint="smoke/S4", parameter_mode="full_finetune",
+               preserve_adam=True, schedule={"linear_knots": [
+                   {"step": 0, "lr": .00002}, {"step": 4, "lr": .00001}]})
+    cfg["split"]["seed"] += 1
+    plan = compiled(raw, resolver)
+    origin = plan["adam_clock_origin"]
+    assert set(origin.values()) == {4}
+    trainer = ScratchTrainer(plan["offline_scratch"], "cpu", initial=parent_file)
+    assert trainer.update == 0 and trainer.clock_origin == origin
+    assert all(p.requires_grad for p in trainer.model.parameters())
+    assert all(torch.equal(p, parent["model_state_dict"][k])
+               for k, p in trainer.model.state_dict().items())
+    assert all(group["lr"] == .00002 for group in trainer.optimizer.param_groups)
+    for key, state in trainer.optimizer.state_dict()["state"].items():
+        assert all(torch.equal(v, parent["optimizer_state_dict"]["state"][key][k])
+                   for k, v in state.items())
+
+    decisions = iter([None, "PAUSED"])
+    root, paused = cpu(plan, resolver, sink, lambda: next(decisions))
+    assert paused["step"] == 1
+    pause = torch.load(root / "checkpoints/S1.pt", weights_only=True)
+    assert pause["metadata"]["adam_clock_origin"] == origin
+    assert pause["metadata"]["optimizer_step"] == 1
+    assert all(state["step"] == 5 for state in pause["optimizer_state_dict"]["state"].values())
+    bad = deepcopy(pause)
+    name = next(iter(origin))
+    bad["metadata"]["adam_clock_origin"][name] += 1
+    bad["optimizer_state_dict"]["state"][0]["step"] += 1
+    with pytest.raises(ValueError, match="origin differs"):
+        trainer.restore(bad, pause["metadata"]["identity"], expected_origin=origin)
+    _, result = cpu(plan, resolver, sink)
+    assert result["state"] == "COMPLETED" and result["step"] == 4
+    assert result["dataset"]["dataset_fingerprint"] != read_json(original / "dataset.json")["dataset_fingerprint"]
+    final = torch.load(root / "checkpoints/S4.pt", weights_only=True)
+    assert final["metadata"]["adam_clock_origin"] == origin
+    assert all(state["step"] == 8 for state in final["optimizer_state_dict"]["state"].values())
+    assert file_sha256(parent_file) == parent_hash
+
+    raw["run_id"] = "handoff-repeat"
+    other, _ = cpu(compiled(raw, resolver), resolver, sink)
+    repeat = torch.load(other / "checkpoints/S4.pt", weights_only=True)
+    assert all(torch.equal(v, repeat["model_state_dict"][k])
+               for k, v in final["model_state_dict"].items())
+    for key, state in final["optimizer_state_dict"]["state"].items():
+        assert all(torch.equal(v, repeat["optimizer_state_dict"]["state"][key][k])
+                   for k, v in state.items())
+
+    cfg["initial_checkpoint"] = "handoff/S4"
+    raw["run_id"] = "handoff-third"
+    third = compiled(raw, resolver)
+    assert set(third["adam_clock_origin"].values()) == {8}
+    cfg["adam"]["beta2"] = .95
+    with pytest.raises(ValueError, match="hyperparameters"):
+        compiled(raw, resolver)
+    cfg["adam"]["beta2"] = .999
+    # Even a valid-shaped corrupted moments payload must fail the actual loader.
+    corrupted = deepcopy(final)
+    corrupted["optimizer_state_dict"]["state"][0]["exp_avg_sq"].fill_(-1)
+    bad_file = tmp_path / "corrupted-adam.pt"
+    save_torch(bad_file, corrupted)
+    with pytest.raises(ValueError, match="moment exp_avg_sq"):
+        ScratchTrainer(third["offline_scratch"], "cpu", initial=bad_file)
+    cfg["preserve_adam"] = "yes"
+    with pytest.raises(ValueError, match="boolean"):
+        operator_job.parse_job(raw)
+    cfg["preserve_adam"] = True
+    cfg["parameter_mode"] = "komi_only"
+    with pytest.raises(ValueError, match="full_finetune"):
+        operator_job.parse_job(raw)
+
+
+def test_offline_adam_handoff_from_frozen_v5(tmp_path):
+    from gocube_golden.orchestrator_v2.scratch_training import ScratchTrainer
+    torch.set_num_threads(1)
+    raw = mixed_fixture(tmp_path)
+    resolver = ArtifactResolver(tmp_path)
+    sink = RecordingEventSink()
+    cpu(compiled(raw, resolver), resolver, sink)
+    cfg = raw["offline_scratch"]
+    raw["run_id"] = "adapt-handoff"
+    cfg.update(initial_checkpoint="smoke/S4", parameter_mode="komi_only")
+    adapted, _ = cpu(compiled(raw, resolver), resolver, sink)
+    raw["run_id"] = "unfreeze-handoff"
+    cfg.update(initial_checkpoint="adapt-handoff/S4", parameter_mode="full_finetune",
+               preserve_adam=True)
+    plan = compiled(raw, resolver)
+    trainer = ScratchTrainer(plan["offline_scratch"], "cpu", initial=adapted / "checkpoints/S4.pt")
+    origin = trainer.clock_origin
+    assert origin["komi_input.weight"] == 4
+    assert set(v for k, v in origin.items() if k != "komi_input.weight") == {0}
+    assert all(p.requires_grad for p in trainer.model.parameters())
+    root, _ = cpu(plan, resolver, sink)
+    saved = torch.load(root / "checkpoints/S4.pt", weights_only=True)
+    for group in saved["optimizer_state_dict"]["param_groups"]:
+        assert saved["optimizer_state_dict"]["state"][group["params"][0]]["step"] == (
+            8 if group["name"] == "komi_input.weight" else 4)

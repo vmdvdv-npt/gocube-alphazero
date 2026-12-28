@@ -778,6 +778,29 @@ MIX=configs/operator/torus9-v3-16x128-board-mix-v1.json
 Проверка готовых тензоров replay не подтверждает совпадение старых записей
 с исходной историей ходов.
 
+### Перенос Adam на новый офлайн-датасет
+
+Для последовательного обучения V5 или KataGo NBT5 на новых данных создайте
+отдельный `run_id` с новым `replay_sources`, разбиением и расписанием LR.
+В `offline_scratch` задайте `parameter_mode: "full_finetune"`,
+`initial_checkpoint: "parent-lineage/S<step>"` и `preserve_adam: true`.
+Архитектура, ширина, глубина, initialization_seed, betas, eps и weight_decay
+должны совпасть с обученным checkpoint. LR может отличаться.
+
+`--check` на CPU проверяет SHA родителя, имена и порядок групп, оба момента
+и часы Adam, включая нулевые моменты ранее замороженных параметров, и
+публикует `adam_clock_origin` в compiled plan. Новая линия начинает локальный
+счётчик с нуля, не копирует S0, но Adam выполняет следующий абсолютный шаг
+для каждого параметра с учётом его собственного origin. Новые checkpoints
+сохраняют origin в metadata, resume проверяет его против закреплённого плана.
+Датасет, split, RNG и история validation нового этапа независимы от старого.
+Без явного true сохраняется прежний режим full_finetune с новым Adam.
+Перед запуском проверьте соответствие всех origins родительским часам.
+Старые веса и replay не переписываются. Для дальнейших смен датасета
+повторите этот же механизм с новым родителем; не используйте continue_sha256
+для смены replay. Переход в обычное online-обучение с унаследованными
+часами данным контрактом пока не поддерживается.
+
 ### Однократное продолжение завершённого offline_scratch
 
 Пример [16×128 от S92000](../../configs/operator/torus9-offline-scratch-16x128-continue.json).
@@ -1786,7 +1809,7 @@ offline_scratch.required_new_simulations (например 400). Это поло
 Dataset fingerprint меняется, а отчёт содержит фактическое количество
 допущенных позиций. Loss разных фильтров не сравнивать напрямую.
 
-<!-- reviewed-interface-sha256: 3c9bdef6ed2256d1e2e7e9dd20fed1d08c6b5ca00a929b9c251dc151856e6cd5 -->
+<!-- reviewed-interface-sha256: c4e4f9082a1c6b2f82dee903b015d7d29670e19a7892921a3b568f89aeb96806 -->
 
 ## Архивный режим replay_budget
 
