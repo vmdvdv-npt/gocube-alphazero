@@ -98,6 +98,7 @@ def normalize(raw):
         "dataset", "split", "batch_size", "adam", "preserve_adam", "schedule", "sampling", "gradient_clip",
         "max_steps", "max_passes", "validate_every", "save_every", "arena", "parameter_mode",
         "gpu_temperature_limit_c", "exclude_empty_board_pass_pass", "required_new_simulations",
+        "minimum_total_visits_by_board",
     }, "offline_scratch")
     if cfg.get("architecture_id", SCRATCH_ARCHITECTURE_ID) not in SCRATCH_ARCHITECTURE_IDS:
         raise ValueError("Unsupported offline_scratch.architecture_id")
@@ -135,6 +136,20 @@ def normalize(raw):
         if ("replay_sources" not in raw or cfg.get("sampling", "uniform") != "uniform"
                 or cfg.get("parameter_mode") != "full_finetune"):
             raise ValueError("required_new_simulations requires uniform offline full_finetune replay_sources")
+    if "minimum_total_visits_by_board" in cfg:
+        limits = cfg["minimum_total_visits_by_board"]
+        if (not isinstance(limits, dict) or not limits
+                or any(key not in ("9", "13", "16", "19") for key in limits)
+                or "required_new_simulations" in cfg
+                or "replay_sources" not in raw
+                or cfg.get("sampling", "uniform") != "uniform"
+                or cfg.get("parameter_mode") != "full_finetune"):
+            raise ValueError("minimum_total_visits_by_board requires uniform offline full_finetune replay_sources without required_new_simulations")
+        for size, threshold in limits.items():
+            _integer(threshold, f"minimum_total_visits_by_board.{size}")
+        boards = {str(source["board_size"]) for source in raw["replay_sources"]["datasets"]}
+        if not set(limits) <= boards:
+            raise ValueError("minimum_total_visits_by_board references absent board")
     if cfg.setdefault("sampling", "uniform") not in ("uniform", "balanced_komi"):
         raise ValueError("scratch sampling requires uniform or balanced_komi")
     if cfg["sampling"] == "balanced_komi" and cfg.get("parameter_mode") not in ("komi_only", "full_finetune"):

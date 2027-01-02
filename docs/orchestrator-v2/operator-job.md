@@ -424,6 +424,7 @@ self-play settings. See the launch guide for the full configuration and paths.
 | split | seed ≥0, положительные доли train, validation, test с суммой 1. Минимум три уникальные партии. |
 | sampling, batch_size, gradient_clip | uniform с возвращением по train-позициям, положительные размер batch и порог нормы градиента. |
 | adam | Опциональные beta1=0.9, beta2=0.999 в [0,1), eps=1e-8 >0, weight_decay=0 ≥0. |
+| minimum_total_visits_by_board | Необязательное отображение размера в минимальную сумму новых и унаследованных визитов; например {"9": 400}. Только uniform full_finetune replay_sources; остальные доски без фильтра. |
 | max_steps, max_passes | Хотя бы один положительный лимит. Первый целый. Используется меньший бюджет, число полных batches по лимиту проходов округляется вниз. |
 | validate_every, save_every | Положительные интервалы в optimizer steps. Дополнительные checkpoints на новом минимуме, смене LR, паузе, остановке, перед Arena и при завершении. |
 | schedule | Обязательный rates и опциональные warmup, stage_steps, patience, min_steps, min_delta, stop_on_plateau. |
