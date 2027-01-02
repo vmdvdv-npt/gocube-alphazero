@@ -228,18 +228,32 @@ class IndexedWindow(OrdinaryReplayWindow):
         return replace(window, eligible=eligible, positions=len(eligible))
 
     @classmethod
-    def build(cls, reader, rows, board, contract, required_new_simulations=None):
+    def build(cls, reader, rows, board, contract, required_new_simulations=None, minimum_total_visits=None):
         cumulative = tuple(accumulate(row[-1] for row in rows))
         games = IndexedGames(reader, rows, board, contract)
-        if required_new_simulations is None:
+        if required_new_simulations is None and minimum_total_visits is None:
             return cls(games, cumulative, cumulative[-1])
         eligible = []
         for index, game in enumerate(games):
             budget = game.get("new_simulations")
             if not isinstance(budget, torch.Tensor) or budget.dtype != torch.long or budget.shape != game["score"].shape:
                 raise ValueError("Replay game lacks aligned new_simulations")
+            if minimum_total_visits is None:
+                selected = budget == required_new_simulations
+            else:
+                inherited = game.get("inherited_visits")
+                visits = game.get("visits")
+                if (not isinstance(inherited, torch.Tensor) or inherited.dtype != torch.long
+                        or inherited.shape != budget.shape or bool((inherited < 0).any())
+                        or bool((budget < 0).any()) or not isinstance(visits, torch.Tensor)
+                        or visits.ndim != 2 or visits.shape[0] != len(budget)):
+                    raise ValueError("Replay game lacks aligned inherited/root visits")
+                total = budget + inherited
+                if not torch.equal(visits.sum(1), total):
+                    raise ValueError("Replay total visits disagree with new + inherited visits")
+                selected = total >= minimum_total_visits
             offset = cumulative[index - 1] if index else 0
-            eligible.extend(offset + i for i in (budget == required_new_simulations).nonzero().flatten().tolist())
+            eligible.extend(offset + i for i in selected.nonzero().flatten().tolist())
         if not eligible:
             raise ValueError("No eligible replay positions in a source split")
         return cls(games, cumulative, len(eligible), tuple(eligible))
@@ -338,7 +352,8 @@ def _empty_board_pass_pass(reader, path, sha, offset, length):
 
 
 def load_sources(spec, runs, online, validation, *, cache=None, split=None, mark=None,
-                 empty_pass_pass_audit=None, mapped_bytes=0, required_new_simulations=None):
+                 empty_pass_pass_audit=None, mapped_bytes=0, required_new_simulations=None,
+                 minimum_total_visits_by_board=None):
     ids, trajectories = set(), set()
     reader = ShardReader(mapped_bytes=mapped_bytes)
     if empty_pass_pass_audit is not None and (split is None or online or validation):
@@ -376,7 +391,9 @@ def load_sources(spec, runs, online, validation, *, cache=None, split=None, mark
             if mark:
                 mark("replay-index", done, total)
         groups = _partition(rows, split)
-        panels[source["id"]] = (board, *(IndexedWindow.build(reader, sorted(group), board, contract, required_new_simulations)
+        minimum = (minimum_total_visits_by_board or {}).get(str(board.width))
+        panels[source["id"]] = (board, *(IndexedWindow.build(reader, sorted(group), board, contract,
+                                                               required_new_simulations, minimum)
                                           for group in groups.values()))
     return panels
 
@@ -401,10 +418,12 @@ def prepare_offline(plan, resolver, root, mark, *, reuse=True):
     split = plan["offline_scratch"]["split"]
     excluded = {} if plan["offline_scratch"].get("exclude_empty_board_pass_pass", False) else None
     budget_filter = plan["offline_scratch"].get("required_new_simulations")
+    total_filter = plan["offline_scratch"].get("minimum_total_visits_by_board")
     panels = load_sources(spec, resolver.runs_root, (), (), split=split, mark=mark,
                           cache=root / "runtime/replay-index" if root else None,
                           empty_pass_pass_audit=excluded, mapped_bytes=mapping_budget() if reuse else 0,
-                          required_new_simulations=budget_filter)
+                          required_new_simulations=budget_filter,
+                          minimum_total_visits_by_board=total_filter)
     names = ("train", "validation", "test")
     groups = {name: {} for name in names}
     counts = {}
@@ -422,8 +441,9 @@ def prepare_offline(plan, resolver, root, mark, *, reuse=True):
     }}
     dataset_sha = sha256_fingerprint(spec if excluded is None else
                                      [spec, {"exclude_empty_board_pass_pass": True}])
-    if budget_filter is not None:
-        selection = {"required_new_simulations": budget_filter}
+    if budget_filter is not None or total_filter is not None:
+        selection = ({"required_new_simulations": budget_filter} if budget_filter is not None
+                     else {"minimum_total_visits_by_board": total_filter})
         dataset_sha = sha256_fingerprint([dataset_sha, selection])
         eligibility["position_eligibility"] = {**selection, "eligible_positions": sum(
             item["positions"] for item in totals.values())}

@@ -778,6 +778,66 @@ def test_offline_new_simulations_selection_preserves_game_split(tmp_path):
     assert result["dataset"]["positions"] == stats["positions"]
 
 
+
+def test_offline_total_visits_filter_applies_only_to_selected_board(tmp_path):
+    from gocube_golden.orchestrator_v2.replay_sources import prepare_offline
+    from gocube_golden.orchestrator_v2.validation_batches import batches
+    torch.set_num_threads(1)
+    raw = mixed_fixture(tmp_path)
+    resolver = ArtifactResolver(tmp_path)
+    sink = RecordingEventSink()
+    for source in raw["replay_sources"]["datasets"]:
+        if source["board_size"] != 9:
+            continue
+        owner = tmp_path / source["topology"] / "archive" / source["lineage_id"]
+        for shard in source["shards"]:
+            path = owner / shard["path"]
+            contents = torch.load(path, weights_only=True)
+            game = contents["games"][0]
+            for key, value in list(game.items()):
+                if isinstance(value, torch.Tensor):
+                    game[key] = torch.cat([value, value, value], dim=0)
+            # Includes a cheap search with large inherited root, at the exact
+            # threshold; excludes a cheap search one visit below it.
+            for i, n in enumerate((399, 400, 640)):
+                game["visits"][i].zero_()
+                legal = game["legal"][i].nonzero().flatten()
+                game["visits"][i, legal[0]] = n
+                game["pi"][i] = game["visits"][i].float() / n
+            game["new_simulations"] = torch.tensor([64, 64, 640])
+            game["inherited_visits"] = torch.tensor([335, 336, 0])
+            save_torch(path, contents)
+            shard["sha256"] = file_sha256(path)
+    cpu(compiled(raw, resolver), resolver, sink)
+    raw["run_id"] = "total-filtered"
+    cfg = raw["offline_scratch"]
+    cfg.update(initial_checkpoint="smoke/S4", parameter_mode="full_finetune",
+               minimum_total_visits_by_board={"9": 400})
+    plan = compiled(raw, resolver)
+    panels, stats = prepare_offline(plan, resolver, None, None)
+    assert stats["by_source"]["history"]["train"]["positions"] == 4
+    assert stats["by_source"]["dao16"]["train"]["positions"] == 2
+    assert stats["position_eligibility"]["minimum_total_visits_by_board"] == {"9": 400}
+    for board, *windows in panels.values():
+        for w in windows:
+            for pieces, _ in batches(w, 2):
+                for game, a, b in pieces:
+                    if board.width == 9:
+                        assert all(game["visits"][i].sum() >= 400 for i in range(a, b))
+                    else:
+                        assert "new_simulations" not in game
+            if board.width == 9:
+                for step in range(5):
+                    sampled = w.for_update(123, step)
+                    assert sampled.eligible is not None
+                    assert sampled.positions == 2
+            else:
+                assert w.eligible is None
+    _, result = cpu(plan, resolver, sink)
+    assert result["state"] == "COMPLETED"
+    assert result["dataset"]["positions"] == 12
+
+
 def test_offline_komi_only_from_trained_v5(tmp_path):
     torch.set_num_threads(1)
     raw = mixed_fixture(tmp_path)

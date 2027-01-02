@@ -1809,7 +1809,15 @@ offline_scratch.required_new_simulations (например 400). Это поло
 Dataset fingerprint меняется, а отчёт содержит фактическое количество
 допущенных позиций. Loss разных фильтров не сравнивать напрямую.
 
-<!-- reviewed-interface-sha256: d2d256211f6ca9d942e15d0354e5f6b7ed66f6ad691575f0914c1da1a78a97bc -->
+Для порога суммарных визитов только на выбранных размерах используйте
+`offline_scratch.minimum_total_visits_by_board: {"9": 400}` в uniform
+full_finetune с replay_sources. Включаются позиции с new_simulations +
+inherited_visits >= порога; сумма должна совпадать с корневыми visits.
+Прочие размеры остаются без фильтра. Поле несовместимо с
+required_new_simulations. Разбиение по партиям сохраняется; порог применяется
+одинаково к train, validation и test, входит в fingerprint и отчёт.
+
+<!-- reviewed-interface-sha256: 57a4f44b4a29b89f38d7542152f00e4ff8c148f43c6c81e1c74b6bf4615e6046 -->
 
 ## Архивный режим replay_budget
 
